@@ -27,6 +27,7 @@ export const PRIVACY_CONFIG_KEYS: Record<string, string> = {
   grokBotQuotaEnabled: "grok_bot_quota_enabled",
   qwenWorkQuotaEnabled: "qwenwork_quota_enabled",
   doubaoWorkQuotaEnabled: "doubaowork_quota_enabled",
+  openCodeGoQuotaEnabled: "opencode_go_quota_enabled",
 };
 
 export async function writeCollectorFlag(configKey: string, enabled: boolean): Promise<void> {

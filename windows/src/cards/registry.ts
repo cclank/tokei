@@ -6,6 +6,7 @@ import { grokBotCard, grokCard } from "./grok";
 import { doubaoWorkCard } from "./doubaowork";
 import { hermesCard } from "./hermes";
 import { openclawCard } from "./openclaw";
+import { opencodeCard } from "./opencode";
 import { cursorCard, devinCard, minimaxCard, sub2apiCard, zaiCard, zedCard } from "./providerQuota";
 import { qodercliCard, qodercliCNCard, qoderIdeCard, qoderworkCard } from "./qoder";
 import { qwenworkCard } from "./qwenwork";
@@ -18,7 +19,6 @@ import {
   kimicodeCard,
   mimocodeCard,
   musecodeCard,
-  opencodeCard,
   piCard,
   primeAgentCard,
   qwencodeCard,

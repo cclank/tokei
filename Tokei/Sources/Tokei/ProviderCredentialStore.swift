@@ -7,6 +7,7 @@ enum ProviderSecret: String {
     case sub2api
     case zai
     case minimax
+    case openCodeGo = "opencode_go"
 }
 
 enum ProviderCredentialStore {
@@ -44,10 +45,11 @@ enum ProviderCredentialStore {
 #endif
     private static let interactionLock = NSLock()
     private static let clearedMarker = "__TOKEI_PROVIDER_CLEARED_V1__"
+    static let openCodeGoEnvironmentKey = "TOKEI_OPENCODE_GO_API_KEY"
 
 #if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
     static func purgeTestItems() {
-        for provider in [ProviderSecret.sub2api, .zai, .minimax] {
+        for provider in [ProviderSecret.sub2api, .zai, .minimax, .openCodeGo] {
             _ = SecItemDelete(baseQuery(for: provider, service: service) as CFDictionary)
         }
     }
@@ -108,6 +110,9 @@ enum ProviderCredentialStore {
     @discardableResult
     static func setToken(_ token: String, for provider: ProviderSecret) -> Bool {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if provider == .openCodeGo, !value.isEmpty, openCodeGoCredentialPayload(value) == nil {
+            return false
+        }
         if value.isEmpty {
             let currentStatus = writeTokenData(
                 Data(clearedMarker.utf8),
@@ -118,6 +123,14 @@ enum ProviderCredentialStore {
         return writeTokenData(
             Data(value.utf8), for: provider, service: service, createIfMissing: true
         ) == errSecSuccess
+    }
+
+    static func openCodeGoCredentialPayload(_ token: String) -> Data? {
+        // Keep the entire JSON message within one atomic pipe write.
+        guard token.utf8.count <= Int(PIPE_BUF),
+              let data = try? JSONEncoder().encode([openCodeGoEnvironmentKey: token]),
+              data.count <= Int(PIPE_BUF) else { return nil }
+        return data
     }
 
     private static func writeTokenData(
@@ -140,7 +153,7 @@ enum ProviderCredentialStore {
         return SecItemAdd(item as CFDictionary, nil)
     }
 
-    static func environmentOverrides() -> [String: String] {
+    static func environmentOverrides(includeOpenCodeGo: Bool = true) -> [String: String] {
         var result: [String: String] = [:]
         if providerQuotaEnabled("sub2api"), let token = token(for: .sub2api) {
             result["SUB2API_API_KEY"] = token
@@ -150,6 +163,10 @@ enum ProviderCredentialStore {
         }
         if providerQuotaEnabled("minimax"), let token = token(for: .minimax) {
             result["TOKEI_MINIMAX_API_KEY"] = token
+        }
+        if includeOpenCodeGo, providerQuotaEnabled(ProviderSecret.openCodeGo.rawValue),
+           let token = token(for: .openCodeGo) {
+            result[openCodeGoEnvironmentKey] = token
         }
         if providerQuotaEnabled("zed"), let credentials = zedCredentials() {
             result["TOKEI_ZED_USER_ID"] = credentials.userID

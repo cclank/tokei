@@ -274,7 +274,7 @@ final class SyncManager {
     }
 
     private static let providerQuotaIDs: Set<String> = [
-        "cursor", "grok_bot", "zed", "sub2api", "zai", "antigravity", "devin", "minimax",
+        "cursor", "grok_bot", "zed", "sub2api", "zai", "antigravity", "devin", "minimax", "opencode_go",
     ]
     private static let providerSettingKeys: Set<String> = [
         "sub2api_base_url", "zai_region", "zai_usage_scope",
@@ -502,6 +502,7 @@ final class SyncManager {
             mergeRanges(&u.workbuddyAI.ranges, peer.usage.workbuddyAI.ranges, pairs)
             mergeRanges(&u.codebuddy.ranges, peer.usage.codebuddy.ranges, pairs)
             mergeRanges(&u.deepseekHarness.ranges, peer.usage.deepseekHarness.ranges, pairs)
+            // OpenCode Go quota belongs to the local account. Merge session usage only.
             mergeRanges(&u.opencode.ranges, peer.usage.opencode.ranges, pairs)
             mergeRanges(&u.qwencode.ranges, peer.usage.qwencode.ranges, pairs)
             mergeRanges(&u.kimicode.ranges, peer.usage.kimicode.ranges, pairs)
@@ -1352,6 +1353,8 @@ final class SyncManager {
             environment["GIT_SSH_COMMAND"] = "/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=2 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
             environment["GIT_SSH_VARIANT"] = "ssh"
             environment["SSH_ASKPASS_REQUIRE"] = "never"
+            environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
+            environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
             proc.environment = environment
             do {
                 try proc.run()

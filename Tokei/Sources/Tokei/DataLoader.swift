@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CZstd
 import TokeiUpdateSecurity
 
@@ -539,8 +540,9 @@ final class DataLoader {
                 raw["claude"] = claude
             }
             guard let cleaned = try? JSONSerialization.data(withJSONObject: raw),
-                  let usage = try? Usage.decode(from: cleaned)
+                  var usage = try? Usage.decode(from: cleaned)
             else { continue }
+            if url != lastUsageURL { usage.opencode.quota = nil }
             return usage
         }
         return nil
@@ -771,8 +773,35 @@ final class DataLoader {
         } else {
             environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
         }
-        for (key, value) in ProviderCredentialStore.environmentOverrides() {
-            environment[key] = value
+        let localOnly = args.contains("--local-only")
+        let syncOnly = args.contains("--write-sync")
+        let openCodeGoKey = ProviderCredentialStore.openCodeGoEnvironmentKey
+        environment.removeValue(forKey: openCodeGoKey)
+        environment.removeValue(forKey: "TOKEI_PROVIDER_KEYS_STDIN")
+        if localOnly || syncOnly {
+            environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
+        }
+        var openCodeGoInput: (writer: FileHandle, data: Data)?
+        if !localOnly {
+            var overrides = ProviderCredentialStore.environmentOverrides(includeOpenCodeGo: !syncOnly)
+            if let token = overrides.removeValue(forKey: openCodeGoKey) {
+                let pipe = Pipe()
+                let writer = pipe.fileHandleForWriting
+                // A collector that exits early may close stdin before the parent writes.
+                if let data = ProviderCredentialStore.openCodeGoCredentialPayload(token),
+                   fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0,
+                   fcntl(writer.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 {
+                    proc.standardInput = pipe
+                    openCodeGoInput = (writer, data)
+                    environment["TOKEI_HOST"] = "macos"
+                    environment["TOKEI_PROVIDER_KEYS_STDIN"] = "1"
+                } else {
+                    environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
+                }
+            }
+            for (key, value) in overrides {
+                environment[key] = value
+            }
         }
         proc.environment = environment
         let outPipe = Pipe()
@@ -796,6 +825,10 @@ final class DataLoader {
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
 
+        if let input = openCodeGoInput {
+            try? input.writer.write(contentsOf: input.data)
+            try? input.writer.close()
+        }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()

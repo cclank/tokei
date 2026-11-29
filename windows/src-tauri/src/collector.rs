@@ -3,14 +3,14 @@
 //! Windows 安装包自带 Python，Linux 安装包使用系统 Python。开发时脚本取仓库根目录那份。
 //! 两样都可以用环境变量 `TOKEI_PYTHON`、`TOKEI_SCRIPT` 指定。
 
-use std::io::Read;
-#[cfg(target_os = "linux")]
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
+
+use crate::store::OPENCODE_GO_KEY;
 
 /// 一轮采集正常一两秒；第一次扫完整历史可能要几十秒，再长就是卡住了。
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -151,6 +151,7 @@ pub fn bridge_command(app: &AppHandle) -> Result<Command, String> {
         .env("PYTHONIOENCODING", "utf-8")
         .env("TOKEI_WINDOWS_STATE_DIR", crate::store::tokei_dir()?)
         .env("TOKEI_GROK_BOT_AUTH_MARKER", authorization_marker(app)?)
+        .env_remove(OPENCODE_GO_KEY)
         .stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -197,17 +198,31 @@ pub fn run_bridge(app: &AppHandle, mode: &str) -> Result<String, String> {
     String::from_utf8(output).map_err(|_| "Invalid Windows helper response".into())
 }
 
-#[cfg(target_os = "linux")]
-fn credential_pipe(command: &mut Command, credentials: &[(String, String)]) -> Option<Vec<u8>> {
-    for (_, name) in crate::store::SECRETS {
-        command.env_remove(name);
+fn configure_credentials(command: &mut Command, credentials: &[(String, String)]) -> Option<Vec<u8>> {
+    // The desktop opt-in comes from config.json, and its dedicated key travels only over stdin.
+    command
+        .env_remove(OPENCODE_GO_KEY)
+        .env_remove("TOKEI_OPENCODE_GO_QUOTA")
+        .env_remove("TOKEI_PROVIDER_KEYS_STDIN");
+    #[cfg(target_os = "linux")]
+    {
+        for (_, name) in crate::store::SECRETS {
+            command.env_remove(name);
+        }
+        command.env("TOKEI_GROK_BOT_QUOTA", "0");
     }
-    command.env_remove("TOKEI_PROVIDER_KEYS_STDIN");
-    command.env("TOKEI_GROK_BOT_QUOTA", "0");
-    if credentials.is_empty() {
+    let mut piped = Vec::new();
+    for (name, value) in credentials {
+        if cfg!(target_os = "linux") || name == OPENCODE_GO_KEY {
+            piped.push((name, value));
+        } else {
+            command.env(name, value);
+        }
+    }
+    if piped.is_empty() {
         return None;
     }
-    let payload = serde_json::to_vec(credentials).ok()?;
+    let payload = serde_json::to_vec(&piped).ok()?;
     if payload.len() > 64 * 1024 {
         return None;
     }
@@ -234,12 +249,7 @@ fn run_runtime(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "linux")]
-    let credential_input = credential_pipe(&mut command, credentials);
-    #[cfg(not(target_os = "linux"))]
-    for (key, value) in credentials {
-        command.env(key, value);
-    }
+    let credential_input = configure_credentials(&mut command, credentials);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -250,7 +260,6 @@ fn run_runtime(
         .spawn()
         .map_err(|err| format!("启动 Python 失败（{}）：{err}", runtime.python.display()))?;
 
-    #[cfg(target_os = "linux")]
     let credential_writer = credential_input.zip(child.stdin.take()).map(|(payload, mut pipe)| {
         std::thread::spawn(move || {
             let _ = pipe.write_all(&payload);
@@ -288,7 +297,6 @@ fn run_runtime(
     };
     let elapsed = started.elapsed().as_secs_f64();
 
-    #[cfg(target_os = "linux")]
     if let Some(writer) = credential_writer {
         let _ = writer.join();
     }
@@ -310,14 +318,44 @@ fn run_runtime(
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod linux_tests {
+#[cfg(test)]
+mod tests {
     use super::*;
 
     #[test]
-    fn provider_key_reaches_collector_without_reaching_child_environment() {
+    fn opencode_go_key_uses_stdin_only() {
+        let mut command = Command::new("fixture");
+        command
+            .env(OPENCODE_GO_KEY, "inherited-fixture")
+            .env("TOKEI_OPENCODE_GO_QUOTA", "1")
+            .env("TOKEI_PROVIDER_KEYS_STDIN", "1");
+        assert!(configure_credentials(&mut command, &[]).is_none());
+        for var in [OPENCODE_GO_KEY, "TOKEI_OPENCODE_GO_QUOTA", "TOKEI_PROVIDER_KEYS_STDIN"] {
+            assert!(command.get_envs().any(|(name, value)| name == var && value.is_none()));
+        }
+
+        let credentials = vec![(OPENCODE_GO_KEY.into(), "saved-fixture".into())];
+        let payload = configure_credentials(&mut command, &credentials).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<(String, String)>>(&payload).unwrap(),
+            credentials
+        );
+        assert!(command.get_envs().any(|(name, value)| name == OPENCODE_GO_KEY && value.is_none()));
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "TOKEI_PROVIDER_KEYS_STDIN" && value == Some(std::ffi::OsStr::new("1"))
+        }));
+        assert!(command.get_args().next().is_none());
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn go_key_reaches_collector_without_reaching_child_environment() {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../usage.30s.py");
-        let mut command = Command::new("/usr/bin/python3");
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "/usr/bin/python3" });
         command
             .args(["-B", "-c", r#"
 import importlib.util
@@ -328,23 +366,34 @@ import tempfile
 
 with tempfile.TemporaryDirectory() as fixture:
     os.environ["HOME"] = fixture
+    os.environ["TOKEI_WINDOWS_STATE_DIR"] = fixture
     spec = importlib.util.spec_from_file_location("collector_fixture", sys.argv[1])
     collector = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = collector
     spec.loader.exec_module(collector)
     collector._PIPED_PROVIDER_KEYS = collector._read_provider_keys_from_stdin()
     assert collector._provider_config_string("SUB2API_API_KEY", "sub2api_api_key") == "fixture-only"
-    assert "SUB2API_API_KEY" not in os.environ
+    assert collector._PIPED_PROVIDER_KEYS["TOKEI_OPENCODE_GO_API_KEY"] == "opencode-fixture"
+    private_keys = ["TOKEI_OPENCODE_GO_API_KEY"]
+    if sys.platform == "win32":
+        assert os.environ["SUB2API_API_KEY"] == "fixture-only"
+    else:
+        private_keys.append("SUB2API_API_KEY")
+    assert not set(private_keys) & os.environ.keys()
     subprocess.run(
-        [sys.executable, "-c", "import os; assert 'SUB2API_API_KEY' not in os.environ"],
+        [sys.executable, "-c", "import os, sys; assert not set(sys.argv[1:]) & os.environ.keys()", *private_keys],
         check=True,
     )
 "#])
             .arg(script)
             .env("TOKEI_HOST", "tauri")
-            .env("SUB2API_API_KEY", "inherited-fixture");
-        let credentials = vec![("SUB2API_API_KEY".into(), "fixture-only".into())];
-        let payload = credential_pipe(&mut command, &credentials).unwrap();
+            .env("SUB2API_API_KEY", "inherited-fixture")
+            .env(OPENCODE_GO_KEY, "inherited-fixture");
+        let credentials = vec![
+            ("SUB2API_API_KEY".into(), "fixture-only".into()),
+            (OPENCODE_GO_KEY.into(), "opencode-fixture".into()),
+        ];
+        let payload = configure_credentials(&mut command, &credentials).unwrap();
         let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(&payload).unwrap();
         assert!(child.wait().unwrap().success());

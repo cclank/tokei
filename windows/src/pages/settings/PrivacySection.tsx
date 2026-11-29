@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { call, inTauri } from "../../lib/collector";
 import { L } from "../../lib/i18n";
-import { updateTokeiConfig } from "../../lib/native";
+import { deleteSecret, hasSecret, setSecret, updateTokeiConfig } from "../../lib/native";
 import { getPref, setPref, usePrefsVersion } from "../../lib/prefs";
 import { useUsageStore } from "../../lib/store";
 import { ThinDivider } from "../../ui/kit";
 import { PRIVACY_CONFIG_KEYS } from "./collectorConfig";
-import { ActionButton, Note, SettingsSection, ToggleRow } from "./controls";
+import { ActionButton, Note, ProviderField, SettingsSection, ToggleRow } from "./controls";
 
 type Authorization = { status: string };
 
@@ -17,10 +17,72 @@ function authorizationText(status: string): string {
   return L("未授权，或 Grok Bot 尚未登录");
 }
 
+function OpenCodeGoKeyField({ refresh }: { refresh: () => void }) {
+  const [key, setKey] = useState("");
+  const [stored, setStored] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [result, setResult] = useState<"saved" | "cleared" | "saveFailed" | "clearFailed" | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    void hasSecret("opencode_go").then((value) => {
+      if (!disposed) setStored(value);
+    }).catch(() => {}).finally(() => {
+      if (!disposed) setBusy(false);
+    });
+    return () => { disposed = true; };
+  }, []);
+
+  const updateKey = async (value: string | null) => {
+    if (busy) return;
+    setBusy(true);
+    setResult(null);
+    try {
+      if (value === null) await deleteSecret("opencode_go");
+      else await setSecret("opencode_go", value);
+      setKey("");
+      setStored(value !== null);
+      setResult(value === null ? "cleared" : "saved");
+      refresh();
+    } catch {
+      setResult(value === null ? "clearFailed" : "saveFailed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resultText = {
+    saved: L("已保存"),
+    cleared: L("已清除"),
+    saveFailed: L("保存失败"),
+    clearFailed: L("清除失败"),
+  };
+  return (
+    <>
+      <ProviderField
+        label="API Key"
+        placeholder={stored ? L("已保存，留空不修改") : L("手动填写（可选）")}
+        value={key}
+        onChange={setKey}
+        secure
+        disabled={busy}
+      />
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <ActionButton icon="checkmark.circle" title={L("保存密钥")} disabled={busy || !key.trim()}
+          onClick={() => void updateKey(key.trim())} />
+        {stored !== false && <ActionButton icon="trash" title={L("清除密钥")} disabled={busy}
+          onClick={() => void updateKey(null)} />}
+        <span role="status">{result && <Note>{resultText[result]}</Note>}</span>
+      </div>
+    </>
+  );
+}
+
 export function PrivacySection() {
   const { refresh } = useUsageStore();
   usePrefsVersion();
   const enabled = getPref("grokBotQuotaEnabled", false);
+  const openCodeGoEnabled = getPref("openCodeGoQuotaEnabled", false);
   const [saving, setSaving] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [authorizing, setAuthorizing] = useState(false);
@@ -103,6 +165,10 @@ export function PrivacySection() {
       <ThinDivider />
       {row(L("千问办公额度查询"), "qwenWorkQuotaEnabled")}
       <Note>{L("默认关闭。开启后，Tokei 仅连接千问办公桌面端在本机 127.0.0.1 提供的受保护接口；千问办公可能随之向官方服务刷新额度。Tokei 不读取或保存登录凭据，需保持千问办公已登录并运行。")}</Note>
+      <ThinDivider />
+      {row(L("OpenCode Go / Go Plus 额度查询"), "openCodeGoQuotaEnabled")}
+      <Note>{L("默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在系统凭据库。清除后恢复自动读取。")}</Note>
+      {openCodeGoEnabled && inTauri && <OpenCodeGoKeyField refresh={refresh} />}
       {error && <Note>{error}</Note>}
     </SettingsSection>
   );

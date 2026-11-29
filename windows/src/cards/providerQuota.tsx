@@ -8,6 +8,7 @@ import { Icon } from "../ui/Icon";
 import {
   CardHead,
   CostHeadline,
+  hasResetSinceReading,
   HStack,
   metric,
   MetricGrid,
@@ -92,7 +93,7 @@ function detailValue(detail: ProviderQuotaDetail): string {
 }
 
 /** 套餐 / 账号、各额度窗口、明细与更新时间。 */
-export function ProviderQuotaContent({ quota, tint }: { quota: ProviderQuotaStat; tint: RGB }) {
+export function ProviderQuotaContent({ quota, tint, showUsed = false }: { quota: ProviderQuotaStat; tint: RGB; showUsed?: boolean }) {
   const windows = quota.windows ?? [];
   const details = (quota.details ?? []).slice(0, 12);
   return (
@@ -120,6 +121,8 @@ export function ProviderQuotaContent({ quota, tint }: { quota: ProviderQuotaStat
               detail={w.detail ? data(w.detail) : null}
               reset={w.reset}
               tint={tint}
+              stale={showUsed && (quota.stale === true || hasResetSinceReading(true, w.reset))}
+              showUsed={showUsed}
             />
           );
         }

@@ -225,14 +225,6 @@ export const deepseekHarnessCard = tokenCard({
   tint: Theme.deepseekHarness,
   inclusiveIO: true,
 });
-export const opencodeCard = tokenCard({
-  id: "opencode",
-  key: "opencode",
-  name: "OpenCode",
-  title: "OpenCode",
-  visibleKey: "showOpenCode",
-  tint: Theme.opencode,
-});
 export const qwencodeCard = tokenCard({
   id: "qwencode",
   key: "qwencode",

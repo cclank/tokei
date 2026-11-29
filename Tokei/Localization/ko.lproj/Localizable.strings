@@ -1,4 +1,20 @@
 /* Tokei · 한국어。key 是中文原文，见 Tokei/Sources/Tokei/L10n.swift。 */
+
+/* OpenCode Go quota */
+"OpenCode Go / Go Plus 额度" = "OpenCode Go / Go Plus 한도";
+"OpenCode Go / Go Plus 额度查询" = "OpenCode Go / Go Plus 한도 조회";
+"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在 macOS 钥匙串。清除后恢复自动读取。" = "기본값은 꺼짐입니다. 켜면 Tokei가 OpenCode에 설정된 Go 키를 읽고 공식 OpenCode 사용량 API에만 요청합니다. 직접 입력한 키는 macOS 키체인에 저장되며 우선 사용됩니다. 키를 지우면 자동으로 읽어오는 방식으로 돌아갑니다.";
+"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在系统凭据库。清除后恢复自动读取。" = "기본값은 꺼짐입니다. 켜면 Tokei가 OpenCode에 설정된 Go 키를 읽고 공식 OpenCode 사용량 API에만 요청합니다. 직접 입력한 키는 시스템 자격 증명 저장소에 저장되며 우선 사용됩니다. 키를 지우면 자동으로 읽어오는 방식으로 돌아갑니다.";
+"手动填写（可选）" = "키 직접 입력(선택 사항)";
+"保存密钥" = "키 저장";
+"清除密钥" = "키 지우기";
+"未找到 OpenCode Go 密钥。请在 OpenCode 中配置，或在「隐私与额度」中填写。" = "OpenCode Go 키를 찾을 수 없습니다. OpenCode에서 설정하거나 ‘개인정보 및 한도’에서 입력하세요.";
+"OpenCode Go 密钥验证失败。请检查或更换密钥。" = "OpenCode Go 키를 인증할 수 없습니다. 키를 확인하거나 교체하세요.";
+"此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "이 키로는 OpenCode Go 한도를 조회할 수 없습니다. 키 권한과 Go 또는 Go Plus 구독 상태를 확인하세요.";
+"暂时无法查询 OpenCode Go 额度。" = "지금 OpenCode Go 한도를 조회할 수 없습니다.";
+"OpenCode Go 密钥过长。" = "OpenCode Go 키가 너무 깁니다.";
+"重置于 %@" = "%@에 재설정";
+
 /* 法、日、韩缺的词条会回退英文；新增界面文案至少补上英文（tests/test_localization.py 会检查）。 */
 
 " · %@ 台设备已合并" = " · %@개 기기 병합됨";

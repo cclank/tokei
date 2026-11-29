@@ -1,4 +1,20 @@
 /* Tokei · 日本語。key 是中文原文，见 Tokei/Sources/Tokei/L10n.swift。 */
+
+/* OpenCode Go quota */
+"OpenCode Go / Go Plus 额度" = "OpenCode Go / Go Plus 利用枠";
+"OpenCode Go / Go Plus 额度查询" = "OpenCode Go / Go Plus の利用枠を確認";
+"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在 macOS 钥匙串。清除后恢复自动读取。" = "初期設定ではオフです。有効にすると、Tokei は OpenCode に設定済みの Go キーを読み取り、OpenCode 公式の利用枠 API にのみ問い合わせます。手入力したキーは macOS のキーチェーンに保存され、優先して使われます。消去すると自動読み取りに戻ります。";
+"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在系统凭据库。清除后恢复自动读取。" = "初期設定ではオフです。有効にすると、Tokei は OpenCode に設定済みの Go キーを読み取り、OpenCode 公式の利用枠 API にのみ問い合わせます。手入力したキーはシステムの資格情報ストアに保存され、優先して使われます。消去すると自動読み取りに戻ります。";
+"手动填写（可选）" = "キーを入力（任意）";
+"保存密钥" = "キーを保存";
+"清除密钥" = "キーを消去";
+"未找到 OpenCode Go 密钥。请在 OpenCode 中配置，或在「隐私与额度」中填写。" = "OpenCode Go キーが見つかりません。OpenCode で設定するか、「プライバシーと利用枠」で入力してください。";
+"OpenCode Go 密钥验证失败。请检查或更换密钥。" = "OpenCode Go キーを認証できませんでした。キーを確認するか、別のキーを入力してください。";
+"此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "このキーでは OpenCode Go の利用枠を取得できません。キーの権限と Go または Go Plus の契約状況を確認してください。";
+"暂时无法查询 OpenCode Go 额度。" = "現在、OpenCode Go の利用枠を取得できません。";
+"OpenCode Go 密钥过长。" = "OpenCode Go キーが長すぎます。";
+"重置于 %@" = "%@ にリセット";
+
 /* 法、日、韩缺的词条会回退英文；新增界面文案至少补上英文（tests/test_localization.py 会检查）。 */
 
 " · %@ 台设备已合并" = " · %@台のデバイスを統合";

@@ -3,8 +3,8 @@
 //! - `config.json`：采集脚本读的开关（额度查询、同步目录等），按键合并写入，不整份覆盖，
 //!   和 Mac 版 SyncManager.setConfigValue 一样。
 //! - 其他文件（额度曲线的历史等）：只允许读写 `~/.tokei` 下的单层文件名，防止前端拼出别的路径。
-//! - Key：由系统密钥库保存。Windows/macOS 通过环境变量传给采集器，
-//!   Linux 从已解锁的条目读取，再通过管道传给采集器。
+//! - Key：由系统密钥库保存。OpenCode Go 在各平台通过 stdin 传给采集器，
+//!   Linux 从已解锁的条目读取，其他 Provider 也通过 stdin 传递。
 
 use std::fs;
 use std::io::Write;
@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use serde_json::{Map, Value};
 
 const KEYRING_SERVICE: &str = "com.tokei.windows.provider-api-key";
+pub(crate) const OPENCODE_GO_KEY: &str = "TOKEI_OPENCODE_GO_API_KEY";
 
 /// 命令在各自线程里跑，两次按键合并同时读改写会丢掉一边（Mac 版用 config.lock 串行）。
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -23,6 +24,7 @@ pub(crate) const SECRETS: &[(&str, &str)] = &[
     ("sub2api", "SUB2API_API_KEY"),
     ("zai", "Z_AI_API_KEY"),
     ("minimax", "TOKEI_MINIMAX_API_KEY"),
+    ("opencode_go", OPENCODE_GO_KEY),
 ];
 
 pub fn tokei_dir() -> Result<PathBuf, String> {
@@ -196,20 +198,28 @@ pub fn delete_secret(provider: String) -> Result<(), String> {
     }
 }
 
+fn opencode_go_enabled(config: &Map<String, Value>) -> bool {
+    config.get("opencode_go_quota_enabled").and_then(Value::as_bool) == Some(true)
+}
+
 /// Read credentials for the current collector invocation.
 pub fn collector_credentials(args: &[String]) -> Vec<(String, String)> {
     if args.iter().any(|arg| arg == "--local-only") {
         return Vec::new();
     }
+    let live_json = args.iter().any(|arg| arg == "--json");
     #[cfg(target_os = "linux")]
     {
-        if !args.iter().any(|arg| arg == "--json") {
+        if !live_json {
             return Vec::new();
         }
         let config = read_config().unwrap_or_default();
         let enabled = SECRETS
             .iter()
-            .filter(|(provider, _)| {
+            .filter(|(provider, name)| {
+                if *name == OPENCODE_GO_KEY {
+                    return opencode_go_enabled(&config);
+                }
                 let env = format!("TOKEI_{}_QUOTA", provider.to_ascii_uppercase());
                 match std::env::var(env).as_deref() {
                     Ok("0") => false,
@@ -226,23 +236,33 @@ pub fn collector_credentials(args: &[String]) -> Vec<(String, String)> {
         return enabled
             .into_iter()
             .filter_map(|(provider, name)| {
-                let value = service
+                let stored = service
                     .as_ref()
                     .and_then(|service| linux_secret_value(service, provider))
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
+                    .filter(|value| !value.is_empty());
+                // Without an override, the collector can reuse OpenCode's own credential.
+                let value = if *name == OPENCODE_GO_KEY {
+                    stored
+                } else {
+                    stored.or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
+                }?;
                 Some((name.to_string(), value))
             })
             .collect();
     }
     #[cfg(not(target_os = "linux"))]
-    SECRETS
-        .iter()
-        .filter_map(|(provider, env)| {
-            let value = keyring::Entry::new(KEYRING_SERVICE, provider).ok()?.get_password().ok()?;
-            (!value.is_empty()).then(|| (env.to_string(), value))
-        })
-        .collect()
+    {
+        let read_opencode_go =
+            live_json && read_config().is_ok_and(|config| opencode_go_enabled(&config));
+        SECRETS
+            .iter()
+            .filter(|(_, name)| *name != OPENCODE_GO_KEY || read_opencode_go)
+            .filter_map(|(provider, env)| {
+                let value = keyring::Entry::new(KEYRING_SERVICE, provider).ok()?.get_password().ok()?;
+                (!value.is_empty()).then(|| (env.to_string(), value))
+            })
+            .collect()
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -255,6 +275,7 @@ mod linux_tests {
         assert_eq!(std::env::var("TOKEI_TEST_LINUX_KEYRING").as_deref(), Ok("1"));
         set_secret("sub2api".into(), "synthetic-enabled-key".into()).unwrap();
         set_secret("zai".into(), "synthetic-disabled-key".into()).unwrap();
+        set_secret("opencode_go".into(), "synthetic-opencode-key".into()).unwrap();
         let config = serde_json::json!({"sub2api_quota_enabled": true, "zai_quota_enabled": false});
         update_tokei_config(config.as_object().unwrap().clone()).unwrap();
 
@@ -262,6 +283,18 @@ mod linux_tests {
         assert_eq!(
             collector_credentials(&refresh),
             vec![("SUB2API_API_KEY".into(), "synthetic-enabled-key".into())]
+        );
+        update_tokei_config(Map::from_iter([(
+            "opencode_go_quota_enabled".into(),
+            Value::Bool(true),
+        )]))
+        .unwrap();
+        assert_eq!(
+            collector_credentials(&refresh),
+            vec![
+                ("SUB2API_API_KEY".into(), "synthetic-enabled-key".into()),
+                (OPENCODE_GO_KEY.into(), "synthetic-opencode-key".into()),
+            ]
         );
         assert!(collector_credentials(&["--json".into(), "--local-only".into()]).is_empty());
 

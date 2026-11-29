@@ -239,7 +239,7 @@ export function remainingLabel(remaining: number): string {
   return clamped < 0.5 ? L("已用尽") : `${clamped.toFixed(0)}%`;
 }
 
-/** 一行额度（剩余百分比 + 重置时刻 + 细进度条）。 */
+/** 一行额度（百分比 + 重置时刻 + 细进度条）。 */
 export function QuotaRow({
   title,
   pct,
@@ -247,6 +247,7 @@ export function QuotaRow({
   reset,
   tint,
   stale = false,
+  showUsed = false,
 }: {
   title: string;
   pct: number;
@@ -254,8 +255,10 @@ export function QuotaRow({
   reset?: number | null;
   tint: RGB;
   stale?: boolean;
+  showUsed?: boolean;
 }) {
   const low = pct <= 15 && !stale;
+  const used = 100 - Math.max(0, Math.min(100, pct));
   const resetSince = hasResetSinceReading(stale, reset);
   const help = resetSince
     ? L("窗口已在 %@ 重置，还没读到新窗口的额度", Fmt.reset(reset))
@@ -282,7 +285,7 @@ export function QuotaRow({
                 color: low ? rgba(Theme.red) : stale ? T.tertiary : T.primary,
               }}
             >
-              {remainingLabel(pct)}
+              {showUsed ? L("已用 %@%%", Fmt.credits(used)) : remainingLabel(pct)}
             </span>
             {reset != null && (
               <span style={{ fontSize: fs(9.5), fontFamily: MONO, color: T.tertiary, whiteSpace: "nowrap" }}>
@@ -292,7 +295,7 @@ export function QuotaRow({
           </>
         )}
       </HStack>
-      {!resetSince && <MiniBar value={pct} tint={low ? rgba(Theme.red) : gradient(tint, stale ? 0.4 : 1)} />}
+      {!resetSince && <MiniBar value={showUsed ? used : pct} tint={low ? rgba(Theme.red) : gradient(tint, stale ? 0.4 : 1)} />}
     </div>
   );
 }

@@ -139,6 +139,47 @@ class ProviderQuotaTests(unittest.TestCase):
         self.assertEqual(len(USAGE._normalize_opencode_go_quota(payload, 123)["windows"]), 1)
         self.assertFalse(USAGE._normalize_opencode_go_quota({"usage": []}, 123)["available"])
 
+    def test_opencode_go_unavailable_override_does_not_fall_back(self):
+        name = "TOKEI_OPENCODE_GO_API_KEY"
+        with mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_QUOTA": "1",
+                                        "OPENCODE_API_KEY": "different-fixture"}, clear=True), \
+             mock.patch.object(USAGE, "_opencode_go_local_key") as local_key, \
+             mock.patch.object(USAGE, "_provider_json_request") as request:
+            with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {name: ""}):
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+            with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {}), \
+                 mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE": "1"}):
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+            local_key.assert_not_called()
+            request.assert_not_called()
+
+    def test_opencode_go_locked_database_does_not_read_older_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_QUOTA": "1",
+                                        "OPENCODE_API_KEY": "different-fixture"}, clear=True), \
+             mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {}), \
+             mock.patch.object(USAGE, "_provider_json_request") as request:
+            db = Path(tmp, "go-fixture.db")
+            with closing(sqlite3.connect(db)) as writer, \
+                 mock.patch.object(USAGE, "_opencode_db_paths", return_value=[str(db)]):
+                writer.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, "
+                               "value TEXT, active INTEGER, time_created INTEGER)")
+                writer.execute("INSERT INTO credential VALUES (?, ?, ?, ?, ?)",
+                               ("1", "opencode-go", '{"type":"key","key":"legacy-fixture"}', 1, 1))
+                writer.commit()
+                writer.execute("BEGIN EXCLUSIVE")
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+            request.assert_not_called()
+
+    def test_opencode_go_dispatcher_requires_a_live_usage_request(self):
+        quota = {"available": True}
+        with mock.patch.object(USAGE, "_provider_quota_enabled", side_effect=lambda name: name == "opencode_go"), \
+             mock.patch.object(USAGE, "scan_opencode_go_quota", return_value=quota) as scan:
+            self.assertEqual(USAGE.scan_provider_quotas()["opencode_go"], {})
+            scan.assert_not_called()
+            self.assertEqual(USAGE.scan_provider_quotas(opencode_go_quota=True)["opencode_go"], quota)
+            scan.assert_called_once()
+
     def test_opencode_go_caches_by_key_and_handles_rejections_without_leaking_credentials(self):
         now = datetime(2026, 11, 21, 14, tzinfo=timezone.utc)
         meters = {"usage": {"rolling": {"percent": 37, "resetsAt": "2026-11-21T14:02:00Z"}}}

@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 
-use crate::store::OPENCODE_GO_KEY;
+use crate::store::{CollectorCredentials, OPENCODE_GO_KEY};
+
+const OPENCODE_GO_QUOTA: &str = "TOKEI_OPENCODE_GO_QUOTA";
+const OPENCODE_GO_REQUIRES_OVERRIDE: &str = "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE";
+const PROVIDER_KEYS_STDIN: &str = "TOKEI_PROVIDER_KEYS_STDIN";
 
 /// 一轮采集正常一两秒；第一次扫完整历史可能要几十秒，再长就是卡住了。
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -100,8 +104,12 @@ pub struct RawOutput {
 }
 
 /// 跑一次采集脚本，返回 stdout（UTF-8）。
-pub fn run(app: &AppHandle, args: &[String], env: &[(String, String)]) -> Result<String, String> {
-    let raw = run_raw(app, args, env, TIMEOUT)?;
+pub(crate) fn run(
+    app: &AppHandle,
+    args: &[String],
+    credentials: &CollectorCredentials,
+) -> Result<String, String> {
+    let raw = run_raw(app, args, credentials, TIMEOUT)?;
     if raw.timed_out {
         return Err("采集超时".to_string());
     }
@@ -121,14 +129,14 @@ pub fn run(app: &AppHandle, args: &[String], env: &[(String, String)]) -> Result
 }
 
 /// 跑一次采集脚本，不管成败都把退出状态和两路输出交回来。
-pub fn run_raw(
+pub(crate) fn run_raw(
     app: &AppHandle,
     args: &[String],
-    env: &[(String, String)],
+    credentials: &CollectorCredentials,
     timeout: Duration,
 ) -> Result<RawOutput, String> {
     let runtime = resolve(app)?;
-    run_runtime(app, runtime, args, env, timeout)
+    run_runtime(app, runtime, args, credentials, timeout)
 }
 
 pub fn bridge_command(app: &AppHandle) -> Result<Command, String> {
@@ -198,12 +206,16 @@ pub fn run_bridge(app: &AppHandle, mode: &str) -> Result<String, String> {
     String::from_utf8(output).map_err(|_| "Invalid Windows helper response".into())
 }
 
-fn configure_credentials(command: &mut Command, credentials: &[(String, String)]) -> Option<Vec<u8>> {
+fn configure_credentials(command: &mut Command, credentials: &CollectorCredentials) -> Option<Vec<u8>> {
     // The desktop opt-in comes from config.json, and its dedicated key travels only over stdin.
     command
         .env_remove(OPENCODE_GO_KEY)
-        .env_remove("TOKEI_OPENCODE_GO_QUOTA")
-        .env_remove("TOKEI_PROVIDER_KEYS_STDIN");
+        .env_remove(OPENCODE_GO_QUOTA)
+        .env_remove(OPENCODE_GO_REQUIRES_OVERRIDE)
+        .env_remove(PROVIDER_KEYS_STDIN);
+    if !credentials.opencode_go_enabled {
+        command.env(OPENCODE_GO_QUOTA, "0");
+    }
     #[cfg(target_os = "linux")]
     {
         for (_, name) in crate::store::SECRETS {
@@ -212,8 +224,12 @@ fn configure_credentials(command: &mut Command, credentials: &[(String, String)]
         command.env("TOKEI_GROK_BOT_QUOTA", "0");
     }
     let mut piped = Vec::new();
-    for (name, value) in credentials {
-        if cfg!(target_os = "linux") || name == OPENCODE_GO_KEY {
+    for (name, value) in &credentials.keys {
+        let is_opencode_go = name == OPENCODE_GO_KEY;
+        if is_opencode_go && !credentials.opencode_go_enabled {
+            continue;
+        }
+        if cfg!(target_os = "linux") || is_opencode_go {
             piped.push((name, value));
         } else {
             command.env(name, value);
@@ -222,11 +238,20 @@ fn configure_credentials(command: &mut Command, credentials: &[(String, String)]
     if piped.is_empty() {
         return None;
     }
-    let payload = serde_json::to_vec(&piped).ok()?;
-    if payload.len() > 64 * 1024 {
+    let has_go_override = piped.iter().any(|(name, _)| *name == OPENCODE_GO_KEY);
+    let Some(payload) = serde_json::to_vec(&piped)
+        .ok()
+        .filter(|bytes| bytes.len() <= 64 * 1024)
+    else {
+        if has_go_override {
+            command.env(OPENCODE_GO_QUOTA, "0");
+        }
         return None;
+    };
+    if has_go_override {
+        command.env(OPENCODE_GO_REQUIRES_OVERRIDE, "1");
     }
-    command.env("TOKEI_PROVIDER_KEYS_STDIN", "1").stdin(Stdio::piped());
+    command.env(PROVIDER_KEYS_STDIN, "1").stdin(Stdio::piped());
     Some(payload)
 }
 
@@ -234,7 +259,7 @@ fn run_runtime(
     app: &AppHandle,
     runtime: Runtime,
     args: &[String],
-    credentials: &[(String, String)],
+    credentials: &CollectorCredentials,
     timeout: Duration,
 ) -> Result<RawOutput, String> {
     let mut command = Command::new(&runtime.python);
@@ -327,24 +352,57 @@ mod tests {
         let mut command = Command::new("fixture");
         command
             .env(OPENCODE_GO_KEY, "inherited-fixture")
-            .env("TOKEI_OPENCODE_GO_QUOTA", "1")
-            .env("TOKEI_PROVIDER_KEYS_STDIN", "1");
-        assert!(configure_credentials(&mut command, &[]).is_none());
-        for var in [OPENCODE_GO_KEY, "TOKEI_OPENCODE_GO_QUOTA", "TOKEI_PROVIDER_KEYS_STDIN"] {
+            .env(OPENCODE_GO_QUOTA, "1")
+            .env(OPENCODE_GO_REQUIRES_OVERRIDE, "1")
+            .env(PROVIDER_KEYS_STDIN, "1");
+        let mut credentials = CollectorCredentials {
+            keys: Vec::new(),
+            opencode_go_enabled: true,
+        };
+        assert!(configure_credentials(&mut command, &credentials).is_none());
+        for var in [OPENCODE_GO_KEY, OPENCODE_GO_QUOTA, OPENCODE_GO_REQUIRES_OVERRIDE, PROVIDER_KEYS_STDIN] {
             assert!(command.get_envs().any(|(name, value)| name == var && value.is_none()));
         }
 
-        let credentials = vec![(OPENCODE_GO_KEY.into(), "saved-fixture".into())];
-        let payload = configure_credentials(&mut command, &credentials).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Vec<(String, String)>>(&payload).unwrap(),
-            credentials
-        );
-        assert!(command.get_envs().any(|(name, value)| name == OPENCODE_GO_KEY && value.is_none()));
-        assert!(command.get_envs().any(|(name, value)| {
-            name == "TOKEI_PROVIDER_KEYS_STDIN" && value == Some(std::ffi::OsStr::new("1"))
-        }));
+        for value in ["saved-fixture", ""] {
+            credentials.keys = vec![(OPENCODE_GO_KEY.into(), value.into())];
+            let payload = configure_credentials(&mut command, &credentials).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Vec<(String, String)>>(&payload).unwrap(),
+                credentials.keys
+            );
+            assert!(command.get_envs().any(|(name, value)| name == OPENCODE_GO_KEY && value.is_none()));
+            for var in [OPENCODE_GO_REQUIRES_OVERRIDE, PROVIDER_KEYS_STDIN] {
+                assert!(command.get_envs().any(|(name, value)| {
+                    name == var && value == Some(std::ffi::OsStr::new("1"))
+                }));
+            }
+        }
         assert!(command.get_args().next().is_none());
+    }
+
+    #[test]
+    fn opencode_go_is_disabled_without_authorization_or_when_the_pipe_payload_is_too_large() {
+        let mut command = Command::new("fixture");
+        let cases = [
+            (false, vec![(OPENCODE_GO_KEY.into(), "saved-fixture".into())]),
+            (true, vec![(OPENCODE_GO_KEY.into(), "x".repeat(64 * 1024))]),
+            #[cfg(target_os = "linux")]
+            (true, vec![
+                ("SUB2API_API_KEY".into(), "x".repeat(64 * 1024)),
+                (OPENCODE_GO_KEY.into(), String::new()),
+            ]),
+        ];
+        for (opencode_go_enabled, keys) in cases {
+            let credentials = CollectorCredentials { keys, opencode_go_enabled };
+            assert!(configure_credentials(&mut command, &credentials).is_none());
+            assert!(command.get_envs().any(|(name, value)| {
+                name == OPENCODE_GO_QUOTA && value == Some(std::ffi::OsStr::new("0"))
+            }));
+            for var in [OPENCODE_GO_KEY, OPENCODE_GO_REQUIRES_OVERRIDE, PROVIDER_KEYS_STDIN] {
+                assert!(command.get_envs().any(|(name, value)| name == var && value.is_none()));
+            }
+        }
     }
 }
 
@@ -389,10 +447,13 @@ with tempfile.TemporaryDirectory() as fixture:
             .env("TOKEI_HOST", "tauri")
             .env("SUB2API_API_KEY", "inherited-fixture")
             .env(OPENCODE_GO_KEY, "inherited-fixture");
-        let credentials = vec![
-            ("SUB2API_API_KEY".into(), "fixture-only".into()),
-            (OPENCODE_GO_KEY.into(), "opencode-fixture".into()),
-        ];
+        let credentials = CollectorCredentials {
+            keys: vec![
+                ("SUB2API_API_KEY".into(), "fixture-only".into()),
+                (OPENCODE_GO_KEY.into(), "opencode-fixture".into()),
+            ],
+            opencode_go_enabled: true,
+        };
         let payload = configure_credentials(&mut command, &credentials).unwrap();
         let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(&payload).unwrap();

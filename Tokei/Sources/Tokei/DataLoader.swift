@@ -774,16 +774,19 @@ final class DataLoader {
             environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
         }
         let localOnly = args.contains("--local-only")
-        let syncOnly = args.contains("--write-sync")
+        let openCodeGoLookup = args.contains("--json") &&
+            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" }
         let openCodeGoKey = ProviderCredentialStore.openCodeGoEnvironmentKey
         environment.removeValue(forKey: openCodeGoKey)
+        environment.removeValue(forKey: "TOKEI_OPENCODE_GO_QUOTA")
+        environment.removeValue(forKey: "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE")
         environment.removeValue(forKey: "TOKEI_PROVIDER_KEYS_STDIN")
-        if localOnly || syncOnly {
+        if !openCodeGoLookup {
             environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
         }
         var openCodeGoInput: (writer: FileHandle, data: Data)?
         if !localOnly {
-            var overrides = ProviderCredentialStore.environmentOverrides(includeOpenCodeGo: !syncOnly)
+            var overrides = ProviderCredentialStore.environmentOverrides(includeOpenCodeGo: openCodeGoLookup)
             if let token = overrides.removeValue(forKey: openCodeGoKey) {
                 let pipe = Pipe()
                 let writer = pipe.fileHandleForWriting
@@ -795,6 +798,7 @@ final class DataLoader {
                     openCodeGoInput = (writer, data)
                     environment["TOKEI_HOST"] = "macos"
                     environment["TOKEI_PROVIDER_KEYS_STDIN"] = "1"
+                    environment["TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE"] = "1"
                 } else {
                     environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
                 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=21
+# TOKEI_COLLECTOR_REVISION=22
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -10427,6 +10427,7 @@ def _opencode_go_account_key(value, key_type):
 
 
 def _opencode_go_local_key():
+    """Return None for a missing Go entry and an empty string for an unreadable one."""
     data_dirs = _opencode_data_dirs()
     db_override = os.environ.get("OPENCODE_DB")
     if db_override == ":memory:":
@@ -10439,7 +10440,8 @@ def _opencode_go_local_key():
         from contextlib import closing
 
         try:
-            with closing(_sqlite_open_readonly(db_path, timeout=1)) as connection:
+            # A busy credential DB must not be reopened as immutable, which can read an old key.
+            with closing(sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.1)) as connection:
                 credential_table = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential'"
                 ).fetchone()
@@ -10450,22 +10452,37 @@ def _opencode_go_local_key():
                         "ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
                         ("opencode-go",),
                     ).fetchone()
-                    return _opencode_go_account_key(json.loads(row[0]), "key") if row else None
+                    if row is not None:
+                        return _opencode_go_account_key(json.loads(row[0]), "key") or ""
+                    return None
         except (OSError, sqlite3.Error, TypeError, ValueError):
-            return None
+            return ""
 
     auth_path = _first_existing_file(os.path.join(root, "auth.json") for root in data_dirs)
-    auth = _load_json(auth_path, {}) if auth_path else {}
-    return _opencode_go_account_key(auth.get("opencode-go"), "api") if isinstance(auth, dict) else None
+    if not auth_path:
+        return None
+    auth = _load_json(auth_path, None)
+    if not isinstance(auth, dict):
+        return ""
+    if "opencode-go" in auth:
+        return _opencode_go_account_key(auth["opencode-go"], "api") or ""
+    return None
 
 
 def _opencode_go_key():
     name = "TOKEI_OPENCODE_GO_API_KEY"
-    override = _PIPED_PROVIDER_KEYS.get(name) or os.environ.get(name, "")
+    if name in _PIPED_PROVIDER_KEYS or os.environ.get("TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE") == "1":
+        # An unreadable override or a failed pipe must not switch the account.
+        return _PIPED_PROVIDER_KEYS.get(name, "").strip()
+    override = os.environ.get(name, "").strip()
+    if override:
+        return override
+    local_key = _opencode_go_local_key()
+    if local_key is not None:
+        return local_key
     # OpenCode's provider catalog also uses OPENCODE_API_KEY for opencode-go.
-    return (override.strip() or _opencode_go_local_key()
-            or os.environ.get("OPENCODE_GO_API_KEY", "").strip()
-            or os.environ.get("OPENCODE_API_KEY", "").strip())
+    return (os.environ.get("OPENCODE_GO_API_KEY", "").strip()
+            or os.environ.get("OPENCODE_API_KEY", "").strip() or None)
 
 
 def _normalize_opencode_go_quota(payload, updated):
@@ -10490,8 +10507,10 @@ def scan_opencode_go_quota():
     if not _provider_quota_enabled(provider):
         return {}
     key = _opencode_go_key()
-    if not key:
+    if key is None:
         return {"available": False, "status": "missing_key"}
+    if key == "":
+        return {"available": False, "status": "unavailable"}
     if not re.fullmatch(r"[\x21-\x7e]+", key):
         return {"available": False, "status": "invalid_key"}
 
@@ -10525,7 +10544,7 @@ def scan_opencode_go_quota():
     return {"available": False, "status": "unavailable"}
 
 
-def scan_provider_quotas(errors=None):
+def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     all_scans = {
@@ -10539,7 +10558,7 @@ def scan_provider_quotas(errors=None):
     }
     result = {name: {} for name in (*all_scans, "cursor", "grok_bot")}
     scans = {name: scan for name, scan in all_scans.items()
-             if _provider_quota_enabled(name)}
+             if (name != "opencode_go" or opencode_go_quota) and _provider_quota_enabled(name)}
     cursor_enabled = _provider_quota_enabled("cursor")
     grok_bot_enabled = _provider_quota_enabled("grok_bot")
     if cursor_enabled or grok_bot_enabled:
@@ -17821,7 +17840,7 @@ def scan_claude_plan():
 
 
 @_with_scan_cache_lock
-def compute(local_only=False):
+def compute(local_only=False, *, opencode_go_quota=False):
     bounds = range_bounds()
     cache = _load_scan_cache()
     errors = {}
@@ -18065,7 +18084,7 @@ def compute(local_only=False):
         kimi_limits, kimi_plan, kimi_updated = kimi_live if kimi_live else (None, None, None)
         kimi_quota = _kimi_quota_values(kimi_limits, updated_at=kimi_updated)
         grok_bot_cache_key = _grok_bot_provider_days_cache_key()
-        provider_quotas = scan_provider_quotas(errors)
+        provider_quotas = scan_provider_quotas(errors, opencode_go_quota=opencode_go_quota)
         _cache_dashboard_days(
             cache, _CURSOR_PROVIDER_DAYS_CACHE_KEY,
             ((provider_quotas.get("cursor") or {}).get("usage") or {}).get("days", {}))
@@ -18442,12 +18461,13 @@ def _pricing_metadata():
 
 
 def main_json():
-    d = compute(local_only="--local-only" in sys.argv)
+    local_only = "--local-only" in sys.argv
+    d = compute(local_only=local_only, opencode_go_quota=not local_only)
     d["_pricing"] = _pricing_metadata()
     print(json.dumps(d, ensure_ascii=False))
     if "--no-sync-snapshot" not in sys.argv:
         _write_configured_sync_snapshot(d)
-    if "--local-only" not in sys.argv:
+    if not local_only:
         _schedule_pricing_refresh(d)
 
 

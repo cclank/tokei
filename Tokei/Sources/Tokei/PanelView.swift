@@ -4025,12 +4025,13 @@ struct PanelView: View {
     /// 新 Provider 默认关闭；Antigravity 跟随现有 Gemini / Antigravity 卡片开关。
     static func syncProviderQuotaConfigOnLaunch() {
         let defaults = UserDefaults.standard
+        defaults.set(ProviderCredentialStore.openCodeGoQuotaEnabled,
+                     forKey: "openCodeGoQuotaEnabled")
         let settings: [(String, String, Bool)] = [
             ("antigravity", "showGemini", true),
             ("devin", "showDevin", true),
             ("cursor", "showCursor", false),
             ("grok_bot", "grokBotQuotaEnabled", false),
-            ("opencode_go", "openCodeGoQuotaEnabled", false),
             ("zed", "showZed", false),
             ("sub2api", "showSub2API", false),
             ("zai", "showZai", false),

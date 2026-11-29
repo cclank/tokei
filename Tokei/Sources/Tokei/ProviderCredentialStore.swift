@@ -17,6 +17,8 @@ enum ProviderCredentialStore {
     private static let service = "com.tokei.app.provider-api-key.test." + UUID().uuidString
     private static let testKeychainURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("tokei-provider-" + UUID().uuidString + ".keychain-db")
+    static let providerConfigURL = testKeychainURL.deletingPathExtension().appendingPathExtension("json")
+    static var simulateLockedOpenCodeGoKeychain = false
     private static let testKeychain: SecKeychain = {
         let password = Data("tokei-provider-test".utf8)
         var keychain: SecKeychain?
@@ -42,6 +44,8 @@ enum ProviderCredentialStore {
     // tied to a one-off code hash. Do not probe the old service: macOS can block
     // indefinitely while decrypting those items even when UI is disabled.
     private static let service = "com.tokei.app.provider-api-key.v2"
+    private static let providerConfigURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".tokei/config.json")
 #endif
     private static let interactionLock = NSLock()
     private static let clearedMarker = "__TOKEI_PROVIDER_CLEARED_V1__"
@@ -50,19 +54,24 @@ enum ProviderCredentialStore {
 #if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
     static func purgeTestItems() {
         for provider in [ProviderSecret.sub2api, .zai, .minimax, .openCodeGo] {
-            _ = SecItemDelete(baseQuery(for: provider, service: service) as CFDictionary)
+            var query = baseQuery(for: provider, service: service)
+            applyNoUI(to: &query)
+            _ = withoutKeychainUI { SecItemDelete(query as CFDictionary) }
         }
     }
 
     static func destroyTestKeychain() {
         _ = SecKeychainDelete(testKeychain)
         try? FileManager.default.removeItem(at: testKeychainURL)
+        try? FileManager.default.removeItem(at: providerConfigURL)
     }
+
 #endif
 
     private enum TokenLookup {
         case missing
         case cleared
+        case unavailable
         case value(String)
     }
 
@@ -83,7 +92,7 @@ enum ProviderCredentialStore {
     static func token(for provider: ProviderSecret) -> String? {
         switch tokenLookup(for: provider, service: service) {
         case .value(let value): return value
-        case .cleared, .missing: return nil
+        case .cleared, .missing, .unavailable: return nil
         }
     }
 
@@ -91,20 +100,39 @@ enum ProviderCredentialStore {
         for provider: ProviderSecret,
         service: String
     ) -> TokenLookup {
+        if provider == .openCodeGo && !openCodeGoKeychainsUnlocked() { return .unavailable }
         var query = baseQuery(for: provider, service: service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         applyNoUI(to: &query)
         var result: AnyObject?
         let status = withoutKeychainUI { SecItemCopyMatching(query as CFDictionary, &result) }
+        if status == errSecItemNotFound { return .missing }
         guard status == errSecSuccess,
-              let data = result as? Data else { return .missing }
-        guard let rawValue = String(data: data, encoding: .utf8) else { return .cleared }
+              let data = result as? Data,
+              let rawValue = String(data: data, encoding: .utf8) else { return .unavailable }
         if rawValue == clearedMarker { return .cleared }
         let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard
               !value.isEmpty else { return .cleared }
         return .value(value)
+    }
+
+    private static func openCodeGoKeychainsUnlocked() -> Bool {
+#if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
+        if simulateLockedOpenCodeGoKeychain { return false }
+        let keychains = [testKeychain]
+#else
+        var searchList: CFArray?
+        guard SecKeychainCopySearchList(&searchList) == errSecSuccess,
+              let keychains = searchList as? [SecKeychain], !keychains.isEmpty else { return false }
+#endif
+        // Check lock state before requesting any secret data on legacy Keychains.
+        return keychains.allSatisfy { keychain in
+            var status: SecKeychainStatus = 0
+            return SecKeychainGetStatus(keychain, &status) == errSecSuccess &&
+                (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0
+        }
     }
 
     @discardableResult
@@ -164,15 +192,22 @@ enum ProviderCredentialStore {
         if providerQuotaEnabled("minimax"), let token = token(for: .minimax) {
             result["TOKEI_MINIMAX_API_KEY"] = token
         }
-        if includeOpenCodeGo, providerQuotaEnabled(ProviderSecret.openCodeGo.rawValue),
-           let token = token(for: .openCodeGo) {
-            result[openCodeGoEnvironmentKey] = token
+        if includeOpenCodeGo, openCodeGoQuotaEnabled {
+            switch tokenLookup(for: .openCodeGo, service: service) {
+            case .value(let token): result[openCodeGoEnvironmentKey] = token
+            case .unavailable: result[openCodeGoEnvironmentKey] = ""
+            case .cleared, .missing: break
+            }
         }
         if providerQuotaEnabled("zed"), let credentials = zedCredentials() {
             result["TOKEI_ZED_USER_ID"] = credentials.userID
             result["TOKEI_ZED_ACCESS_TOKEN"] = credentials.accessToken
         }
         return result
+    }
+
+    static var openCodeGoQuotaEnabled: Bool {
+        providerQuotaEnabled(ProviderSecret.openCodeGo.rawValue)
     }
 
     private static func baseQuery(
@@ -198,15 +233,23 @@ enum ProviderCredentialStore {
     }
 
     private static func providerQuotaEnabled(_ provider: String) -> Bool {
-        let envKey = "TOKEI_\(provider.uppercased())_QUOTA"
-        if ProcessInfo.processInfo.environment[envKey] == "1" { return true }
-        if ProcessInfo.processInfo.environment[envKey] == "0" { return false }
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".tokei/config.json")
-        guard let data = try? Data(contentsOf: url),
+        let openCodeGo = provider == ProviderSecret.openCodeGo.rawValue
+        if !openCodeGo {
+            let envKey = "TOKEI_\(provider.uppercased())_QUOTA"
+            if ProcessInfo.processInfo.environment[envKey] == "1" { return true }
+            if ProcessInfo.processInfo.environment[envKey] == "0" { return false }
+        }
+        guard let data = try? Data(contentsOf: providerConfigURL),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
-        return object["\(provider)_quota_enabled"] as? Bool ?? false
+        let setting = object["\(provider)_quota_enabled"]
+        if openCodeGo {
+            // NSNumber also bridges 1 to Bool. Require the explicit JSON consent value.
+            guard let consent = setting as? NSNumber,
+                  CFGetTypeID(consent) == CFBooleanGetTypeID() else { return false }
+            return consent.boolValue
+        }
+        return setting as? Bool ?? false
     }
 
     private struct ZedSettings: Decodable {

@@ -98,13 +98,13 @@ test("The startup preview caches OpenCode usage ranges only", () => {
   assert.deepEqual(usage.opencode.quota, quota);
 });
 
-test("Collector opt-out overrides a previously enabled WebView preference at startup", async () => {
+test("Startup mirrors only explicit native OpenCode Go consent without writing it", async () => {
   const startupRuntime = await testRuntime();
-  startupRuntime.pref("openCodeGoQuotaEnabled", true);
+  let saved;
   let patch;
   window.__TAURI_INTERNALS__ = {
     async invoke(command, args) {
-      if (command === "read_tokei_config") return { opencode_go_quota_enabled: false };
+      if (command === "read_tokei_config") return saved;
       if (command === "update_tokei_config") patch = args.patch;
       if (command === "has_secret") return false;
     },
@@ -112,9 +112,21 @@ test("Collector opt-out overrides a previously enabled WebView preference at sta
   try {
     const { syncCollectorConfigOnLaunch } = await startupRuntime.load("src/pages/settings/collectorConfig.ts");
     const { getPref } = await startupRuntime.load("src/lib/prefs.ts");
-    await syncCollectorConfigOnLaunch();
-    assert.equal(getPref("openCodeGoQuotaEnabled", true), false);
-    assert.equal(patch.opencode_go_quota_enabled, false);
+    for (const [config, enabled] of [
+      [{}, false],
+      [{ opencode_go_quota_enabled: "true" }, false],
+      [{ opencode_go_quota_enabled: 1 }, false],
+      [{ opencode_go_quota_enabled: false }, false],
+      [{ opencode_go_quota_enabled: true }, true],
+    ]) {
+      saved = config;
+      patch = undefined;
+      startupRuntime.pref("openCodeGoQuotaEnabled", !enabled);
+      await syncCollectorConfigOnLaunch();
+      assert.equal(getPref("openCodeGoQuotaEnabled", !enabled), enabled);
+      assert.ok(patch);
+      assert.equal(Object.hasOwn(patch, "opencode_go_quota_enabled"), false);
+    }
   } finally {
     await startupRuntime.close();
   }

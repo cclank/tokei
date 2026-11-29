@@ -152,13 +152,20 @@ fn linux_secret_items<'a>(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_secret_value(service: &dbus_secret_service::SecretService, provider: &str) -> Option<String> {
-    let items = linux_secret_items(service, provider).ok()?;
-    if !items.locked.is_empty() || items.unlocked.len() != 1 {
-        return None;
+fn linux_secret_value(
+    service: &dbus_secret_service::SecretService,
+    provider: &str,
+) -> Result<Option<String>, ()> {
+    let items = linux_secret_items(service, provider).map_err(|_| ())?;
+    match (items.locked.as_slice(), items.unlocked.as_slice()) {
+        ([], []) => Ok(None),
+        ([], [item]) => {
+            // GetSecret can fail if the item locks after SearchItems. Never call Unlock.
+            let secret = item.get_secret().map_err(|_| ())?;
+            String::from_utf8(secret).map(Some).map_err(|_| ())
+        }
+        _ => Err(()),
     }
-    // GetSecret can fail if the item locks after SearchItems. Never call Unlock.
-    String::from_utf8(items.unlocked[0].get_secret().ok()?).ok()
 }
 
 /// 只回答有没有存，不把 Key 本身交给前端。
@@ -202,23 +209,35 @@ fn opencode_go_enabled(config: &Map<String, Value>) -> bool {
     config.get("opencode_go_quota_enabled").and_then(Value::as_bool) == Some(true)
 }
 
+fn opencode_go_live_json(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--json")
+        && args.iter().all(|arg| matches!(arg.as_str(), "--json" | "--no-sync-snapshot"))
+}
+
+#[derive(Default)]
+pub(crate) struct CollectorCredentials {
+    pub keys: Vec<(String, String)>,
+    pub opencode_go_enabled: bool,
+}
+
 /// Read credentials for the current collector invocation.
-pub fn collector_credentials(args: &[String]) -> Vec<(String, String)> {
+pub(crate) fn collector_credentials(args: &[String]) -> CollectorCredentials {
     if args.iter().any(|arg| arg == "--local-only") {
-        return Vec::new();
+        return CollectorCredentials::default();
     }
-    let live_json = args.iter().any(|arg| arg == "--json");
+    let go_live_json = opencode_go_live_json(args);
     #[cfg(target_os = "linux")]
     {
-        if !live_json {
-            return Vec::new();
+        if !args.iter().any(|arg| arg == "--json") {
+            return CollectorCredentials::default();
         }
         let config = read_config().unwrap_or_default();
+        let opencode_go_enabled = go_live_json && opencode_go_enabled(&config);
         let enabled = SECRETS
             .iter()
             .filter(|(provider, name)| {
                 if *name == OPENCODE_GO_KEY {
-                    return opencode_go_enabled(&config);
+                    return opencode_go_enabled;
                 }
                 let env = format!("TOKEI_{}_QUOTA", provider.to_ascii_uppercase());
                 match std::env::var(env).as_deref() {
@@ -230,38 +249,77 @@ pub fn collector_credentials(args: &[String]) -> Vec<(String, String)> {
             })
             .collect::<Vec<_>>();
         if enabled.is_empty() {
-            return Vec::new();
+            return CollectorCredentials::default();
         }
         let service = linux_secret_service().ok();
-        return enabled
+        let keys = enabled
             .into_iter()
             .filter_map(|(provider, name)| {
                 let stored = service
                     .as_ref()
-                    .and_then(|service| linux_secret_value(service, provider))
-                    .filter(|value| !value.is_empty());
-                // Without an override, the collector can reuse OpenCode's own credential.
+                    .ok_or(())
+                    .and_then(|service| linux_secret_value(service, provider));
                 let value = if *name == OPENCODE_GO_KEY {
-                    stored
+                    // The empty entry prevents automatic discovery when the vault cannot be read.
+                    stored.unwrap_or_else(|()| Some(String::new()))
                 } else {
-                    stored.or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
+                    stored
+                        .ok()
+                        .flatten()
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
                 }?;
                 Some((name.to_string(), value))
             })
             .collect();
+        CollectorCredentials { keys, opencode_go_enabled }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let read_opencode_go =
-            live_json && read_config().is_ok_and(|config| opencode_go_enabled(&config));
-        SECRETS
+        let opencode_go_enabled =
+            go_live_json && read_config().is_ok_and(|config| opencode_go_enabled(&config));
+        let keys = SECRETS
             .iter()
-            .filter(|(_, name)| *name != OPENCODE_GO_KEY || read_opencode_go)
-            .filter_map(|(provider, env)| {
-                let value = keyring::Entry::new(KEYRING_SERVICE, provider).ok()?.get_password().ok()?;
-                (!value.is_empty()).then(|| (env.to_string(), value))
+            .filter(|(_, name)| *name != OPENCODE_GO_KEY || opencode_go_enabled)
+            .filter_map(|(provider, name)| {
+                let stored = keyring::Entry::new(KEYRING_SERVICE, provider)
+                    .and_then(|entry| entry.get_password());
+                let value = if *name == OPENCODE_GO_KEY {
+                    match stored {
+                        Err(keyring::Error::NoEntry) => None,
+                        result => Some(result.unwrap_or_default()),
+                    }
+                } else {
+                    stored.ok().filter(|value| !value.is_empty())
+                }?;
+                Some((name.to_string(), value))
             })
-            .collect()
+            .collect();
+        CollectorCredentials { keys, opencode_go_enabled }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_go_accepts_only_live_json_modes() {
+        for (flags, expected) in [
+            (&["--json"][..], true),
+            (&["--json", "--no-sync-snapshot"], true),
+            (&[], false),
+            (&["--no-sync-snapshot"], false),
+            (&["--projects"], false),
+            (&["--write-sync"], false),
+            (&["--json", "--local-only"], false),
+            (&["--json", "--projects"], false),
+            (&["--write-sync", "--json"], false),
+            (&["--json", "--quota-detail"], false),
+        ] {
+            let args = flags.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            assert_eq!(opencode_go_live_json(&args), expected, "{flags:?}");
+        }
     }
 }
 
@@ -275,28 +333,35 @@ mod linux_tests {
         assert_eq!(std::env::var("TOKEI_TEST_LINUX_KEYRING").as_deref(), Ok("1"));
         set_secret("sub2api".into(), "synthetic-enabled-key".into()).unwrap();
         set_secret("zai".into(), "synthetic-disabled-key".into()).unwrap();
-        set_secret("opencode_go".into(), "synthetic-opencode-key".into()).unwrap();
         let config = serde_json::json!({"sub2api_quota_enabled": true, "zai_quota_enabled": false});
         update_tokei_config(config.as_object().unwrap().clone()).unwrap();
 
         let refresh = vec!["--json".into()];
-        assert_eq!(
-            collector_credentials(&refresh),
-            vec![("SUB2API_API_KEY".into(), "synthetic-enabled-key".into())]
-        );
+        let sub2api = ("SUB2API_API_KEY".to_owned(), "synthetic-enabled-key".to_owned());
+        let disabled = collector_credentials(&refresh);
+        assert!(!disabled.opencode_go_enabled);
+        assert_eq!(disabled.keys, vec![sub2api.clone()]);
         update_tokei_config(Map::from_iter([(
             "opencode_go_quota_enabled".into(),
             Value::Bool(true),
         )]))
         .unwrap();
+        let absent = collector_credentials(&refresh);
+        assert!(absent.opencode_go_enabled);
+        assert_eq!(absent.keys, vec![sub2api.clone()]);
+        set_secret("opencode_go".into(), "synthetic-opencode-key".into()).unwrap();
+        let enabled = collector_credentials(&refresh);
+        assert!(enabled.opencode_go_enabled);
         assert_eq!(
-            collector_credentials(&refresh),
+            enabled.keys,
             vec![
-                ("SUB2API_API_KEY".into(), "synthetic-enabled-key".into()),
+                sub2api,
                 (OPENCODE_GO_KEY.into(), "synthetic-opencode-key".into()),
             ]
         );
-        assert!(collector_credentials(&["--json".into(), "--local-only".into()]).is_empty());
+        let local = collector_credentials(&["--json".into(), "--local-only".into()]);
+        assert!(!local.opencode_go_enabled);
+        assert!(local.keys.is_empty());
 
         let service = linux_secret_service().unwrap();
         let collection = service.get_default_collection().unwrap();
@@ -304,7 +369,9 @@ mod linux_tests {
         let items = linux_secret_items(&service, "sub2api").unwrap();
         assert!(items.unlocked.is_empty());
         assert_eq!(items.locked.len(), 1);
-        assert!(collector_credentials(&refresh).is_empty());
+        let locked = collector_credentials(&refresh);
+        assert!(locked.opencode_go_enabled);
+        assert_eq!(locked.keys, vec![(OPENCODE_GO_KEY.to_owned(), String::new())]);
         assert!(collection.is_locked().unwrap());
     }
 }

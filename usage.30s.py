@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=22
+# TOKEI_COLLECTOR_REVISION=23
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -7624,7 +7624,7 @@ def _save_provider_quota_attempt(provider, marker, attempted_at=None, result="fa
 
 def _provider_json_request(url, *, headers=None, method="GET", body=None, timeout=5,
                            max_bytes=_PROVIDER_QUOTA_MAX_RESPONSE_BYTES,
-                           allow_insecure_loopback_tls=False):
+                           allow_insecure_loopback_tls=False, include_http_status=False):
     import ipaddress
     import ssl
     import urllib.error
@@ -7661,17 +7661,21 @@ def _provider_json_request(url, *, headers=None, method="GET", body=None, timeou
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(request, timeout=timeout) as response:
+            status = response.status if include_http_status else None
             data = response.read(max_bytes + 1)
     except urllib.error.HTTPError as error:
-        status = error.code
-        error.close()
-        raise RuntimeError(f"HTTP {status}") from error
+        with error:
+            if not include_http_status:
+                raise RuntimeError(f"HTTP {error.code}") from error
+            status = error.code
+            data = error.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError("provider response too large")
     try:
-        return json.loads(data.decode("utf-8"))
+        payload = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
         raise ValueError("provider response was not valid JSON") from error
+    return (status, payload) if include_http_status else payload
 
 
 # ----- Cursor -----
@@ -10412,6 +10416,7 @@ def scan_minimax_quota():
 # ----- OpenCode Go -----
 
 _OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+_OPENCODE_GO_MAX_RESPONSE_BYTES = 64 * 1024
 _OPENCODE_GO_METERS = (
     ("rolling", "opencode-go-5h", "5 小时", 5 * 60),
     ("weekly", "opencode-go-weekly", "周", 7 * 24 * 60),
@@ -10485,6 +10490,42 @@ def _opencode_go_key():
             or os.environ.get("OPENCODE_API_KEY", "").strip() or None)
 
 
+def _opencode_go_usage_request(key):
+    # OpenCode documents curl for this endpoint. Cloudflare can block urllib before auth (#167).
+    paths = ("/usr/bin/curl", "/bin/curl")
+    if _IS_WINDOWS:
+        windows_root = os.environ.get("SystemRoot", "")
+        paths = (os.path.join(windows_root, "System32", "curl.exe"),) \
+            if os.path.isabs(windows_root) else ()
+    curl = _first_existing_file(paths)
+    authorization = f"Bearer {key}"
+    if curl is None:
+        return _provider_json_request(
+            _OPENCODE_GO_USAGE_URL, headers={"Authorization": authorization},
+            max_bytes=_OPENCODE_GO_MAX_RESPONSE_BYTES, include_http_status=True)
+
+    env = os.environ.copy()
+    for name in (*_PROVIDER_KEY_NAMES, "OPENCODE_GO_API_KEY", "OPENCODE_API_KEY", "SSLKEYLOGFILE"):
+        env.pop(name, None)
+    max_bytes = str(_OPENCODE_GO_MAX_RESPONSE_BYTES)
+    # -q skips curlrc. The header goes through stdin and redirects are disabled.
+    # The rate and time limits bound output even with older curl and chunked responses.
+    result = subprocess.run(
+        [curl, "-q", "--silent", "--proto", "=https", "--max-time", "5",
+         "--max-filesize", max_bytes, "--limit-rate", max_bytes, "--header", "@-",
+         "--header", "Accept: application/json", "--write-out", r"\n%{http_code}",
+         "--url", _OPENCODE_GO_USAGE_URL],
+        input=f"Authorization: {authorization}\n".encode("ascii"),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=6, env=env, **_NO_WINDOW,
+    )
+    body, _, status = result.stdout.rpartition(b"\n")
+    if result.returncode or not re.fullmatch(rb"[1-5][0-9]{2}", status) \
+            or len(body) > _OPENCODE_GO_MAX_RESPONSE_BYTES:
+        raise ValueError("OpenCode Go request failed")
+    return int(status), json.loads(body.decode("utf-8"))
+
+
 def _normalize_opencode_go_quota(payload, updated):
     meters = payload.get("usage") if isinstance(payload, dict) else None
     windows = []
@@ -10515,26 +10556,33 @@ def scan_opencode_go_quota():
         return {"available": False, "status": "invalid_key"}
 
     now = int(datetime.now().timestamp())
-    marker = _provider_credential_marker(provider, key)
+    # Refresh cached rejections from collectors that classified every 403 as no_subscription.
+    marker = _provider_credential_marker(provider, key, "usage-v2")
     cached = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now)
     if cached and all(window["reset"] > now for window in cached.get("windows", [])):
         return cached
 
     if not _provider_quota_recent_attempt_result(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now):
         try:
-            payload = _provider_json_request(
-                _OPENCODE_GO_USAGE_URL, headers={"Authorization": f"Bearer {key}"}, max_bytes=64 * 1024)
-        except Exception as error:
-            # Only fixed status codes are used. Error bodies/headers never reach snapshots or diagnostics.
-            status = {"HTTP 401": "invalid_key", "HTTP 403": "no_subscription"}.get(str(error))
+            http_status, payload = _opencode_go_usage_request(key)
+        except Exception:
+            pass
+        else:
+            status = None
+            if http_status == 401:
+                status = "invalid_key"
+            elif http_status == 403 and isinstance(payload, dict) and payload.get("type") == "error":
+                error = payload.get("error")
+                if isinstance(error, dict) and error.get("type") == "EntitlementError":
+                    status = "no_subscription"
+            elif http_status == 200:
+                quota = _normalize_opencode_go_quota(payload, now)
+                if quota["available"]:
+                    _save_provider_quota_cache(provider, marker, quota, fetched_at=now)
+                    return quota
             if status:
                 quota = {"available": False, "status": status}
                 _save_provider_quota_cache(provider, marker, quota, fetched_at=now, cache_unavailable=True)
-                return quota
-        else:
-            quota = _normalize_opencode_go_quota(payload, now)
-            if quota["available"]:
-                _save_provider_quota_cache(provider, marker, quota, fetched_at=now)
                 return quota
         _save_provider_quota_attempt(provider, marker, attempted_at=now)
 

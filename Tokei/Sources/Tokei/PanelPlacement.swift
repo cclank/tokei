@@ -1,8 +1,10 @@
 import AppKit
 import Combine
 import SwiftUI
+import os
 
 enum PanelPlacement {
+    static let sizingLog = OSSignposter(subsystem: "com.tokei.app", category: "Panel sizing")
     static let verticalMargin: CGFloat = 40
     /// 面板最多占屏幕可见高度的多少。
     ///
@@ -32,7 +34,8 @@ enum PanelPlacement {
 
     /// Card ranges share a width. Once a range fills the screen the remaining heights cannot affect placement.
     @MainActor static func measure<Range: Hashable, Content: View>(
-        _ ranges: [Range], ceiling: CGFloat, content: (Range) -> Content
+        _ ranges: [Range], ceiling: CGFloat, layoutBeforeFitting: Bool = true,
+        onTaller: ((Range) -> Void)? = nil, content: (Range) -> Content
     ) -> CGSize {
         guard let first = ranges.first else { return .zero }
         // A distinct identity installs the selected range's initial @State on the reused host.
@@ -41,10 +44,14 @@ enum PanelPlacement {
         let proposal = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         var best = CGSize.zero
         for (index, range) in ranges.enumerated() {
+            let step = sizingLog.beginInterval("Fit candidate", id: sizingLog.makeSignpostID(),
+                                               "candidate=\(String(describing: range), privacy: .public)")
+            defer { sizingLog.endInterval("Fit candidate", step) }
             if index > 0 { host.rootView = content(range).id(range) }
-            host.view.layoutSubtreeIfNeeded()
+            if layoutBeforeFitting { host.view.layoutSubtreeIfNeeded() }
             let size = host.sizeThatFits(in: proposal)
             guard size.width > 0 && size.height > 0 else { continue }
+            if size.height > best.height { onTaller?(range) }
             best = CGSize(width: max(best.width, size.width), height: max(best.height, size.height))
             if best.height >= ceiling { break }
         }
@@ -71,6 +78,29 @@ enum PanelPlacement {
             ? max(contentSize.width, minimumWidth)
             : provisionalSize.width
         return CGSize(width: width.rounded(.up), height: height.rounded(.up))
+    }
+}
+
+enum SettingsColumn { case leading, trailing }
+
+/// At fixed column widths the natural height of the settings body is the taller column.
+struct SettingsColumns<Leading: View, Trailing: View>: View {
+    let width: CGFloat
+    let measuring: SettingsColumn?
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            Group {
+                if measuring == .trailing { Color.clear.frame(height: 0) } else { leading() }
+            }
+            .frame(width: width, alignment: .top)
+            Group {
+                if measuring == .leading { Color.clear.frame(height: 0) } else { trailing() }
+            }
+            .frame(width: width, alignment: .top)
+        }
     }
 }
 

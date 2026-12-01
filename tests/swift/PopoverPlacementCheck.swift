@@ -12,15 +12,109 @@ struct PopoverPlacementCheck {
         var body: some View { Color.clear.frame(width: 322, height: height) }
     }
 
+    @MainActor private static func checkSettingsColumns() throws {
+        for heights: (CGFloat, CGFloat) in [(900, 1200), (500, 1200), (500, 450), (450, 500)] {
+            var measured: [SettingsColumn] = []
+            var rightBuilt = false
+            func trailing() -> some View {
+                rightBuilt = true
+                return Color.clear.frame(height: heights.1)
+            }
+            func settings(_ column: SettingsColumn?) -> some View {
+                VStack(spacing: 11) {
+                    Color.clear.frame(height: 40)
+                    SettingsColumns(width: 300, measuring: column) {
+                        Color.clear.frame(height: heights.0)
+                    } trailing: {
+                        trailing()
+                    }
+                    Color.clear.frame(height: 30)
+                }
+                .fixedSize()
+            }
+            let ceiling: CGFloat = 792
+            let complete = PanelPlacement.measure([0], ceiling: ceiling) { _ in settings(nil) }
+            rightBuilt = false
+            let split = PanelPlacement.measure([SettingsColumn.leading, .trailing], ceiling: ceiling,
+                                               layoutBeforeFitting: false) { column in
+                measured.append(column)
+                return settings(column)
+            }
+            try expect(complete.width == 611 && split.width == complete.width &&
+                       min(split.height, ceiling) == min(complete.height, ceiling),
+                       "split settings probes must match the displayed two-column panel")
+            if heights.0 >= ceiling {
+                try expect(measured == [.leading] && !rightBuilt, "skip the trailing settings controls")
+            } else {
+                try expect(measured == [.leading, .trailing] && rightBuilt, "inspect both columns on taller screens")
+            }
+        }
+    }
+
+    @MainActor private static func checkCardSizing(benchmark: Bool) throws {
+        for count in [2, 32] {
+            for ceiling: CGFloat in [792, 6000] {
+                func fit(bounded: Bool) -> CGSize {
+                    PanelPlacement.measure([0], ceiling: ceiling, layoutBeforeFitting: !bounded) { _ in
+                        EqualHeightGrid(columns: 2, measurementCeiling: bounded ? ceiling : nil) {
+                            ForEach(0..<count, id: \.self) { index in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Account \(index)").font(.headline)
+                                    ForEach(0..<(index % 6 + 5), id: \.self) { row in
+                                        HStack {
+                                            Text("Model \(row)")
+                                            Spacer()
+                                            Text("123,456 tokens")
+                                        }
+                                    }
+                                }.padding(13)
+                            }
+                        }
+                        .frame(width: 640)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                let reference = fit(bounded: false), result = fit(bounded: true)
+                try expect(result.width == 640 && result.width == reference.width && result.height > 0 &&
+                           min(result.height, ceiling) == min(reference.height, ceiling),
+                           "screen-limited grid probes must match full layout")
+                if benchmark {
+                    var full = [Double](), bounded = [Double]()
+                    for i in 0..<35 {
+                        for limited in [i.isMultiple(of: 2), !i.isMultiple(of: 2)] {
+                            autoreleasepool {
+                                let start = DispatchTime.now().uptimeNanoseconds
+                                _ = fit(bounded: limited)
+                                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                                if i >= 5 {
+                                    if limited { bounded.append(ms) } else { full.append(ms) }
+                                }
+                            }
+                        }
+                    }
+                    for (label, samples) in [("full", full), ("bounded", bounded)] {
+                        let times = samples.sorted()
+                        print(String(format: "%d cards, ceiling %.0f, %@ P50 %.3f ms P95 %.3f ms",
+                                     count, Double(ceiling), label, times[14], times[28]))
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor static func main() throws {
         _ = NSApplication.shared
+        try checkSettingsColumns()
+        try checkCardSizing(benchmark: CommandLine.arguments.contains("--benchmark"))
         var measured: [Int] = []
-        let size = PanelPlacement.measure([360, 420, 440], ceiling: 410) { height in
+        var tallestRange: Int?
+        let size = PanelPlacement.measure([360, 420, 440], ceiling: 410, layoutBeforeFitting: false, onTaller: { tallestRange = $0 }) { height in
             measured.append(height)
             return RangeContent(height: CGFloat(height))
         }
         try expect(size == CGSize(width: 322, height: 420) && measured == [360, 420],
                    "a reused host must install each range's state and stop at the screen ceiling")
+        try expect(tallestRange == 420, "retain the tallest successful probe for the next opening")
         let tallest = PanelPlacement.measure([360, 420, 380], ceiling: 500) { height in
             RangeContent(height: CGFloat(height))
         }

@@ -138,61 +138,6 @@ struct Card<Content: View>: View {
     }
 }
 
-struct EqualHeightGrid: Layout {
-    var columns = 2
-    var hSpacing: CGFloat = 13
-    var vSpacing: CGFloat = 13
-
-    struct Cache {
-        var columnWidth: CGFloat? = nil
-        var rowHeights: [CGFloat] = []
-    }
-
-    // SwiftUI recreates the cache when the layout or its subviews change.
-    func makeCache(subviews: Subviews) -> Cache { Cache() }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
-        let width = proposal.width ?? 600
-        let colW = colWidth(in: width)
-        if cache.columnWidth != colW {
-            cache = Cache(columnWidth: colW, rowHeights: measureRows(at: colW, subviews: subviews))
-        }
-        let heights = cache.rowHeights
-        guard !heights.isEmpty else { return .zero }
-        let height = heights.reduce(0, +) + CGFloat(heights.count - 1) * vSpacing
-        return CGSize(width: width, height: height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
-        let colW = colWidth(in: bounds.width)
-        let heights = cache.columnWidth == colW ? cache.rowHeights : measureRows(at: colW, subviews: subviews)
-        var y = bounds.minY
-        for (rowIndex, rh) in heights.enumerated() {
-            let row = rowIndex * columns
-            for i in row..<min(row + columns, subviews.count) {
-                let x = bounds.minX + CGFloat(i - row) * (colW + hSpacing)
-                subviews[i].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
-                                  proposal: .init(width: colW, height: rh))
-            }
-            y += rh + vSpacing
-        }
-    }
-
-    private func colWidth(in total: CGFloat) -> CGFloat {
-        (total - hSpacing * CGFloat(columns - 1)) / CGFloat(columns)
-    }
-
-    private func measureRows(at columnWidth: CGFloat, subviews: Subviews) -> [CGFloat] {
-        stride(from: 0, to: subviews.count, by: columns).map { row in
-            var height: CGFloat = 0
-            for index in row..<min(row + columns, subviews.count) {
-                height = max(height, subviews[index].sizeThatFits(.init(width: columnWidth, height: nil)).height)
-            }
-            return height
-        }
-    }
-}
-
 struct MeasuredAtWidth: Layout {
     var width: CGFloat
 

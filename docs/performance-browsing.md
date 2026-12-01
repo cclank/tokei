@@ -515,3 +515,21 @@ out=$(mktemp -d)
 swiftc -O -target "$(uname -m)-apple-macosx13.0" "$src/HeatmapGridLayout.swift" "$src/HeatmapFill.swift" scripts/benchmark_heatmap_render.swift -o "$out/render"
 "$out/render"
 ```
+
+### macOS 打开面板和切换宽度时的测量
+
+宽版卡片页的离屏网格逐行累加高度。一旦已测部分达到当前屏幕上限，即可确定弹窗会被截到这个高度。显示中的网格仍测量和排列全部卡片。刷新后的第一次打开优先测上次量到的最高页签；若内容较短，仍检查其余时间范围。Gemini 账户预览更新会使旧尺寸失效。
+
+设置页两栏宽度固定，内容高度取较高的一栏。尺寸探针先测左栏和共用的页头、页脚；左栏较短时再独立测右栏，取较大值。两次探针都保留另一栏的水平空间。首页和设置页直接向离屏 host 请求尺寸，省去显式的预布局。
+
+在 32 张卡片、两列、行距 13 点、卡片高度按 100 至 260 点循环的固定样例中，792 点上限所需的显式卡片测量从 32 次降至 7 次。这是测量次数。Mac 上的下列基准对比完整与按屏幕上限提前停止的离屏布局，覆盖 2 张和 32 张卡片、792 和 6000 点上限，输出 30 次采样的 P50 和 P95。
+
+```sh
+src=Tokei/Sources/Tokei
+out=$(mktemp -d)
+swiftc -O -target "$(uname -m)-apple-macosx13.0" "$src/PanelPlacement.swift" \
+  "$src/CardGridRows.swift" "$src/EqualHeightGrid.swift" tests/swift/PopoverPlacementCheck.swift -o "$out/panel"
+"$out/panel" --benchmark
+```
+
+用 Instruments 的 os_signpost 工具录制真实打开和切页操作时，可按子系统 `com.tokei.app` 和类别 `Panel sizing` 筛选。`Measure panel` 记录一次缓存未命中的测量，`Fit candidate` 标出具体页签或设置栏。比较首帧时还需计入实际窗口的布局和显示。

@@ -156,6 +156,8 @@ struct PanelView: View {
     @ObservedObject var layout: PanelLayoutContext
     let scrollable: Bool
     private let measuring: Bool
+    private let gridMeasurementCeiling: CGFloat?
+    private let measuringSettingsColumn: SettingsColumn?
     @State private var sel: RangeKey
     @State private var claudeModelsOpen = false
     @State private var codexModelsOpen = false
@@ -195,11 +197,14 @@ struct PanelView: View {
     enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
 
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
-         measuring range: RangeKey? = nil, mode: PanelMode? = nil) {
+         measuring range: RangeKey? = nil, mode: PanelMode? = nil,
+         gridMeasurementCeiling: CGFloat? = nil, settingsColumn: SettingsColumn? = nil) {
         self.store = store
         self.layout = layout
         self.scrollable = scrollable
         measuring = range != nil
+        self.gridMeasurementCeiling = range == nil ? nil : gridMeasurementCeiling
+        measuringSettingsColumn = range == nil ? nil : settingsColumn
         _sel = State(initialValue: range ?? .today)
         _mode = State(initialValue: mode ?? Self.initialMode)
     }
@@ -809,7 +814,7 @@ struct PanelView: View {
             UsageCardOrdering.tokens(for: $0.id, usage: usage, range: sel)
         }
         if useWide {
-            EqualHeightGrid(columns: ordered.count == 1 ? 1 : 2) {
+            EqualHeightGrid(columns: ordered.count == 1 ? 1 : 2, measurementCeiling: gridMeasurementCeiling) {
                 ForEach(ordered) { item in
                     toolCard(item)
                 }
@@ -3170,15 +3175,14 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 12) {
             settingsHeader
 
-            HStack(alignment: .top, spacing: 11) {
+            SettingsColumns(width: settingsColumnWidth, measuring: measuringSettingsColumn) {
                 VStack(alignment: .leading, spacing: 11) {
                     settingsAgentsSection
                     settingsProviderQuotaSection
                     settingsDiagnosticsSection
                     settingsPricingSection
                 }
-                .frame(width: settingsColumnWidth, alignment: .top)
-
+            } trailing: {
                 VStack(alignment: .leading, spacing: 11) {
                     settingsAppearanceSection
                     settingsMenuBarSection
@@ -3189,9 +3193,7 @@ struct PanelView: View {
                     settingsSyncSection
                     if !store.syncEnabled { settingsRemoteHintSection }
                 }
-                .frame(width: settingsColumnWidth, alignment: .top)
             }
-
         }
         .onAppear {
             guard !measuring, !Shot.isOffline else { return }

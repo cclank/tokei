@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Combine
+import os
 import GrokBotBridge
 import ServiceManagement
 
@@ -343,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var anchorSpaceObserver: NSObjectProtocol?
     private var menuBarCycleObserver: AnyCancellable?
     private var measurementObservers = Set<AnyCancellable>()
+    private var tallestCardRange: RangeKey = .year
     private var cardsMeasurement: (revision: UInt64, ceiling: CGFloat, size: CGSize)?
 
 
@@ -433,6 +435,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .store(in: &measurementObservers)
         QuotaDetailRepository.shared.$payload.dropFirst()
             .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.cardsMeasurement = nil }
+            .store(in: &measurementObservers)
+        store.antigravityUpdates.$quota.dropFirst()
             .sink { [weak self] _ in self?.cardsMeasurement = nil }
             .store(in: &measurementObservers)
         store.primeCachedUsage()
@@ -694,7 +699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 滚动视图、也不把自己钉到 layout 的尺寸上，所以报出来的就是内容本身要多大。
     /// 直接问正在显示的 host 是问不出来的：它被固定画布钉死，只会回答画布的尺寸。
     ///
-    /// 只在打开之前调用，开着的时候绝不重量——见 `PanelPlacement.contentSize`。
+    /// 打开前和切换到不同宽度的页面时测量。
     @MainActor private func measuredPanelSize(ceiling: CGFloat) -> CGSize {
         // 按面板当前停留的页面量：关掉时停在设置页，重开时也得按设置页的宽度来（issue #105）。
         let cacheable = panelLayout.page == PanelView.PanelMode.cards.rawValue && store.usage != nil
@@ -704,10 +709,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return saved.size
         }
         let mode = PanelView.PanelMode(rawValue: panelLayout.page) ?? .cards
-        let ranges: [RangeKey] = mode == .cards && store.usage != nil
-            ? [.year, .month, .week, .lastWeek, .yesterday, .today] : [.today]
-        let best = PanelPlacement.measure(ranges, ceiling: ceiling) { range in
-            PanelView(store: store, layout: panelLayout, scrollable: false, measuring: range, mode: mode)
+        let log = PanelPlacement.sizingLog
+        let interval = log.beginInterval("Measure panel", id: log.makeSignpostID(),
+                                         "page=\(mode.rawValue, privacy: .public) ceiling=\(Double(ceiling))")
+        defer { log.endInterval("Measure panel", interval) }
+        if mode == .settings {
+            return PanelPlacement.measure([SettingsColumn.leading, .trailing], ceiling: ceiling,
+                                          layoutBeforeFitting: false) { column in
+                PanelView(store: store, layout: panelLayout, scrollable: false, measuring: .today,
+                          mode: .settings, settingsColumn: column)
+            }
+        }
+        // Previous measurements only determine probe order. Every tab still competes on a taller screen.
+        let ranges = cacheable ? [tallestCardRange] + RangeKey.displayCases.reversed().filter { $0 != tallestCardRange }
+                               : [.today]
+        let best = PanelPlacement.measure(ranges, ceiling: ceiling, layoutBeforeFitting: mode != .cards, onTaller: { range in
+            if cacheable { self.tallestCardRange = range }
+        }) { range in
+            PanelView(store: store, layout: panelLayout, scrollable: false, measuring: range, mode: mode,
+                      gridMeasurementCeiling: ceiling)
         }
         if cacheable && best != .zero {
             cardsMeasurement = (store.usageRevision, ceiling, best)

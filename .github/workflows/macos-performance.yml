@@ -3,15 +3,21 @@ name: macOS performance
 on:
   push:
     branches: [perf/gemini-refresh]
-    paths: [.github/workflows/macos-performance.yml]
+    paths: [.github/workflows/macos-performance.yml, scripts/benchmark_project_and_journal.py]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard macOS ARM64 runner
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
 
 permissions:
   contents: read
 
 jobs:
   benchmark:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -38,6 +44,8 @@ jobs:
             swiftc --version
             python --version
           } | tee "$RUNNER_TEMP/measurements/runner.txt"
+      - name: Project summaries and Gemini CLI journal time and allocations
+        run: python scripts/benchmark_project_and_journal.py | tee "$RUNNER_TEMP/measurements/project-journal.txt"
       - name: Local collection and subscription detail with 50,000 retained events
         run: |
           python scripts/benchmark_collector_pages.py --baseline 5ff13e3 --samples 30 \

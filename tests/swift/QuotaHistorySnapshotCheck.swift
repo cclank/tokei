@@ -61,6 +61,19 @@ struct QuotaHistorySnapshotCheck {
         precondition(overlapping.chartSeries.allSatisfy { $0.markers[0].data.count == 1 })
         precondition(overlapping.hoverSamples.last?.rows.map(\.remaining) == [100, 49])
 
+        let sparse: [QuotaHistoryPoint] = [
+            .init(timestamp: 0, claudeWeekRemaining: 3),
+            .init(timestamp: 60, claudeFiveHourRemaining: 30),
+            .init(timestamp: 120, claudeFiveHourRemaining: 70),
+            .init(timestamp: 180, claudeFiveHourRemaining: 100, claudeWeekRemaining: 90),
+            .init(timestamp: 240, claudeFiveHourRemaining: 98)
+        ]
+        let tied = QuotaHistoryProjection.latestRecovery(from: sparse, tool: .claude)
+        precondition(tied?.window == "周 · 全部" && tied?.durationMinutes == 3 && tied?.previousRemaining == 3)
+        let five = QuotaHistoryProjection.latestRecovery(from: sparse, tool: .claude, selectedWindow: "5 小时")
+        precondition(five?.remaining == 100 && five?.previousRemaining == 70)
+        precondition(QuotaHistoryProjection.latestRecovery(from: sparse, tool: .codex) == nil)
+
         let names = [[" A ", "b"], ["B", "a"], ["  "], ["A", "b"], ["A"], [" a "], []]
         let activity = names.enumerated().map { i, names in
             QuotaHistoryPoint(timestamp: i * 60, codexWeekRemaining: 75,

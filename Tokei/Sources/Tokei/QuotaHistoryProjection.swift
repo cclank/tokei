@@ -280,23 +280,26 @@ struct QuotaHistoryProjection {
         tool: QuotaHistoryTool,
         selectedWindow: String? = nil
     ) -> QuotaChangeEvent? {
-        var previous: [String: (point: QuotaHistoryPoint, remaining: Double)] = [:]
         var latest: QuotaChangeEvent?
-        let windows = tool.windowNames.filter { selectedWindow == nil || $0 == selectedWindow }
-        for point in points {
-            for window in windows {
-                guard let remaining = value(for: window, point: point, tool: tool) else { continue }
-                if let prior = previous[window], isRecovery(from: prior.remaining, to: remaining) {
+        var latestIndex = -1
+        for window in tool.windowNames where selectedWindow == nil || selectedWindow == window {
+            var newer: (index: Int, remaining: Double)?
+            for index in points.indices.reversed() {
+                if (newer?.index ?? index) < latestIndex { break }
+                guard let remaining = value(for: window, point: points[index], tool: tool) else { continue }
+                if let newer, isRecovery(from: remaining, to: newer.remaining) {
+                    let recovered = points[newer.index]
+                    // Later windows take precedence when two recoveries share a sample.
+                    latestIndex = newer.index
                     latest = QuotaChangeEvent(
-                        timestamp: Date(timeIntervalSince1970: TimeInterval(point.timestamp)),
-                        durationMinutes: max(1, (point.timestamp - prior.point.timestamp) / 60),
-                        window: window,
-                        previousRemaining: prior.remaining,
-                        remaining: remaining,
-                        activity: activity(for: point, window: window, tool: tool)
+                        timestamp: Date(timeIntervalSince1970: TimeInterval(recovered.timestamp)),
+                        durationMinutes: max(1, (recovered.timestamp - points[index].timestamp) / 60),
+                        window: window, previousRemaining: remaining, remaining: newer.remaining,
+                        activity: activity(for: recovered, window: window, tool: tool)
                     )
+                    break
                 }
-                previous[window] = (point, remaining)
+                newer = (index, remaining)
             }
         }
         return latest

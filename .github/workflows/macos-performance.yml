@@ -1,0 +1,91 @@
+name: macOS performance
+
+on:
+  push:
+    branches: [perf/gemini-refresh]
+    paths: [.github/workflows/macos-performance.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      SRC: Tokei/Sources/Tokei
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Record runner and revision
+        run: |
+          mkdir -p "$RUNNER_TEMP/measurements"
+          {
+            git rev-parse HEAD
+            sysctl -n machdep.cpu.brand_string
+            uname -m
+            sw_vers
+            swiftc --version
+            python --version
+          } | tee "$RUNNER_TEMP/measurements/runner.txt"
+      - name: Local collection and subscription detail with 50,000 retained events
+        run: |
+          python scripts/benchmark_collector_pages.py --baseline 5ff13e3 --samples 30 \
+            --events-per-session 8 --antigravity-history 50000 | tee "$RUNNER_TEMP/measurements/collector.txt"
+      - name: Native quota history before and after the five optimizations
+        if: ${{ !cancelled() }}
+        run: |
+          git show "106670c:$SRC/QuotaHistoryProjection.swift" > "$RUNNER_TEMP/PreviousProjection.swift"
+          for version in previous current; do
+            if [[ "$version" == previous ]]; then
+              projection="$RUNNER_TEMP/PreviousProjection.swift"
+            else
+              projection="$SRC/QuotaHistoryProjection.swift"
+            fi
+            swiftc -O "$SRC/QuotaHistoryPoint.swift" "$projection" scripts/benchmark_swift_quota_history.swift -o "$RUNNER_TEMP/$version"
+            "$RUNNER_TEMP/$version" 40 --week | tee "$RUNNER_TEMP/measurements/history-$version.txt"
+            sed -E 's/P95 [0-9.]+ ms/P95/' "$RUNNER_TEMP/measurements/history-$version.txt" > "$RUNNER_TEMP/$version.check"
+          done
+          diff -u "$RUNNER_TEMP/previous.check" "$RUNNER_TEMP/current.check"
+      - name: Monthly and annual token chart preparation
+        if: ${{ !cancelled() }}
+        run: |
+          swiftc -O "$SRC/QuotaDailyCharts.swift" tests/swift/QuotaDailyChartsCheck.swift -o "$RUNNER_TEMP/daily"
+          "$RUNNER_TEMP/daily" --benchmark | tee "$RUNNER_TEMP/measurements/daily.txt"
+      - name: Native panel layout
+        if: ${{ !cancelled() }}
+        run: |
+          swiftc -O -target "$(uname -m)-apple-macosx13.0" "$SRC/PanelPlacement.swift" \
+            "$SRC/CardGridRows.swift" "$SRC/EqualHeightGrid.swift" tests/swift/PopoverPlacementCheck.swift -o "$RUNNER_TEMP/panel"
+          "$RUNNER_TEMP/panel" --benchmark | tee "$RUNNER_TEMP/measurements/panel.txt"
+      - name: SwiftUI heatmap offscreen rendering
+        if: ${{ !cancelled() }}
+        run: |
+          swiftc -O -target "$(uname -m)-apple-macosx13.0" "$SRC/HeatmapGridLayout.swift" \
+            "$SRC/HeatmapFill.swift" scripts/benchmark_heatmap_render.swift -o "$RUNNER_TEMP/render"
+          "$RUNNER_TEMP/render" | tee "$RUNNER_TEMP/measurements/heatmap.txt"
+      - name: Publish measurements in the run summary
+        if: always()
+        run: |
+          shopt -s nullglob
+          for file in "$RUNNER_TEMP"/measurements/*.txt; do
+            printf '### %s\n\n```text\n' "$(basename "$file" .txt)" >> "$GITHUB_STEP_SUMMARY"
+            cat "$file" >> "$GITHUB_STEP_SUMMARY"
+            printf '```\n\n' >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-performance
+          path: ${{ runner.temp }}/measurements
+          retention-days: 7

@@ -1,6 +1,7 @@
 """Native quota-detail regressions; all input and home/cache state is synthetic."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,17 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
+class QuotaDailyChartTests(unittest.TestCase):
+    def test_calendar_boundaries_duplicate_rows_and_cache_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "daily-chart"
+            subprocess.run(["swiftc", "-module-cache-path", str(Path(directory) / "modules"),
+                            str(ROOT / "Tokei/Sources/Tokei/QuotaDailyCharts.swift"),
+                            str(ROOT / "tests/swift/QuotaDailyChartsCheck.swift"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Native Swift model tests require macOS")
@@ -48,6 +60,7 @@ class QuotaDetailModelTests(unittest.TestCase):
             binary = tmp / "quota-detail-check"
             compile_result = subprocess.run(
                 ["swiftc", "-parse-as-library", "-framework", "Combine",
+                 str(ROOT / "Tokei/Sources/Tokei/QuotaDailyCharts.swift"),
                  str(ROOT / "Tokei/Sources/Tokei/QuotaDetail.swift"),
                  str(ROOT / "tests/swift/QuotaDetailCheck.swift"), "-o", str(binary)],
                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,

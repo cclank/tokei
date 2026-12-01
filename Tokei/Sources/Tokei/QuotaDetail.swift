@@ -1,17 +1,6 @@
 import Combine
 import Foundation
 
-/// 一天的 token 消耗(来自账本,权威;旧 session 被 CLI 清理也不缩水)。
-struct QuotaDailyPoint: Codable, Identifiable {
-    var d: String
-    var c: Int
-    var x: Int
-    var g: Int
-
-    var id: String { d }
-    var total: Int { c + x + g }
-}
-
 /// 一个额度周期 = 两次「余量 100%」之间。token 已合并所有设备。
 struct QuotaCycle: Codable, Identifiable {
     var tool: String
@@ -127,7 +116,8 @@ struct QuotaCycleIndex {
 }
 
 struct QuotaDetailPayload: Codable {
-    var daily: [QuotaDailyPoint]
+    let daily: [QuotaDailyPoint]
+    let dailyCharts: QuotaDailyCharts
     let cycles: [QuotaCycle]
     var devices: [String]
     var missing: [String]
@@ -138,6 +128,7 @@ struct QuotaDetailPayload: Codable {
 
     init(daily: [QuotaDailyPoint], cycles: [QuotaCycle], devices: [String], missing: [String], now: Int) {
         self.daily = daily
+        dailyCharts = QuotaDailyCharts(daily)
         self.cycles = cycles
         self.devices = devices
         self.missing = missing

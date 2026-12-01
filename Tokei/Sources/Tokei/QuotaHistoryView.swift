@@ -550,34 +550,22 @@ struct QuotaHistoryView: View {
     // MARK: - 长跨度每日消耗
 
     private var dailyTokensSection: some View {
-        let points = recentDailyPoints
-        let claude = points.reduce(0) { $0 + $1.c }
-        let codex = points.reduce(0) { $0 + $1.x }
-        let grok = points.reduce(0) { $0 + $1.g }
+        let data = detail.payload?.dailyCharts.series(span == .year ? .year : .month) ?? QuotaDailySeries()
         return Card(tint: Theme.codex) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top, spacing: 12) {
-                    dailyStat("Claude Code", claude, Theme.claude)
-                    dailyStat("Codex", codex, Theme.codex)
-                    dailyStat("Grok", grok, Theme.grok)
-                    dailyStat(L("合计"), claude + codex + grok, Theme.tPrimary)
+                    dailyStat("Claude Code", data.claude, Theme.claude)
+                    dailyStat("Codex", data.codex, Theme.codex)
+                    dailyStat("Grok", data.grok, Theme.grok)
+                    dailyStat(L("合计"), data.claude + data.codex + data.grok, Theme.tPrimary)
                 }
-                if points.isEmpty {
+                if !data.hasRows {
                     dailyEmpty
                 } else {
-                    QuotaDailyChart(points: points)
+                    QuotaDailyChart(data: data)
                 }
             }
         }
-    }
-
-    private var recentDailyPoints: [QuotaDailyPoint] {
-        // 账本只存有用量的日子,按行数取后 N 条会跨出区间,必须按日期截断。
-        let cutoff = Calendar.current.date(
-            byAdding: .day, value: -(span.days - 1), to: Date()
-        ) ?? Date()
-        let key = Self.dayKeyFormatter.string(from: cutoff)
-        return (detail.payload?.daily ?? []).filter { $0.d >= key }
     }
 
     private func dailyStat(_ title: String, _ tokens: Int, _ tint: Color) -> some View {
@@ -849,56 +837,13 @@ struct QuotaHistoryView: View {
         return formatter
     }()
 
-    private static let dayKeyFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
 }
 
 /// 长跨度下画每日真实 token 消耗:额度% 快照只保留 7 天,月/年区间没有曲线可画。
 private struct QuotaDailyChart: View {
-    let points: [QuotaDailyPoint]
-
-    private struct Bar: Identifiable {
-        var id: String
-        var day: Date
-        var tool: String
-        var tokens: Int
-    }
-
-    private struct Series {
-        var bars: [Bar] = []
-        var pointsByDay: [Date: QuotaDailyPoint] = [:]
-        var strideDays = 1
-    }
-
-    private var series: Series {
-        var result = Series()
-        result.bars.reserveCapacity(points.count * 3)
-        for point in points {
-            guard let day = Self.dayFormatter.date(from: point.d) else { continue }
-            let start = Calendar.current.startOfDay(for: day)
-            if result.pointsByDay[start] == nil { result.pointsByDay[start] = point }
-            for (tool, tokens) in [("Claude Code", point.c), ("Codex", point.x), ("Grok", point.g)] {
-                result.bars.append(Bar(id: "\(point.d)-\(tool)", day: day, tool: tool, tokens: tokens))
-            }
-        }
-        if let first = result.pointsByDay.keys.min(), let last = result.pointsByDay.keys.max(),
-           let distance = Calendar.current.dateComponents([.day], from: first, to: last).day {
-            result.strideDays = max(1, (distance + 9) / 9)
-        }
-        return result
-    }
-
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
+    let data: QuotaDailySeries
 
     var body: some View {
-        let data = series
         Chart(data.bars) { bar in
             BarMark(
                 x: .value(L("日期"), bar.day, unit: .day),

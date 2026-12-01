@@ -347,7 +347,7 @@ git show 7f543b1:$src/QuotaDetail.swift > "$out/PreviousQuota.swift"
 swiftc -O "$src/QuotaHistoryPoint.swift" "$out/PreviousHistory.swift" scripts/benchmark_swift_quota_history.swift -o "$out/history-before"
 swiftc -O "$src/QuotaHistoryPoint.swift" "$src/QuotaHistoryProjection.swift" scripts/benchmark_swift_quota_history.swift -o "$out/history-after"
 swiftc -O -D BASELINE "$out/PreviousQuota.swift" scripts/benchmark_swift_subscription.swift -o "$out/detail-before"
-swiftc -O "$src/QuotaDetail.swift" scripts/benchmark_swift_subscription.swift -o "$out/detail-after"
+swiftc -O "$src/QuotaDailyCharts.swift" "$src/QuotaDetail.swift" scripts/benchmark_swift_subscription.swift -o "$out/detail-after"
 "$out/history-before" 80 --switch-tools
 "$out/history-after" 80 --switch-tools
 "$out/detail-before"
@@ -554,4 +554,26 @@ src=Tokei/Sources/Tokei
 out=$(mktemp -d)
 swiftc -O "$src/L10n.swift" "$src/Model.swift" tests/swift/FmtTimeCheck.swift -o "$out/labels"
 "$out/labels" --benchmark
+```
+
+### 五项独立对照
+
+基线为 `106670c`。下表来自同一台 Linux x86_64 机器，各行仅计量对应操作。Windows 页面使用 Chromium 和生产构建，Swift 使用优化构建。
+
+| 路径 | 输入与核对 | 测量结果 |
+| --- | --- | --- |
+| 回顾页每日项目 | 150 个会话，28 天，每天 8 个模型，按日比较全部项目名称 | P50 16.74 → 1.31 ms |
+| Gemini CLI 日志解析 | 5,000 条带正文的消息，后段有 667 次回退，比较完整解析结果 | P50 72.63 → 36.57 ms，Python 跟踪的峰值内存 22.7 → 2.0 MiB |
+| macOS 最近一次额度回升 | 一周 10,080 条 Codex 分钟读数。最近一次回升在第 10,001 条；另测整周没有回升 | 前者 P50 0.817 → 低于 0.001 ms，后者 0.801 → 0.010 ms |
+| Windows 重新打开额度页 | 两个工具各 100 个模型，25 次切页，计时到目标控件完成布局 | P50 6.80 → 6.20 ms，P95 10.50 → 8.00 ms，滚动帧间隔 P95 为 16.7–16.8 ms |
+| macOS 月图和年图数据准备 | 400 天账本，核对柱条数量、悬停日期、刻度间隔和三种工具的合计 | 年图 P50 原实现 10.18 ms，新快照首次 10.60 ms，同一快照重开 0.006 ms。月图依次为 0.85、1.02、0.004 ms |
+
+原生图表测试覆盖跨午夜、夏令时、重复日期和时区变化。在 Mac 上可用下列命令记录 CPU 型号、系统版本和新快照与重开两组 P50、P95。计时范围为准备图表数据，SwiftUI 绘制与窗口首帧需要另行测量。
+
+```sh
+sysctl -n machdep.cpu.brand_string
+sw_vers
+out=$(mktemp -d)
+swiftc -O Tokei/Sources/Tokei/QuotaDailyCharts.swift tests/swift/QuotaDailyChartsCheck.swift -o "$out/daily"
+"$out/daily" --benchmark
 ```

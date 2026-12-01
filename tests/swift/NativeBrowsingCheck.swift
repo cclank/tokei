@@ -62,7 +62,41 @@ struct NativeBrowsingCheck {
         precondition(snapshot == Data("{}".utf8))
     }
 
+    static func checkHeatmapGrid() {
+        for count in [35, 371] {
+            for leading in 0..<7 {
+                let dates = Array<String?>(repeating: nil, count: leading) + (0..<count).map { String($0) }
+                for rtl in [false, true] {
+                    let layout = HeatmapGridLayout(dates: dates, month: count == 35, rightToLeft: rtl)
+                    let columns = count / 7 + (leading == 0 ? 0 : 1)
+                    precondition(layout.slotCount == columns * 7)
+                    precondition(layout.size.width == CGFloat(columns) * layout.cellSize + CGFloat(columns - 1) * layout.gap)
+                    precondition(layout.size.height == 7 * layout.cellSize + 6 * layout.gap)
+                    let firstX = layout.rect(at: 0).minX
+                    precondition(firstX == (rtl ? layout.size.width - layout.cellSize : 0))
+                    for index in 0..<layout.slotCount {
+                        let rect = layout.rect(at: index)
+                        let expected = dates.indices.contains(index) ? dates[index] : nil
+                        precondition(layout.date(at: rect.origin) == expected)
+                        precondition(layout.date(at: CGPoint(x: rect.midX, y: rect.midY)) == expected)
+                        precondition(layout.date(at: CGPoint(x: rect.maxX, y: rect.midY)) == nil)
+                        precondition(layout.date(at: CGPoint(x: rect.midX, y: rect.maxY)) == nil)
+                    }
+                    precondition(layout.date(at: CGPoint(x: -0.5, y: 0)) == nil)
+                    precondition(layout.date(at: CGPoint(x: 0, y: -0.5)) == nil)
+                }
+            }
+        }
+        let empty = HeatmapGridLayout(dates: [], month: true, rightToLeft: true)
+        precondition(empty.size.width == 0 && empty.date(at: .zero) == nil)
+        for (tokens, level) in [(0, 0), (1, 1), (14, 1), (15, 2), (34, 2), (35, 3), (59, 3), (60, 4), (120, 4)] {
+            precondition(HeatmapGridLayout.level(Double(tokens), maximum: 100) == level)
+        }
+        precondition(HeatmapGridLayout.level(20, maximum: 0) == 0)
+    }
+
     static func main() {
+        checkHeatmapGrid()
         checkAccountUpdates()
         checkProjectStream()
         var calendar = Calendar(identifier: .gregorian)

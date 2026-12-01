@@ -1,6 +1,8 @@
 import Foundation
 
-struct DashboardDays {
+final class DashboardDays {
+    static let empty = DashboardDays([])
+
     let rows: [DailyCost]
     private let indexByDate: [String: Int]
     let maximumActivity: Double

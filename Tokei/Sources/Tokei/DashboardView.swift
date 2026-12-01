@@ -284,18 +284,11 @@ final class DashboardRepository {
     }
 }
 
-private struct HeatmapLayoutRange: PreferenceKey {
-    static let defaultValue: Int? = nil
-    static func reduce(value: inout Int?, nextValue: () -> Int?) {
-        value = nextValue() ?? value
-    }
-}
-
 struct DashboardView: View {
     @ObservedObject var store: Store
     var measuring = false
     private let dashboardRepository = DashboardRepository.shared
-    @State private var days = DashboardDays([])
+    @State private var days = DashboardDays.empty
     @State private var topModels: [ModelCost] = []
     @State private var topProviderModels: [ModelCost] = []
     @State private var wrapped: WrappedData? = nil
@@ -332,14 +325,11 @@ struct DashboardView: View {
                     Divider().opacity(0.15)
                     providerModelSection
                 }
-                if !days.rows.isEmpty {
-                    if let w = wrapped, !w.projects.isEmpty {
-                        Divider().opacity(0.15)
-                        projectsSection(w.projects)
-                    }
+                if !days.rows.isEmpty, let w = wrapped, !w.projects.isEmpty {
                     Divider().opacity(0.15)
-                    heatmapSection
+                    projectsSection(w.projects)
                 }
+                DashboardHeatmap(days: days, calendarDates: dashboardRepository.heatmapDates)
             }
         }
         .onAppear { loadData(showLoading: true) }
@@ -465,174 +455,6 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Heatmap
-
-    @State private var heatRange = 2  // 0=日(7天) 1=月 2=年
-    @State private var selectedCell: String? = nil
-
-    var heatmapSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(L("活跃热力"))
-                    .font(.system(size: Theme.fontSize(13), weight: .bold))
-                Spacer()
-                Picker("", selection: $heatRange) {
-                    Text(L("周")).tag(0); Text(L("月")).tag(1); Text(L("年")).tag(2)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 120)
-                .controlSize(.mini)
-                .onChange(of: heatRange) { _ in selectedCell = nil }
-            }
-            if heatRange == 0 { weekStrip } else { heatmapGrid }
-            if let sel = selectedCell, let day = days[sel] {
-                heatDetail(day)
-            }
-            heatmapLegend
-        }
-    }
-
-    func heatDetail(_ d: DailyCost) -> HeatDetailCard {
-        HeatDetailCard(day: d) { selectedCell = nil }
-    }
-
-    var weekStrip: some View {
-        let dates = dashboardRepository.heatmapDates.columns(days: 7).suffix(7)
-        let dayLabels = Fmt.weekdayLabels
-        let byDate = days
-        let maxActivity = days.maximumActivity
-
-        return HStack(alignment: .top, spacing: 4) {
-            VStack(spacing: 2) {
-                ForEach(0..<7, id: \.self) { r in
-                    Text(dayLabels[r])
-                        .font(.system(size: Theme.fontSize(8), weight: .medium))
-                        .foregroundStyle(Theme.tTertiary)
-                        .frame(width: 14, height: 20)
-                }
-            }
-            VStack(spacing: 2) {
-                ForEach(dates, id: \.self) { date in
-                    let ds = date ?? ""
-                    let day = byDate[ds]
-                    let activity = Double(day?.tokens ?? 0)
-                    let cost = day?.total ?? 0
-                    HStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(heatColor(activity: activity, max: maxActivity))
-                            .frame(width: 20, height: 20)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .strokeBorder(selectedCell == ds ? Theme.claude : .clear, lineWidth: 1.5)
-                            )
-                            .onTapGesture {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    selectedCell = selectedCell == ds ? nil : ds
-                                }
-                            }
-                        Text(String(ds.suffix(5)))
-                            .font(.system(size: Theme.fontSize(9), design: .monospaced))
-                            .foregroundStyle(Theme.tTertiary)
-                            .frame(width: 38, alignment: .leading)
-                        if cost > 0 || (day?.cost_cny ?? 0) > 0 {
-                            Text(nativeMoney(cost, day?.cost_cny))
-                                .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
-                                .foregroundStyle(Theme.tSecondary)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    var heatmapGrid: some View {
-        let dates = dashboardRepository.heatmapDates.columns(days: heatRange == 1 ? 35 : 371)
-        let byDate = days
-        let maxActivity = days.maximumActivity
-        let dayLabels = Fmt.weekdayLabels
-        let cols = (dates.count + 6) / 7
-        let cellSize: CGFloat = heatRange == 1 ? 20 : 12
-        let gap: CGFloat = heatRange == 1 ? 3 : 2
-        let radius: CGFloat = heatRange == 1 ? 4 : 2.5
-
-        return HStack(alignment: .top, spacing: 4) {
-            VStack(spacing: gap) {
-                ForEach(0..<7, id: \.self) { r in
-                    Text(dayLabels[r])
-                        .font(.system(size: heatRange == 2 ? 8 : 10, weight: .medium))
-                        .foregroundStyle(Theme.tTertiary)
-                        .frame(width: 16, height: cellSize)
-                }
-            }
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: gap) {
-                        ForEach(0..<cols, id: \.self) { c in
-                            VStack(spacing: gap) {
-                                ForEach(0..<7, id: \.self) { r in
-                                    let index = c * 7 + r
-                                    let ds = index < dates.count ? dates[index] ?? "" : ""
-                                    let activity = Double(byDate[ds]?.tokens ?? 0)
-                                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                        .fill(heatColor(activity: activity, max: maxActivity))
-                                        .frame(width: cellSize, height: cellSize)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                                            .strokeBorder(selectedCell == ds ? Theme.claude : .clear, lineWidth: 2)
-                                    )
-                                    .onTapGesture {
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            selectedCell = selectedCell == ds ? nil : ds
-                                        }
-                                    }
-                                }
-                            }
-                            .id(c)
-                        }
-                        Color.clear.frame(width: 1, height: 1).id("heatEnd")
-                    }
-                    .background(GeometryReader { geometry in
-                        Color.clear.preference(key: HeatmapLayoutRange.self,
-                                               value: geometry.size.width > 0 ? heatRange : nil)
-                    })
-                }
-                .onPreferenceChange(HeatmapLayoutRange.self) { range in
-                    if range != nil { proxy.scrollTo("heatEnd", anchor: .trailing) }
-                }
-            }
-        }
-    }
-
-    static let heatColors: [Color] = [
-        Color(red: 0.18, green: 0.20, blue: 0.24),       // L0: 深灰(无活动)
-        Color(red: 0.45, green: 0.32, blue: 0.22),       // L1: 暗棕
-        Color(red: 0.72, green: 0.42, blue: 0.25),       // L2: 暖铜
-        Color(red: 0.90, green: 0.55, blue: 0.30),       // L3: 亮橙
-        Color(red: 0.98, green: 0.72, blue: 0.35),       // L4: 金黄
-    ]
-
-    func heatColor(activity: Double, max: Double) -> Color {
-        if activity <= 0 || max <= 0 { return Color.primary.opacity(0.04) }
-        let ratio = min(activity / max, 1.0)
-        if ratio < 0.15 { return Self.heatColors[1] }
-        if ratio < 0.35 { return Self.heatColors[2] }
-        if ratio < 0.60 { return Self.heatColors[3] }
-        return Self.heatColors[4]
-    }
-
-    var heatmapLegend: some View {
-        HStack(spacing: 5) {
-            Spacer()
-            Text(L("少")).font(.system(size: Theme.fontSize(10))).foregroundStyle(Theme.tTertiary)
-            ForEach(0..<5, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(i == 0 ? Color.primary.opacity(0.04) : Self.heatColors[i])
-                    .frame(width: 12, height: 12)
-            }
-            Text(L("多")).font(.system(size: Theme.fontSize(10))).foregroundStyle(Theme.tTertiary)
-        }
-    }
-
     func loadData(showLoading: Bool = false) {
         if let cached = dashboardRepository.payload(for: wrappedPeriod) {
             apply(cached, animated: false)
@@ -670,7 +492,7 @@ struct DashboardView: View {
             } else {
                 let local = base?.topLocalModels ?? []
                 topModels = grokBotModels.isEmpty ? local : DashboardPayload.topEight(local + grokBotModels)
-                days = base?.days ?? DashboardDays([])
+                days = base?.days ?? .empty
                 wrapped = baseWrapped
             }
             if !days.rows.isEmpty || !topModels.isEmpty || !topProviderModels.isEmpty

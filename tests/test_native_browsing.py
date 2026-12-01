@@ -1,5 +1,7 @@
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NativeBrowsingTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "SwiftUI bitmap rendering requires macOS")
+    def test_heatmap_cell_colors(self):
+        src = ROOT / "Tokei/Sources/Tokei"
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp, "heatmap-render")
+            subprocess.run(["swiftc", "-O", "-target", f"{platform.machine()}-apple-macosx13.0",
+                            "-module-cache-path", str(Path(tmp, "modules")),
+                            str(src / "HeatmapGridLayout.swift"), str(src / "HeatmapFill.swift"),
+                            str(ROOT / "scripts/benchmark_heatmap_render.swift"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary), "--check"], check=True)
+
     @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
     def test_dashboard_payload_rankings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -26,7 +39,8 @@ class NativeBrowsingTests(unittest.TestCase):
             subprocess.run([
                 "swiftc", "-module-cache-path", str(Path(tmp) / "modules"),
                 str(src / "UsageRefreshOutput.swift"), str(src / "ProjectTrailOutput.swift"), str(src / "TrailProjectIndex.swift"),
-                str(src / "ChipFlowLayoutCache.swift"), str(src / "DashboardHeatmapDates.swift"), str(src / "DashboardStreak.swift"),
+                str(src / "ChipFlowLayoutCache.swift"), str(src / "DashboardHeatmapDates.swift"),
+                str(src / "HeatmapGridLayout.swift"), str(src / "DashboardStreak.swift"),
                 str(ROOT / "tests/swift/NativeBrowsingCheck.swift"), "-o", str(binary),
             ], check=True)
             subprocess.run([str(binary)], check=True)

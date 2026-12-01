@@ -502,3 +502,16 @@ python scripts/benchmark_collector_pages.py --baseline 88f5a32 --samples 35 \
 python scripts/benchmark_collector_pages.py --baseline 88f5a32 --samples 80 \
   --events-per-session 512 --gemini-events-per-session 256 --cost-state-interval 8 --dashboard-periods --claude-turns
 ```
+
+### macOS 月度和年度热力图绘制
+
+月图显示 35 天，年图显示 371 天。旧网格为每个位置分别布局填色、选中边框和手势。新网格把同色格子合并成路径，一个 Canvas 最多填色五次。日期详情和选中框独立更新。额度周期、下载进度和登录项的订阅也已移到对应控件。
+
+可在 Mac 上用同一份数据比较两种绘制方式。基准将整张网格以 2× 比例绘制到位图，核对每个格子的中心颜色，预热后交替采样 50 次，输出 P50 和 P95。计时覆盖网格构建和离屏绘制。面板首帧、滚动和切页的掉帧需要在运行中的应用上用 Instruments 测量。
+
+```sh
+src=Tokei/Sources/Tokei
+out=$(mktemp -d)
+swiftc -O -target "$(uname -m)-apple-macosx13.0" "$src/HeatmapGridLayout.swift" "$src/HeatmapFill.swift" scripts/benchmark_heatmap_render.swift -o "$out/render"
+"$out/render"
+```

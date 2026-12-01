@@ -24,10 +24,136 @@ private struct AntigravityRefreshView<Content: View>: View {
     var body: some View { content(state.quota) }
 }
 
+/// 额度行下面的「从上次重置到现在花了多少」。数据来自额度曲线页同一份周期统计，
+/// 已合并所有设备；周期已经翻篇（还没刷到新周期）时不显示，免得算上旧周期的钱。
+private struct CycleSpendRow: View {
+    let tool: String
+    let reset: Int?
+    @ObservedObject private var cycleDetail = QuotaDetailRepository.shared
+
+    var body: some View {
+        if let cycle = cycleDetail.payload?.currentCycle(for: tool, endingAt: reset),
+           let cost = cycle.costLabel {
+            HStack(spacing: 5) {
+                Text(L("本周期已花"))
+                    .font(.system(size: Theme.fontSize(11)))
+                    .foregroundStyle(Theme.tSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                Text(L("自 %@", Fmt.day(cycle.start)))
+                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                    .foregroundStyle(Theme.tTertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                // 金额和 token 数不许折行，窄的时候让「自 xx-xx」去截断
+                Text("≈ \(cost)")
+                    .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.tPrimary)
+                    .fixedSize()
+                Text("· \(cycle.approx ? "≈" : "")\(Fmt.human(cycle.tokens))")
+                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize()
+            }
+            .help(Fmt.reset(cycle.start) + " → " + L("上次额度重置到现在，所有设备合计，按 API 价折算"))
+        }
+    }
+}
+
+private struct ObservedControls<Model: ObservableObject, Content: View>: View {
+    @ObservedObject var model: Model
+    @ViewBuilder var content: (Model) -> Content
+
+    var body: some View { content(model) }
+}
+
+private struct UpdatePill: View {
+    let visible: Bool
+    @ObservedObject private var updater = Updater.shared
+    @State private var updateSpin = false
+
+    private var updateRing: some View {
+        Circle()
+            .strokeBorder(
+                AngularGradient(colors: [.cyan, .blue, .purple, .cyan],
+                               center: .center),
+                lineWidth: 2
+            )
+            .frame(width: 26, height: 26)
+    }
+
+    @ViewBuilder
+    var body: some View {
+        switch updater.state {
+        case .available(let tag, _, _):
+            Button { updater.performUpdate() } label: {
+                ZStack {
+                    // 面板关着时退化成静态圆环。这棵视图树永不释放,
+                    // repeatForever 会一直驱动 CoreAnimation 显示周期空烧 CPU。
+                    if visible {
+                        updateRing
+                            .rotationEffect(.degrees(updateSpin ? 360 : 0))
+                            .onAppear {
+                                withAnimation(.linear(duration: 2.5).repeatForever(autoreverses: false)) {
+                                    updateSpin = true
+                                }
+                            }
+                            .onDisappear { updateSpin = false }
+                    } else {
+                        updateRing
+                    }
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: Theme.fontSize(10), weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .buttonStyle(.plain)
+            .tip(L("升级 %@", tag))
+        case .downloading(let p):
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.1), lineWidth: 2)
+                    .frame(width: 26, height: 26)
+                Circle()
+                    .trim(from: 0, to: p)
+                    .stroke(Color.cyan, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .frame(width: 26, height: 26)
+                    .rotationEffect(.degrees(-90))
+                Text("\(Int(p * 100))")
+                    .font(.system(size: Theme.fontSize(7), weight: .bold, design: .monospaced))
+                    .foregroundStyle(Theme.tSecondary)
+            }
+        case .installing:
+            ZStack {
+                Circle()
+                    .strokeBorder(
+                        AngularGradient(colors: [.clear, Theme.claude], center: .center),
+                        lineWidth: 2
+                    )
+                    .frame(width: 26, height: 26)
+                    .rotationEffect(.degrees(updateSpin ? 360 : 0))
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: Theme.fontSize(9), weight: .bold))
+                    .foregroundStyle(Theme.claude)
+            }
+        case .failed:
+            Button { updater.checkForUpdate(userInitiated: true) } label: {
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: Theme.fontSize(11), weight: .medium))
+                    .foregroundStyle(.red)
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .tip(L("重试"))
+        default:
+            EmptyView()
+        }
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var store: Store
     @ObservedObject var layout: PanelLayoutContext
-    @ObservedObject private var cycleDetail = QuotaDetailRepository.shared
     let scrollable: Bool
     private let measuring: Bool
     @State private var sel: RangeKey
@@ -371,7 +497,7 @@ struct PanelView: View {
             }
             .buttonStyle(.plain)
             .tip(L("主页"))
-            updatePill
+            UpdatePill(visible: store.popoverVisible)
             if store.syncFailStreak >= 3 {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: Theme.fontSize(11)))
@@ -756,7 +882,7 @@ struct PanelView: View {
                 if let q7 = c.q7 {
                     quotaRow(title: L("周 · 全部剩余"), pct: 100 - q7, reset: c.q7_reset,
                              tint: Theme.claude, stale: c.q7_stale == true, dimWhenStale: false)
-                    cycleSpendRow("claude", reset: c.q7_reset)
+                    CycleSpendRow(tool: "claude", reset: c.q7_reset)
                 }
                 if let qf = c.qf {
                     quotaRow(title: L("周 · Fable 剩余"), pct: 100 - qf, reset: c.qf_reset,
@@ -817,7 +943,7 @@ struct PanelView: View {
             if let pw = x.pw {
                 quotaRow(title: L("周剩余"), pct: 100 - pw, reset: x.rw,
                          tint: Theme.codex, stale: x.pw_stale == true)
-                cycleSpendRow("codex", reset: x.rw)
+                CycleSpendRow(tool: "codex", reset: x.rw)
             }
             // Reserve 常驻:额度行跟 5h/周排在一起;按模型紧跟额度行,不跟重置卡/plan隔开。
             if let q = x.reserveQuota, let pct = q.usedPercent {
@@ -1619,7 +1745,7 @@ struct PanelView: View {
                 // 总剩余：同一周额度池。分产品 usagePercent 是该产品在池内的占用占比，不是独立额度剩余。
                 quotaRow(title: title, pct: 100 - pct, reset: g.reset,
                          tint: Theme.grok, stale: g.stale == true)
-                cycleSpendRow("grok", reset: g.reset)
+                CycleSpendRow(tool: "grok", reset: g.reset)
                 // 周期结束后，分产品占比说的是上一个周期，不再列出
                 ForEach(periodEnded ? [] : g.products.filter { $0.pct != nil }) { product in
                     if let used = product.pct {
@@ -2909,37 +3035,6 @@ struct PanelView: View {
                       : (reset != nil ? L("%@ 后重置", Fmt.countdown(reset)) : ""))
     }
 
-    /// 额度行下面的「从上次重置到现在花了多少」。数据来自额度曲线页同一份周期统计，
-    /// 已合并所有设备；周期已经翻篇（还没刷到新周期）时不显示，免得算上旧周期的钱。
-    @ViewBuilder
-    func cycleSpendRow(_ tool: String, reset: Int?) -> some View {
-        if let cycle = cycleDetail.payload?.currentCycle(for: tool, endingAt: reset),
-           let cost = cycle.costLabel {
-            HStack(spacing: 5) {
-                Text(L("本周期已花"))
-                    .font(.system(size: Theme.fontSize(11)))
-                    .foregroundStyle(Theme.tSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-                Text(L("自 %@", Fmt.day(cycle.start)))
-                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-                    .foregroundStyle(Theme.tTertiary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                // 金额和 token 数不许折行，窄的时候让「自 xx-xx」去截断
-                Text("≈ \(cost)")
-                    .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.tPrimary)
-                    .fixedSize()
-                Text("· \(cycle.approx ? "≈" : "")\(Fmt.human(cycle.tokens))")
-                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-                    .foregroundStyle(Theme.tTertiary)
-                    .fixedSize()
-            }
-            .help(Fmt.reset(cycle.start) + " → " + L("上次额度重置到现在，所有设备合计，按 API 价折算"))
-        }
-    }
-
     @ViewBuilder
     func claudeQuotaStatus(_ stat: ClaudeStat) -> some View {
         // 读数的来源是一起刷新的：只要还有一个窗口是新的，其余过期的只是窗口翻篇（行上写「已重置」）
@@ -3028,88 +3123,7 @@ struct PanelView: View {
         }
     }
 
-    @State private var updateSpin = false
-
-    private var updateRing: some View {
-        Circle()
-            .strokeBorder(
-                AngularGradient(colors: [.cyan, .blue, .purple, .cyan],
-                               center: .center),
-                lineWidth: 2
-            )
-            .frame(width: 26, height: 26)
-    }
-
-    @ViewBuilder
-    private var updatePill: some View {
-        switch updater.state {
-        case .available(let tag, _, _):
-            Button { updater.performUpdate() } label: {
-                ZStack {
-                    // 面板关着时退化成静态圆环。这棵视图树永不释放,
-                    // repeatForever 会一直驱动 CoreAnimation 显示周期空烧 CPU。
-                    if store.popoverVisible {
-                        updateRing
-                            .rotationEffect(.degrees(updateSpin ? 360 : 0))
-                            .onAppear {
-                                withAnimation(.linear(duration: 2.5).repeatForever(autoreverses: false)) {
-                                    updateSpin = true
-                                }
-                            }
-                            .onDisappear { updateSpin = false }
-                    } else {
-                        updateRing
-                    }
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: Theme.fontSize(10), weight: .bold))
-                        .foregroundStyle(.white)
-                }
-            }
-            .buttonStyle(.plain)
-            .tip(L("升级 %@", tag))
-        case .downloading(let p):
-            ZStack {
-                Circle()
-                    .stroke(Color.primary.opacity(0.1), lineWidth: 2)
-                    .frame(width: 26, height: 26)
-                Circle()
-                    .trim(from: 0, to: p)
-                    .stroke(Color.cyan, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .frame(width: 26, height: 26)
-                    .rotationEffect(.degrees(-90))
-                Text("\(Int(p * 100))")
-                    .font(.system(size: Theme.fontSize(7), weight: .bold, design: .monospaced))
-                    .foregroundStyle(Theme.tSecondary)
-            }
-        case .installing:
-            ZStack {
-                Circle()
-                    .strokeBorder(
-                        AngularGradient(colors: [.clear, Theme.claude], center: .center),
-                        lineWidth: 2
-                    )
-                    .frame(width: 26, height: 26)
-                    .rotationEffect(.degrees(updateSpin ? 360 : 0))
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: Theme.fontSize(9), weight: .bold))
-                    .foregroundStyle(Theme.claude)
-            }
-        case .failed:
-            Button { updater.checkForUpdate(userInitiated: true) } label: {
-                Image(systemName: "exclamationmark.circle")
-                    .font(.system(size: Theme.fontSize(11), weight: .medium))
-                    .foregroundStyle(.red)
-                    .frame(width: 26, height: 26)
-            }
-            .buttonStyle(.plain)
-            .tip(L("重试"))
-        default:
-            EmptyView()
-        }
-    }
-
-    @ObservedObject private var updater = Updater.shared
-    @ObservedObject private var loginItem = Shot.isOffline ? Shot.offlineLoginItem : LoginItemManager.shared
+    private var loginItem: LoginItemManager { Shot.isOffline ? Shot.offlineLoginItem : .shared }
     @State private var priceUpdating = false
     @State private var priceResult = ""
     @State private var debugRunning = false
@@ -3439,7 +3453,7 @@ struct PanelView: View {
                         .foregroundStyle(Theme.tTertiary)
                 }
                 Spacer()
-                Group {
+                ObservedControls(model: Updater.shared) { updater in
                     switch updater.state {
                     case .idle:
                         settingsActionButton(icon: "arrow.triangle.2.circlepath", title: L("检查更新")) {
@@ -3493,29 +3507,31 @@ struct PanelView: View {
 
     var settingsSystemSection: some View {
         settingsSection("gearshape.2", L("系统")) {
-            settingsToggleRow(
-                L("登录时启动"),
-                isOn: Binding(
-                    get: { loginItem.enabled },
-                    set: { loginItem.setEnabled($0) }
+            ObservedControls(model: loginItem) { loginItem in
+                settingsToggleRow(
+                    L("登录时启动"),
+                    isOn: Binding(
+                        get: { loginItem.enabled },
+                        set: { loginItem.setEnabled($0) }
+                    )
                 )
-            )
 
-            if loginItem.requiresApproval {
-                HStack(spacing: 7) {
-                    Text(L("需要在系统设置中允许"))
-                        .font(.system(size: Theme.fontSize(8.5)))
-                        .foregroundStyle(Theme.tTertiary)
-                    Spacer()
-                    settingsActionButton(icon: "gear", title: L("打开设置")) {
-                        loginItem.openSystemSettings()
+                if loginItem.requiresApproval {
+                    HStack(spacing: 7) {
+                        Text(L("需要在系统设置中允许"))
+                            .font(.system(size: Theme.fontSize(8.5)))
+                            .foregroundStyle(Theme.tTertiary)
+                        Spacer()
+                        settingsActionButton(icon: "gear", title: L("打开设置")) {
+                            loginItem.openSystemSettings()
+                        }
                     }
+                } else if let error = loginItem.errorMessage {
+                    Text(error)
+                        .font(.system(size: Theme.fontSize(8.5)))
+                        .foregroundStyle(.red.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-            } else if let error = loginItem.errorMessage {
-                Text(error)
-                    .font(.system(size: Theme.fontSize(8.5)))
-                    .foregroundStyle(.red.opacity(0.85))
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -4482,44 +4498,46 @@ struct PanelView: View {
     /// 本地验证版不会自动检查，但用户手动点了照样查、照样能升级。
     @ViewBuilder
     private var headerUpdateControl: some View {
-        let font = Font.system(size: Theme.fontSize(9), weight: .semibold)
-        switch updater.state {
-        case .idle:
-            headerUpdateButton(L("检查更新"), icon: "arrow.triangle.2.circlepath", tint: Theme.tSecondary) {
-                updater.checkForUpdate(userInitiated: true)
-            }
-            .tip(Updater.isLocalBuild ? L("本地验证版不自动检查，可手动检查") : L("启动时自动检查，也可在这里手动检查"))
-        case .checking:
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini)
-                Text(L("正在检查"))
-            }
-            .font(font)
-            .foregroundStyle(Theme.tTertiary)
-        case .upToDate:
-            Label(L("已是最新版本"), systemImage: "checkmark.circle.fill")
+        ObservedControls(model: Updater.shared) { updater in
+            let font = Font.system(size: Theme.fontSize(9), weight: .semibold)
+            switch updater.state {
+            case .idle:
+                headerUpdateButton(L("检查更新"), icon: "arrow.triangle.2.circlepath", tint: Theme.tSecondary) {
+                    updater.checkForUpdate(userInitiated: true)
+                }
+                .tip(Updater.isLocalBuild ? L("本地验证版不自动检查，可手动检查") : L("启动时自动检查，也可在这里手动检查"))
+            case .checking:
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(L("正在检查"))
+                }
                 .font(font)
-                .foregroundStyle(.green)
-        case .available(let tag, _, _):
-            headerUpdateButton(L("升级到 %@", tag), icon: "arrow.down.circle.fill", tint: .cyan) {
-                updater.performUpdate()
-            }
-        case .downloading(let progress):
-            Text(L("下载中 %@%%", Int(progress * 100)))
-                .font(.system(size: Theme.fontSize(9), weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.tTertiary)
+            case .upToDate:
+                Label(L("已是最新版本"), systemImage: "checkmark.circle.fill")
+                    .font(font)
+                    .foregroundStyle(.green)
+            case .available(let tag, _, _):
+                headerUpdateButton(L("升级到 %@", tag), icon: "arrow.down.circle.fill", tint: .cyan) {
+                    updater.performUpdate()
+                }
+            case .downloading(let progress):
+                Text(L("下载中 %@%%", Int(progress * 100)))
+                    .font(.system(size: Theme.fontSize(9), weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.tSecondary)
+            case .installing:
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(L("正在安装"))
+                }
+                .font(font)
                 .foregroundStyle(Theme.tSecondary)
-        case .installing:
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini)
-                Text(L("正在安装"))
+            case .failed(let message):
+                headerUpdateButton(L("重试"), icon: "exclamationmark.triangle.fill", tint: .orange) {
+                    updater.checkForUpdate(userInitiated: true)
+                }
+                .tip(message)
             }
-            .font(font)
-            .foregroundStyle(Theme.tSecondary)
-        case .failed(let message):
-            headerUpdateButton(L("重试"), icon: "exclamationmark.triangle.fill", tint: .orange) {
-                updater.checkForUpdate(userInitiated: true)
-            }
-            .tip(message)
         }
     }
 

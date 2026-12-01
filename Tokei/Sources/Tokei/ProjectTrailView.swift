@@ -5,17 +5,33 @@ import TokeiUpdateSecurity
 final class ProjectTrailStore: ObservableObject {
     @Published private(set) var index: TrailProjectIndex?
     @Published private(set) var loading = false
+    @Published private(set) var failed = false
+    private var loadingCached = false
+    private var refreshPending = false
 
-    func load() {
-        guard !loading else { return }
+    func load(preferCache: Bool = false) {
+        if loading {
+            if !preferCache && loadingCached { refreshPending = true }
+            return
+        }
         loading = true
+        failed = false
+        loadingCached = preferCache
         DispatchQueue.global(qos: .utility).async {
-            let data = DashboardView.runScript(["--projects"])
-            let projects = (try? JSONDecoder().decode([TrailProject].self, from: data)) ?? []
-            let index = TrailProjectIndex(projects)
+            let args = preferCache ? ["--projects", "--prefer-cache"] : ["--projects"]
+            let result = DataLoader.runScriptRaw(args: args, timeout: 90)
+            let projects = result.exitCode == 0 && !result.timedOut
+                ? try? JSONDecoder().decode([TrailProject].self, from: Data(result.stdout.utf8)) : nil
+            let index = projects.map(TrailProjectIndex.init)
             DispatchQueue.main.async {
-                self.index = index
                 self.loading = false
+                if let index { self.index = index }
+                if self.refreshPending {
+                    self.refreshPending = false
+                    self.load()
+                } else if index == nil {
+                    self.failed = true
+                }
             }
         }
     }
@@ -53,17 +69,26 @@ struct ProjectTrailView: View {
             HStack(spacing: 7) {
                 searchBar
                 Button { store.load() } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: Theme.fontSize(10), weight: .medium))
-                        .foregroundStyle(Theme.tTertiary)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.primary.opacity(0.06)))
-                        .contentShape(Circle())
+                    if store.loading && store.index != nil {
+                        ProgressView().controlSize(.small).frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: Theme.fontSize(10), weight: .medium))
+                            .foregroundStyle(Theme.tTertiary)
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.primary.opacity(0.06)))
+                            .contentShape(Circle())
+                    }
                 }
                 .buttonStyle(.plain)
                 .tip(L("刷新"))
             }
-            if store.loading || store.index == nil {
+            if store.failed {
+                Text(L("加载失败"))
+                    .font(.system(size: Theme.fontSize(11)))
+                    .foregroundStyle(Theme.tTertiary)
+            }
+            if store.index == nil && !store.failed {
                 HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
                     .frame(height: 120)
             } else if let index = store.index {
@@ -83,7 +108,7 @@ struct ProjectTrailView: View {
                 if !display.groups.isEmpty { footer(count: index.count, earliest: display.earliest) }
             }
         }
-        .onAppear { if !measuring && store.index == nil { store.load() } }
+        .onAppear { if !measuring && store.index == nil { store.load(preferCache: true) } }
     }
 
     var searchBar: some View {

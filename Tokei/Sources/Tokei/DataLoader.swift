@@ -713,6 +713,8 @@ final class DataLoader {
     import sys
 
     sys.dont_write_bytecode = True
+    if sys.version_info >= (3, 8):
+        sys.pycache_prefix = os.path.join(os.path.expanduser("~"), ".tokei", "cache", "pycache")
     script_path, device_id, sync_dir, claude_quota = sys.argv[1:5]
     if claude_quota:
         os.environ["TOKEI_CLAUDE_QUOTA_JSON"] = claude_quota
@@ -768,7 +770,8 @@ final class DataLoader {
         environment["TOKEI_GROK_BOT_HELPER"] = grokBotHelper
         environment["TOKEI_GROK_BOT_HELPER_BLOCKED"] =
             grokBotHelper == nil || GrokBotHelperManager.isBackgroundAccessBlocked ? "1" : "0"
-        if let json = nativeClaudeQuotaJSON() {
+        let projectsOnly = args.first == "--projects"
+        if !projectsOnly, let json = nativeClaudeQuotaJSON() {
             environment["TOKEI_CLAUDE_QUOTA_JSON"] = json
         } else {
             environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
@@ -783,7 +786,7 @@ final class DataLoader {
         if !openCodeGoLookup {
             environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
         }
-        if !localOnly {
+        if !localOnly && !projectsOnly {
             for (key, value) in ProviderCredentialStore.environmentOverrides() {
                 environment[key] = value
             }

@@ -1,7 +1,9 @@
 import contextlib
 import io
 import json
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +28,37 @@ class SyncSnapshotSafetyTests(unittest.TestCase):
         self.assertIn('@Published var syncStatus = ""', main)
         self.assertIn("completion: @escaping (GitSyncResult) -> Void", sync)
         self.assertNotIn("git push origin HEAD:main 2>/dev/null", sync)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "requires Swift Foundation")
+    def test_reopening_settings_preserves_timer_and_initial_sync(self):
+        source = (Path(__file__).resolve().parents[1] / "Tokei/Sources/Tokei/main.swift").read_text()
+        methods = source[source.index("    func startAutoSync("):].split("\n}", 1)[0]
+        harness = """import Foundation
+        final class Schedule {
+            var offline = false, syncEnabled = true
+            var autoSyncTimer: Timer?
+            var autoSyncStartupWorkItem: DispatchWorkItem?
+            func doSync() {}
+        """ + methods + """
+        }
+        let schedule = Schedule()
+        schedule.startAutoSync(minutes: 5)
+        let timer = schedule.autoSyncTimer!, startup = schedule.autoSyncStartupWorkItem!
+        schedule.startAutoSync(minutes: 5)
+        precondition(schedule.autoSyncTimer === timer && schedule.autoSyncStartupWorkItem === startup)
+        schedule.startAutoSync(minutes: 30)
+        precondition(!timer.isValid && startup.isCancelled && schedule.autoSyncTimer!.timeInterval == 1800)
+        schedule.syncEnabled = false
+        schedule.startAutoSync(minutes: 30)
+        precondition(schedule.autoSyncTimer == nil && schedule.autoSyncStartupWorkItem == nil)
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp, "main.swift")
+            main.write_text(harness)
+            binary = Path(tmp, "schedule")
+            subprocess.run(["swiftc", "-module-cache-path", str(Path(tmp, "modules")), str(main),
+                            "-o", str(binary)], check=True, capture_output=True)
+            subprocess.run([str(binary)], check=True, capture_output=True)
 
     def test_replaces_destination_symlink_without_touching_its_target(self):
         with tempfile.TemporaryDirectory() as tmp:

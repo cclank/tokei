@@ -27,6 +27,23 @@ class ProjectSourceRegistryTests(unittest.TestCase):
             self.assertEqual(USAGE._detect_local_servers(set()), {})
             self.assertEqual(lsof.call_count, 2)
 
+    def test_only_automatic_loads_can_reuse_a_recent_project_scan(self):
+        for prefer, view, scans in ((True, {}, 0), (True, None, 1), (False, None, 1)):
+            with self.subTest(prefer=prefer, scans=scans), mock.patch.object(
+                USAGE, "_read_scan_view", return_value=view
+            ) as read, mock.patch.object(USAGE, "_scan_usage", return_value={}) as scan, mock.patch("builtins.print") as output:
+                USAGE.projects(prefer_cache=prefer)
+                if scans:
+                    scan.assert_called_once_with(local_only=True, project_cache_only=True)
+                else:
+                    scan.assert_not_called()
+                if prefer:
+                    self.assertIn("deepseek_harness", read.call_args.args[0])
+                    self.assertEqual(read.call_args.kwargs, {"max_age": 60})
+                else:
+                    read.assert_not_called()
+                output.assert_called_once_with("[]")
+
     def test_both_dimensions_read_the_same_source(self):
         source = USAGE.projects.__doc__ or ""
         self.assertIn("_project_contributions", source,

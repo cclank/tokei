@@ -3156,38 +3156,47 @@ struct PanelView: View {
             guard !measuring, !Shot.isOffline else { return }
             Task { await loginItem.refreshInBackground() }
             loadProviderSettings(inBackground: true)
-            if let cfg = SyncManager.loadConfig() {
-                if let persistedID = Self.validSyncDeviceID(cfg.device_id) {
-                    configuredDeviceID = persistedID
-                    deviceName = persistedID
-                    store.syncManager.config = cfg
-                }
-                if syncDir.isEmpty && !cfg.sync_dir.isEmpty {
-                    let expanded = (cfg.sync_dir as NSString).expandingTildeInPath
-                    if FileManager.default.fileExists(atPath: expanded) {
-                        syncDir = expanded
-                    }
-                }
-                if UserDefaults.standard.object(forKey: "syncEnabled") == nil,
-                   !cfg.sync_dir.isEmpty {
-                    let expanded = (cfg.sync_dir as NSString).expandingTildeInPath
-                    if FileManager.default.fileExists(atPath: expanded) {
-                        store.syncEnabled = true
-                    }
-                }
-                if let auto = cfg.auto_sync { autoSync = auto }
-                syncInterval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
-                if store.syncEnabled && autoSync {
-                    store.startAutoSync(minutes: syncInterval)
-                }
-            }
-            if !syncDir.isEmpty {
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let url = Self.gitRemoteUrl(syncDir)
-                    DispatchQueue.main.async { cachedRemoteUrl = url }
-                }
-            }
         }
+        .task {
+            guard !measuring, !Shot.isOffline else { return }
+            await restoreSyncSettings()
+        }
+        .task(id: store.syncEnabled ? syncDir : "") {
+            guard !measuring, !Shot.isOffline else { return }
+            cachedRemoteUrl = ""
+            let dir = syncDir
+            guard store.syncEnabled, !dir.isEmpty else { return }
+            let url = await Task.detached(priority: .utility) { Self.gitRemoteUrl(dir) }.value
+            if !Task.isCancelled, syncDir == dir, store.syncEnabled { cachedRemoteUrl = url }
+        }
+    }
+
+    @MainActor
+    private func restoreSyncSettings() async {
+        let original = (deviceName, syncDir, autoSync, syncInterval, store.syncEnabled)
+        let originalConfig = store.syncManager.config
+        let needsDirectory = syncDir.isEmpty || UserDefaults.standard.object(forKey: "syncEnabled") == nil
+        let result = await Task.detached(priority: .utility) { () -> (SyncConfig, String?)? in
+            guard let cfg = SyncManager.loadConfig() else { return nil }
+            let dir = (cfg.sync_dir as NSString).expandingTildeInPath
+            let exists = needsDirectory && !dir.isEmpty && FileManager.default.fileExists(atPath: dir)
+            return (cfg, exists ? dir : nil)
+        }.value
+        guard let (cfg, directory) = result, !Task.isCancelled,
+              original == (deviceName, syncDir, autoSync, syncInterval, store.syncEnabled),
+              originalConfig == store.syncManager.config else { return }
+        if let persistedID = Self.validSyncDeviceID(cfg.device_id) {
+            configuredDeviceID = persistedID
+            deviceName = persistedID
+            store.syncManager.config = cfg
+        }
+        if let directory {
+            if syncDir.isEmpty { syncDir = directory }
+            if UserDefaults.standard.object(forKey: "syncEnabled") == nil { store.syncEnabled = true }
+        }
+        if let auto = cfg.auto_sync { autoSync = auto }
+        syncInterval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
+        if store.syncEnabled && autoSync { store.startAutoSync(minutes: syncInterval) }
     }
 
     /// 窗口 → 开关的唯一映射。@AppStorage 只能是独立属性，所有读写都从这里走。
@@ -4828,15 +4837,15 @@ struct PanelView: View {
         return "https://raw.githubusercontent.com/cclank/tokei/main/skills/tokei-setup.md"
     }
 
-    static func gitRemoteUrl(_ dir: String) -> String {
+    nonisolated static func gitRemoteUrl(_ dir: String) -> String {
         let expanded = (dir as NSString).expandingTildeInPath
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         proc.arguments = ["-C", expanded, "remote", "get-url", "origin"]
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
-        try? proc.run()
+        proc.standardError = FileHandle.nullDevice
+        do { try proc.run() } catch { return L("<未配置 git remote>") }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         let url = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

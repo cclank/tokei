@@ -1,0 +1,151 @@
+"""Compare collector subprocesses with isolated synthetic sessions and identical page JSON."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+from statistics import median
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sessions(home, now, events):
+    for i in range(64):
+        project = f"/fixture/project-{i}"
+        start = now - timedelta(days=7 * (i % 52) + (5 if i % 2 else 1), minutes=events // 2)
+        claude = home / ".claude/projects" / f"-fixture-project-{i}" / f"s{i}.jsonl"
+        codex = home / ".codex/sessions" / start.strftime("%Y/%m/%d") / f"rollout-{i}.jsonl"
+        for path in (claude, codex):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        claude_rows = []
+        codex_rows = [
+            {"type": "session_meta", "timestamp": start.isoformat(),
+             "payload": {"id": f"session-{i}", "cwd": project, "originator": "codex_cli_rs"}},
+            {"type": "turn_context", "timestamp": start.isoformat(),
+             "payload": {"model": "gpt-5.4", "cwd": project}},
+        ]
+        for j in range(events):
+            stamp = (start + timedelta(minutes=j)).isoformat()
+            claude_rows.append({
+                "type": "assistant", "timestamp": stamp, "cwd": project, "uuid": f"a-{i}-{j}",
+                "requestId": f"req-{i}-{j}", "message": {"id": f"m-{i}-{j}",
+                "model": "claude-opus-4-5", "usage": {"input_tokens": 800, "output_tokens": 200}},
+            })
+            usage = {"input_tokens": 500 + i, "cached_input_tokens": 200, "output_tokens": 80, "reasoning_output_tokens": 20}
+            codex_rows.append({"type": "event_msg", "timestamp": stamp, "payload": {"type": "token_count",
+                "info": {"total_token_usage": {k: v * (j + 1) for k, v in usage.items()}, "last_token_usage": usage}}})
+        for path, rows in [(claude, claude_rows), (codex, codex_rows)]:
+            path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+
+def prepare(directory, ref, now, events):
+    home = directory / "user"
+    directory.mkdir()
+    source = "Tokei/Sources/Tokei/DataLoader.swift"
+    swift = ((ROOT / source).read_text() if ref is None else
+             subprocess.check_output(["git", "show", f"{ref}:{source}"], cwd=ROOT, text=True))
+    def embedded(name):
+        body = swift.split(f'private static let {name} = """', 1)[1].split('"""', 1)[0]
+        return textwrap.dedent(body)
+    launcher = embedded("scriptLauncherPython")
+    sync_launcher = embedded("syncSnapshotPython")
+    files = ["usage.30s.py", "pricing.json", "pricing_overrides.json"]
+    for name in files:
+        if ref is None:
+            shutil.copyfile(ROOT / name, directory / name)
+        else:
+            (directory / name).write_bytes(subprocess.check_output(["git", "show", f"{ref}:{name}"], cwd=ROOT))
+    sessions(home, now, events)
+    state = home / ".tokei"
+    state.mkdir()
+    sync = state / "sync"
+    sync.mkdir()
+    (state / "config.json").write_text('{"auto_pricing_enabled":false}', encoding="utf-8")
+    tmp = directory / "tmp"
+    tmp.mkdir()
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "SystemRoot", "COMSPEC", "LANG", "LC_ALL")}
+    env.update(HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home / "AppData/Local"),
+               APPDATA=str(home / "AppData/Roaming"), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
+               TZ="UTC", PYTHONHASHSEED="0", PYTHONIOENCODING="utf-8")
+    def run(args):
+        sync_run = args == ["--write-sync"]
+        script = str(directory / files[0])
+        command = ([sys.executable, "-c", sync_launcher, script, "fixture", str(sync), ""] if sync_run
+                   else [sys.executable, "-c", launcher, script, *args])
+        start = time.perf_counter()
+        output = subprocess.check_output(command,
+                                         cwd=directory, env=env, stdin=subprocess.DEVNULL, timeout=90)
+        elapsed = (time.perf_counter() - start) * 1000
+        if sync_run:
+            return elapsed, json.loads((sync / "fixture.json").read_bytes())["_dashboard"]
+        return elapsed, json.loads(output)
+
+    _, usage = run(["--json", "--no-sync-snapshot", "--local-only"])
+    for tool in ("claude", "codex"):
+        assert usage[tool]["ranges"]["all"]["sessions"] == 64, tool
+    (state / "last_usage.json").write_text(json.dumps(usage), encoding="utf-8")
+    anchors = [{"reset": int((now + timedelta(days=2 - 7 * i)).timestamp()), "max_used": 45} for i in range(52)]
+    (state / "quota_cycles.json").write_text(json.dumps({"anchors": {"claude": anchors, "codex": anchors}}))
+    return run, state
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", default="f5caf18")
+    parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--events-per-session", type=int, default=128)
+    options = parser.parse_args()
+    if options.samples < 1:
+        parser.error("samples must be positive")
+    if options.events_per_session < 1:
+        parser.error("events-per-session must be positive")
+    scenarios = [
+        ("project open", ["--projects", "--prefer-cache"]),
+        ("project manual refresh", ["--projects"]),
+        ("project expired cache", ["--projects", "--prefer-cache"]),
+        ("dashboard all", ["--dashboard", "--period", "all"]),
+        ("subscription detail", ["--quota-detail"]),
+        ("device sync snapshot", ["--write-sync"]),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+        builds = [prepare(Path(tmp) / version, ref, now, options.events_per_session) for version, ref in
+                  [("baseline", options.baseline), ("current", None)]]
+        for name, args in scenarios:
+            times = [[], []]
+            for i in range(options.samples + 2):
+                values = [None, None]
+                for k in ([0, 1] if i % 2 == 0 else [1, 0]):
+                    run, state = builds[k]
+                    if name in ("project open", "project expired cache"):
+                        stamp = time.time() - (120 if name == "project expired cache" else 0)
+                        os.utime(state / "cache/scan_cache.d/manifest.json", (stamp, stamp))
+                    if name == "subscription detail":
+                        os.utime(state / "last_usage.json")
+                    elapsed, value = run(args)
+                    if name == "subscription detail":
+                        value.pop("now")
+                        assert len(value["cycles"]) == 104
+                    if name.startswith("project"):
+                        assert len(value) == 64
+                    values[k] = value
+                    if i >= 2:
+                        times[k].append(elapsed)
+                if values[0] != values[1]:
+                    raise ValueError(f"Different JSON for {name}")
+            p95 = [sorted(t)[math.ceil(len(t) * 0.95) - 1] for t in times]
+            digest = hashlib.sha256(json.dumps(values[1], sort_keys=True).encode()).hexdigest()[:10]
+            p50 = [median(t) for t in times]
+            print(f"{name} | P50 {p50[0]:.2f} -> {p50[1]:.2f} | P95 {p95[0]:.2f} -> {p95[1]:.2f} ms | {p95[0]/p95[1]:.2f}x | {digest}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

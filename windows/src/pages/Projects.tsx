@@ -2,7 +2,7 @@
 // 可搜索、置顶；点一行在资源管理器里显示，右键菜单复制路径。数据来自采集脚本 `--projects`。
 import { createPortal } from "react-dom";
 import { CircleX, Folder, Search, Star } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
 import { collectJSON, inTauri } from "../lib/collector";
 import * as Fmt from "../lib/fmt";
 import { data, L } from "../lib/i18n";
@@ -32,21 +32,48 @@ type Group = "pinned" | "today" | "week" | "earlier" | "dormant";
 const GROUPS: Group[] = ["pinned", "today", "week", "earlier", "dormant"];
 
 // Mac 版把列表存在 PanelView 的 @State 里，关掉再打开页面不用重新跑脚本；这里放在模块里，效果一样。
-let trailCache: TrailProject[] | null = null;
-let trailLoading: Promise<TrailProject[]> | null = null;
+interface ProjectSnapshot {
+  projects: TrailProject[] | null;
+  loading: boolean;
+  failed: boolean;
+}
+let snapshot: ProjectSnapshot = { projects: null, loading: false, failed: false };
+const listeners = new Set<() => void>();
+let loadingCached = false;
+let refreshPending = false;
 
-function fetchProjects(): Promise<TrailProject[]> {
-  if (!trailLoading) {
-    trailLoading = collectJSON<TrailProject[]>(["--projects"])
-      .then((list) => (Array.isArray(list) ? list : []))
-      .catch(() => [] as TrailProject[])
-      .then((list) => {
-        trailCache = list;
-        trailLoading = null;
-        return list;
-      });
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+function publish(next: ProjectSnapshot) {
+  snapshot = next;
+  listeners.forEach((listener) => listener());
+}
+
+async function loadProjects(preferCache: boolean) {
+  if (snapshot.loading) {
+    if (loadingCached && !preferCache) refreshPending = true;
+    return;
   }
-  return trailLoading;
+  loadingCached = preferCache;
+  publish({ ...snapshot, loading: true, failed: false });
+  let projects = snapshot.projects;
+  let failed = false;
+  try {
+    const args = preferCache ? ["--projects", "--prefer-cache"] : ["--projects"];
+    const list = await collectJSON<TrailProject[]>(args);
+    if (!Array.isArray(list)) throw new Error("Invalid project list");
+    projects = list;
+  } catch {
+    failed = true;
+  }
+  publish({ projects, failed, loading: false });
+  if (refreshPending) {
+    refreshPending = false;
+    void loadProjects(false);
+  }
 }
 
 // ---- 路径：Windows 上是 C:\Users\me\repo，分隔符两种都要认 ----
@@ -457,8 +484,7 @@ function ContextMenu({ menu, onClose }: { menu: MenuState; onClose: () => void }
 }
 
 export default function ProjectsPage() {
-  const [projects, setProjects] = useState<TrailProject[] | null>(trailCache);
-  const [loading, setLoading] = useState(false);
+  const { projects, loading, failed } = useSyncExternalStore(subscribe, () => snapshot);
   const [query, setQuery] = useState("");
   const [home, setHome] = useState<string | null>(homeCache);
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -466,18 +492,10 @@ export default function ProjectsPage() {
 
   const pinned = useMemo(() => new Set(pinnedRaw.split("\n").filter(Boolean)), [pinnedRaw]);
 
-  const loadData = useCallback(() => {
-    setLoading(true);
-    void fetchProjects().then((list) => {
-      setProjects(list);
-      setLoading(false);
-    });
-  }, []);
-
   useEffect(() => {
-    if (trailCache === null) loadData();
+    if (snapshot.projects === null) void loadProjects(true);
     void resolveHome().then(setHome);
-  }, [loadData]);
+  }, []);
 
   const togglePin = (path: string) => {
     const next = new Set(pinned);
@@ -522,11 +540,12 @@ export default function ProjectsPage() {
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
         <SearchBar query={query} setQuery={setQuery} />
-        <button className="circle-button" title={L("刷新")} onClick={loadData} style={{ color: T.tertiary }}>
-          <Icon name="arrow.clockwise" size={fs(10)} strokeWidth={2.2} />
+        <button className="circle-button" title={L("刷新")} onClick={() => void loadProjects(false)} style={{ color: T.tertiary }}>
+          {loading && projects !== null ? <span className="spinner" /> : <Icon name="arrow.clockwise" size={fs(10)} strokeWidth={2.2} />}
         </button>
       </div>
-      {loading || projects === null ? (
+      {failed && <div style={{ color: T.tertiary }}>{L("加载失败")}</div>}
+      {projects === null ? !failed && (
         <div style={{ height: 120, display: "grid", placeItems: "center" }}>
           <span className="spinner" />
         </div>

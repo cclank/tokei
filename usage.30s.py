@@ -1243,7 +1243,7 @@ def _scan_shard_payloads(key, value):
     return [(_scan_shard_name(key, payload), payload)]
 
 
-def _read_scan_cache_file():
+def _read_scan_cache_file(*, keys=None, max_age=None):
     """返回 (缓存, 是否需要重写)。清单与旧版单文件都在时取修改时间更新的那个。"""
     directory = _scan_shard_dir()
     manifest_path = os.path.join(directory, _SCAN_SHARD_MANIFEST)
@@ -1257,10 +1257,20 @@ def _read_scan_cache_file():
         legacy_mtime = None
     if manifest_mtime is not None and (legacy_mtime is None or manifest_mtime >= legacy_mtime):
         with open(manifest_path, "r", encoding="utf-8") as f:
+            if max_age is not None:
+                age = _time.time() - os.fstat(f.fileno()).st_mtime
+                if not -1 <= age <= max_age:
+                    return {}, True
             manifest = json.load(f)
         cache = dict(manifest.get("meta") or {})
+        if keys is not None and (manifest.get("format") != 1 or not isinstance(manifest.get("shards"), dict)
+                                 or cache.get("v") != _SCAN_CACHE_VERSION
+                                 or cache.get("_pricing_fingerprint") != _PRICING_FINGERPRINT):
+            return {}, True
         damaged = False
         for key, names in (manifest.get("shards") or {}).items():
+            if keys is not None and key not in keys:
+                continue
             try:
                 if isinstance(names, list):
                     items = []
@@ -1276,8 +1286,21 @@ def _read_scan_cache_file():
             except (OSError, ValueError, TypeError, KeyError, IndexError):
                 damaged = True  # 只丢这一个键（哪怕只坏了一个桶），下一轮重扫补上
         return cache, damaged
+    if keys is not None:
+        return {}, True  # Legacy files need the full reader and migration path.
     with open(_SCAN_CACHE_FILE, "r", encoding="utf-8") as f:
         return json.load(f), True
+
+
+def _read_scan_view(keys, *, max_age=None):
+    """Read requested tools from one committed manifest without migrating or repairing it."""
+    try:
+        cache, damaged = _read_scan_cache_file(keys=keys, max_age=max_age)
+        if not damaged:
+            return {key: cache[key] for key in keys if key in cache}
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
 
 
 def _write_sharded_scan_cache(cache):
@@ -4385,22 +4408,23 @@ def _codex_migrate_mixed_ledger(main_sources, reserve_sources):
         _ledger_mark_dirty()
 
 
-def _codex_accounted_days(cache, reserve=False):
-    """Use the retained main or Reserve day/model/hour counters."""
-    live = {}
+def _codex_accounted_day_pools(cache):
+    """Split each cached session day once and reconcile each pool with its own retained ledger."""
+    main, reserve = {}, {}
     for entry in cache.get("codex", {}).values():
         if not isinstance(entry, dict):
             continue
         for dk, day in (entry.get("days") or {}).items():
-            main, reserve_day = _codex_split_day(day)
-            selected = reserve_day if reserve else main
-            if _codex_day_has_usage(selected):
-                live[dk] = _ledger_values(live.get(dk, {}), selected)
-    tool = "codex_reserve" if reserve else "codex"
-    for dk, kept in _load_ledger().get("tools", {}).get(tool, {}).items():
-        if dk not in live or _ledger_day_total(kept) >= _ledger_day_total(live[dk]):
-            live[dk] = kept
-    return live
+            main_day, reserve_day = _codex_split_day(day)
+            for live, selected in ((main, main_day), (reserve, reserve_day)):
+                if _codex_day_has_usage(selected):
+                    live[dk] = _ledger_values(live.get(dk, {}), selected)
+    ledger = _load_ledger().get("tools", {})
+    for live, tool in ((main, "codex"), (reserve, "codex_reserve")):
+        for dk, kept in ledger.get(tool, {}).items():
+            if dk not in live or _ledger_day_total(kept) >= _ledger_day_total(live[dk]):
+                live[dk] = kept
+    return main, reserve
 
 
 def _codex_reclassify_reserve_event(event):
@@ -18344,8 +18368,12 @@ def scan_claude_plan():
     return quota
 
 
-@_with_scan_cache_lock
 def compute(local_only=False, *, opencode_go_quota=False):
+    return _scan_usage(local_only=local_only, opencode_go_quota=opencode_go_quota)
+
+
+@_with_scan_cache_lock
+def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False):
     bounds = range_bounds()
     cache = _load_scan_cache()
     errors = {}
@@ -18394,6 +18422,9 @@ def compute(local_only=False, *, opencode_go_quota=False):
         cache["_dirty"] = True
     _save_scan_cache(cache)
     ledger_flush()
+    if project_cache_only:
+        # Project rows only need the local scan above. Keep the snapshot taken under the lock.
+        return cache
 
     def claude_range(b):
         denom = b["cr"] + b["cw"] + b["in"]
@@ -18952,9 +18983,11 @@ def _write_configured_sync_snapshot(d):
     snapshot["_ts"] = int(time.time())
     snapshot["_range_bounds"] = range_boundaries()
     cache = _load_scan_cache()
+    codex_days = _codex_accounted_day_pools(cache)
+    project_days = _project_day_names(cache)
     snapshot["_dashboard"] = {
-        "daily": build_daily_costs("all", refresh=False, _cache=cache).get("daily", []),
-        "wrapped": {p: build_wrapped(p, refresh=False, _cache=cache)
+        "daily": build_daily_costs("all", refresh=False, _cache=cache, _codex_days=codex_days).get("daily", []),
+        "wrapped": {p: build_wrapped(p, refresh=False, _cache=cache, _codex_days=codex_days, _project_days=project_days)
                     for p in ["all", "1d", "7d", "30d", "365d"]},
     }
     return _write_sync_snapshot(sync_dir, device_id, snapshot)
@@ -19782,7 +19815,7 @@ def _cny_breakdown(cache, cutoff=None):
     return daily, models, daily_tools
 
 
-def build_daily_costs(period="all", refresh=True, _cache=None):
+def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None):
     """按天+按模型的成本 JSON 数据,从扫描缓存聚合。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -19839,7 +19872,8 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
                 m["in"] += mv.get("in", 0); m["out"] += mv.get("out", 0)
                 m["cr"] += mv.get("cr", 0); m["cw"] += mv.get("cw", 0)
 
-    for dk, day in _codex_accounted_days(cache).items():
+    main_days, reserve_days = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache)
+    for dk, day in main_days.items():
         if cutoff and dk < cutoff:
             continue
         d = days.setdefault(dk, _empty())
@@ -19858,7 +19892,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
             for key in TOKEN_FIELDS:
                 model[key] += mv.get(key, 0)
 
-    for dk, day in _codex_accounted_days(cache, reserve=True).items():
+    for dk, day in reserve_days.items():
         if cutoff and dk < cutoff:
             continue
         d = days.setdefault(dk, _empty())
@@ -20380,7 +20414,7 @@ def _streak_info(dates):
     return max_run, cur
 
 
-def build_wrapped(period="all", refresh=True, _cache=None):
+def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _project_days=None):
     """Tokei 回顾数据。汇总全部工具,不联网。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -20431,8 +20465,9 @@ def build_wrapped(period="all", refresh=True, _cache=None):
                 model_tok[nm] = model_tok.get(nm, 0) + token_total(mv)
 
     # --- Codex + Luna Reserve (in includes cached; out includes reasoning) ---
-    for reserve, suffix in ((False, "Codex"), (True, "Codex Reserve")):
-        for dk, day in _codex_accounted_days(cache, reserve=reserve).items():
+    pools = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache)
+    for days, suffix in zip(pools, ("Codex", "Codex Reserve")):
+        for dk, day in days.items():
             if cutoff and dk < cutoff:
                 continue
             tok = day.get("in", 0) + day.get("out", 0)
@@ -20747,7 +20782,8 @@ def build_wrapped(period="all", refresh=True, _cache=None):
     # 让 total/active/streak/busiest/peak 与 peak_days 同口径,避免同页口径分裂。
     # 每日项目与项目足迹同源：谁出现在项目足迹，谁就出现在回顾页，不会一边有
     # 一边没有。账本归档的项目名在下面并入，负责日志被清理后的历史天。
-    for day_key, names in _project_day_names(cache).items():
+    project_days = _project_days if _project_days is not None else _project_day_names(cache)
+    for day_key, names in project_days.items():
         if cutoff and day_key < cutoff:
             continue
         if names:
@@ -21248,7 +21284,7 @@ def _quota_day_hour_bounds(day_key, start, end):
     return lo_hour, max(hi_hour, lo_hour + 1)
 
 
-def _quota_claude_events(cache=None):
+def _quota_claude_events(cache=None, days=None):
     """去重后的 Claude 事件 → [(epoch, 本地日, tokens, cost)]。去重同 scan_claude。"""
     file_cache = (cache if cache is not None else _load_scan_cache()).get("claude") or {}
     events = []
@@ -21257,12 +21293,15 @@ def _quota_claude_events(cache=None):
         if dt is None:
             continue
         dt = dt.astimezone()
-        events.append((int(dt.timestamp()), dt.date().isoformat(),
+        day = dt.date().isoformat()
+        if days is not None and day not in days:
+            continue
+        events.append((int(dt.timestamp()), day,
                        _claude_event_total(event), _quota_cost_value(event.get("cost"))))
     return events
 
 
-def _quota_codex_events(spans, cache=None):
+def _quota_codex_events(spans, cache=None, days=None):
     """只读与 spans 有交集的事件文件。行内 idx6 已含 cached,故 tokens = idx6 + idx8。
 
     续接会话会把父会话的事件整段重放,口径必须和账本一致(见 :1862):只认 canonical
@@ -21288,7 +21327,7 @@ def _quota_codex_events(spans, cache=None):
         try:
             for row in _iter_codex_cached_events(
                     path, start_index=int(entry.get("drop_count", 0) or 0)):
-                if len(row) < 9:
+                if len(row) < 9 or (days is not None and str(row[1]) not in days):
                     continue
                 dt = parse_ts(row[0])
                 if dt is None:
@@ -21332,7 +21371,7 @@ def _quota_day_cost(tools, tool, day_key):
     return _quota_cost_value(entry.get("cost"))
 
 
-def _quota_window_tokens(devices, tool, key, start, end, self_events):
+def _quota_window_tokens(devices, tool, key, start, end, self_events, window_days=None):
     """Return (tokens, per-device tokens, token approximation, optional USD estimate).
 
     Full days use the retained ledger. A partial local day uses cached request
@@ -21340,7 +21379,7 @@ def _quota_window_tokens(devices, tool, key, start, end, self_events):
     Missing, legacy, or differently priced events fall back to day cost weighted
     by selected tokens; peers and Grok use that same explicitly estimated path.
     """
-    interior, boundary = _quota_window_days(start, end)
+    interior, boundary = window_days if window_days is not None else _quota_window_days(start, end)
     self_by_day, self_day_totals = {}, {}
     self_cost_by_day, self_day_costs = {}, {}
     missing_cost = set()
@@ -21733,11 +21772,15 @@ def _quota_detail_payload():
 
 
 def _quota_detail_inputs():
-    cache = _load_scan_cache()
-    payload = None if cache.get("_dirty") else _recent_quota_detail_payload()
+    keys = ("claude", "codex", "gemini")
+    payload = _recent_quota_detail_payload()
     if payload is not None:
-        return payload, cache
-    return compute(), _load_scan_cache()
+        cache = _read_scan_view(keys)
+        if cache is not None:
+            return payload, cache
+    payload = compute()
+    cache = _read_scan_view(keys)
+    return payload, cache if cache is not None else _load_scan_cache()
 
 
 def build_quota_detail():
@@ -21747,23 +21790,36 @@ def build_quota_detail():
     charted, missing, anchors = _quota_cycle_specs(payload, devices, peer_anchors, now)
 
     planned = []
+    boundary_days = {}
+    codex_spans = []
     for tool in charted:
         for start, end, used, current, window in _quota_anchor_cycles(
                 anchors, tool, _QUOTA_CYCLE_HISTORY, now):
-            planned.append((tool, start, end, used, current, window))
+            days = _quota_window_days(start, end)
+            planned.append((tool, start, end, used, current, window, days))
+            boundary_days.setdefault(tool, set()).update(days[1])
+            if tool == "codex":
+                codex_spans.append((start, end))
 
-    codex_spans = [(s, e) for tool, s, e, _u, _c, _w in planned if tool == "codex"]
+    events_by_tool = {}
+    for tool, needed in boundary_days.items():
+        if not needed or tool == "grok":
+            continue
+        rows = (_quota_claude_events(cache, days=needed) if tool == "claude"
+                else _quota_codex_events(codex_spans, cache, days=needed))
+        by_day = {}
+        for row in rows:
+            by_day.setdefault(row[1], []).append(row)
+        events_by_tool[tool] = by_day
+
     keys = dict(_QUOTA_TOOLS)
-    events = {}
     cycles = []
-    for tool, start, end, used, current, window in planned:
-        if tool not in events:
-            # Grok 没有带时间戳的事件缓存,只能靠账本的 hours。
-            events[tool] = (_quota_claude_events(cache) if tool == "claude"
-                            else _quota_codex_events(codex_spans, cache) if tool == "codex"
-                            else None)
+    for tool, start, end, used, current, window, days in planned:
+        by_day = events_by_tool.get(tool)
+        events = ((event for day in days[1] for event in by_day.get(day, ()))
+                  if by_day is not None else None)
         tokens, per_device, approx, cost = _quota_window_tokens(
-            devices, tool, keys[tool], start, end, events[tool])
+            devices, tool, keys[tool], start, end, events, window_days=days)
         cycles.append({
             "tool": tool,
             "window": window,
@@ -21801,8 +21857,9 @@ def quota_detail():
 
 def build_dashboard(period="all"):
     cache = _load_dashboard_cache()
-    result = build_daily_costs(period, refresh=False, _cache=cache)
-    result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache)
+    codex_days = _codex_accounted_day_pools(cache)
+    result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days)
+    result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days)
     return result
 
 
@@ -21976,13 +22033,16 @@ def _project_day_names(cache):
     return names
 
 
-def projects():
+def projects(prefer_cache=False):
     """项目足迹:从缓存聚合所有项目路径、活跃时间、session 数、token、成本。
 
     数据来自 _project_contributions —— 和 Wrapped 的每日项目同一个来源。
     """
-    compute()
-    cache = _load_scan_cache()
+    keys = {row[0] for registry in (_PROJECT_SOURCES, _PROJECT_DAY_SOURCES, _PROJECT_RECORD_SOURCES)
+            for row in registry} | {"grok", _GROK_DAYS_CACHE_KEY}
+    cache = _read_scan_view(keys, max_age=60) if prefer_cache else None
+    if cache is None:
+        cache = _scan_usage(local_only=True, project_cache_only=True)
 
     proj_map = {}   # path → {sessions, tokens, cost, last_active, model_tok, tools}
     sessions = {}   # path → {会话标识}
@@ -22116,7 +22176,7 @@ if __name__ == "__main__":
     elif "--write-sync" in sys.argv:
         sys.exit(write_sync_snapshot())
     elif "--projects" in sys.argv:
-        projects()
+        projects(prefer_cache="--prefer-cache" in sys.argv)
     elif "--wrapped" in sys.argv:
         wrapped()
     elif "--json" in sys.argv:

@@ -253,7 +253,7 @@ final class Store: ObservableObject {
     func doSync() {
         guard !offline else { return }
         guard syncEnabled, !syncing else { return }
-        guard let cfg = syncManager.config else {
+        guard syncManager.config != nil else {
             syncStatus = L("同步配置不可用")
             syncSucceeded = false
             syncDetail = L("请先完成多设备同步配置")
@@ -263,10 +263,7 @@ final class Store: ObservableObject {
         syncStatus = L("正在同步")
         syncSucceeded = nil
         syncDetail = ""
-        let deviceID = SyncManager.normalizedDeviceID(cfg.device_id)
-        let syncDir = SyncManager.resolvedSyncDir(cfg)
-        let snapshotCommand = DataLoader.syncSnapshotCommand(deviceID: deviceID, syncDir: syncDir)
-        syncManager.synchronize(snapshotCommand: snapshotCommand) { [weak self] result in
+        syncManager.synchronize(makeSnapshotCommand: DataLoader.syncSnapshotCommand) { [weak self] result in
             guard let self else { return }
             self.syncing = false
             self.syncDetail = L10n.syncOutput(result.output)
@@ -293,9 +290,11 @@ final class Store: ObservableObject {
 
     func startAutoSync(minutes: Int) {
         guard !offline else { return }
+        guard syncEnabled else { stopAutoSync(); return }
+        let interval = TimeInterval(minutes) * 60
+        if let timer = autoSyncTimer, timer.isValid, timer.timeInterval == interval { return }
         stopAutoSync()
-        guard syncEnabled else { return }
-        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60),
+        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: interval,
                                              repeats: true) { [weak self] _ in self?.doSync() }
         let startupWorkItem = DispatchWorkItem { [weak self] in
             self?.autoSyncStartupWorkItem = nil

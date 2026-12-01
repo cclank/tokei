@@ -19,13 +19,13 @@ class QuotaDetailCacheTests(unittest.TestCase):
             path.parent.mkdir()
             path.write_text(json.dumps(payload))
             with mock.patch.object(USAGE, 'HOME', home), \
-                 mock.patch.object(USAGE, '_load_scan_cache', return_value=cache) as load, \
+                 mock.patch.object(USAGE, '_read_scan_view', return_value=cache) as load, \
                  mock.patch.object(USAGE, 'compute') as collect:
                 actual, actual_cache = USAGE._quota_detail_inputs()
 
         self.assertEqual(actual, payload)
         self.assertIs(actual_cache, cache)
-        load.assert_called_once_with()
+        load.assert_called_once_with(('claude', 'codex', 'gemini'))
         collect.assert_not_called()
 
     def test_missing_stale_future_corrupt_and_invalid_snapshots_collect(self):
@@ -67,8 +67,8 @@ class QuotaDetailCacheTests(unittest.TestCase):
             path.parent.mkdir()
             path.write_text(json.dumps(payload))
             with mock.patch.object(USAGE, 'HOME', home), \
-                 mock.patch.object(USAGE, '_load_scan_cache', side_effect=[
-                     {'_dirty': True}, refreshed_cache,
+                 mock.patch.object(USAGE, '_read_scan_view', side_effect=[
+                     None, refreshed_cache,
                  ]) as load, \
                  mock.patch.object(USAGE, 'compute', return_value=payload) as collect:
                 actual, cache = USAGE._quota_detail_inputs()
@@ -116,6 +116,35 @@ class QuotaDetailCacheTests(unittest.TestCase):
             self.assertEqual(len(result['cycles']), 2)
             self.assertEqual({c['tool'] for c in result['cycles']}, {'claude', 'codex'})
             inputs.assert_called_once_with()
+
+    def test_adjacent_windows_share_events_and_whole_days_skip_event_files(self):
+        day = "2026-07-10"
+        start, end = USAGE._quota_local_day_range(day)
+        noon = start + 12 * 3600
+        tools = {"claude": {day: {"in": 40, "cost": 4}},
+                 "codex": {day: {"in": 9, "cost": 1}},
+                 "grok": {day: {"in": 20, "cost": 2}}}
+        devices = [(USAGE._QUOTA_SELF_DEVICE, tools, None, USAGE._quota_daily_from_tools(tools))]
+        rows = [(start, day, 10, None), (noon, day, 30, 3)]
+        windows = {"claude": [(start, noon), (noon, end)], "codex": [(start, end)], "grok": [(noon, end)]}
+        def cycles(_anchors, tool, _history, _now):
+            return [(lo, hi, 40, False, "week") for lo, hi in windows[tool]]
+        with mock.patch.object(USAGE, "_quota_detail_inputs", return_value=({}, {})), \
+             mock.patch.object(USAGE, "_quota_device_ledgers", return_value=(devices, [])), \
+             mock.patch.object(USAGE, "_quota_cycle_specs", return_value=(list(windows), [], {})), \
+             mock.patch.object(USAGE, "_quota_anchor_cycles", side_effect=cycles), \
+             mock.patch.object(USAGE, "_quota_claude_events", return_value=rows) as claude, \
+             mock.patch.object(USAGE, "_quota_codex_events") as codex:
+            output = USAGE.build_quota_detail()["cycles"]
+        claude.assert_called_once_with({}, days={day})
+        codex.assert_not_called()
+        self.assertEqual(len(output), 4)
+        for item in output:
+            tool = item["tool"]
+            expected = USAGE._quota_window_tokens(devices, tool, dict(USAGE._QUOTA_TOOLS)[tool],
+                item["start"], item["end"], rows if tool == "claude" else None)
+            self.assertEqual(tuple(item[k] for k in ("tokens", "devices", "approx", "cost")), expected)
+        self.assertEqual([c["tokens"] for c in output[:2]], [10, 30])
 
     def test_view_load_waits_for_the_main_refresh(self):
         root = Path(__file__).resolve().parents[1] / 'Tokei' / 'Sources' / 'Tokei'

@@ -280,8 +280,8 @@ class CodexLunaReserveTests(unittest.TestCase):
 
         self.assertEqual(len(result["ranges"]["all"]["sessions"]), 1)
         self.assertEqual(len(result["reserve_ranges"]["all"]["sessions"]), 1)
-        main_day = USAGE._codex_accounted_days(cache)[day_key]
-        reserve_day = USAGE._codex_accounted_days(cache, reserve=True)[day_key]
+        main, reserve = USAGE._codex_accounted_day_pools(cache)
+        main_day, reserve_day = main[day_key], reserve[day_key]
         self.assertEqual(main_day["hours"][9], 120)
         self.assertEqual(main_day["hours"][10], 0)
         self.assertEqual(reserve_day["hours"][9], 0)
@@ -415,6 +415,25 @@ class CodexLunaReserveTests(unittest.TestCase):
         self.assertEqual(sum(wrapped["hours"]), 150)
         self.assertEqual(wrapped["top_model"]["tokens"], 150)
         self.assertIn("Luna Reserve", wrapped["top_model"]["name"])
+
+    def test_sync_shares_day_totals_across_all_five_periods(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._make_files(tmp)
+            _, cache = self._scan(tmp)
+            periods = ["all", "1d", "7d", "30d", "365d"]
+            daily = USAGE.build_daily_costs("all", refresh=False, _cache=cache)["daily"]
+            wrapped = {p: USAGE.build_wrapped(p, refresh=False, _cache=cache) for p in periods}
+            with mock.patch.object(USAGE, "_load_scan_cache", return_value=cache), \
+                 mock.patch.object(USAGE, "_load_tokei_config", return_value={"device_id": "fixture", "sync_dir": tmp}), \
+                 mock.patch.object(USAGE, "_write_sync_snapshot", return_value=True) as write, \
+                 mock.patch.object(USAGE, "_codex_split_day", wraps=USAGE._codex_split_day) as split, \
+                 mock.patch.object(USAGE, "_project_day_names", wraps=USAGE._project_day_names) as projects:
+                self.assertTrue(USAGE._write_configured_sync_snapshot({}))
+                expected_splits = sum(len(entry["days"]) for entry in cache["codex"].values())
+                self.assertGreater(expected_splits, 0)
+                self.assertEqual(split.call_count, expected_splits)
+                projects.assert_called_once_with(cache)
+                self.assertEqual(write.call_args.args[2]["_dashboard"], {"daily": daily, "wrapped": wrapped})
 
     def test_custom_provider_hides_reserve_quota(self):
         with tempfile.TemporaryDirectory() as tmp:

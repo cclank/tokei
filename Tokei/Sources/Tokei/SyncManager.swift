@@ -1267,7 +1267,7 @@ final class SyncManager {
         }
     }
 
-    func synchronize(snapshotCommand: SyncCommand,
+    func synchronize(makeSnapshotCommand: @escaping (String, String) -> SyncCommand,
                      completion: @escaping (GitSyncResult) -> Void) {
         guard let cfg = config else {
             completion(GitSyncResult(code: .invalidConfiguration, output: L("同步配置不可用")))
@@ -1279,19 +1279,23 @@ final class SyncManager {
         }
         let dir = Self.resolvedSyncDir(cfg)
         let gitDirectory = (dir as NSString).appendingPathComponent(".git")
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            completion(GitSyncResult(
-                code: .invalidRepository,
-                output: L("同步目录不是普通 Git 仓库：%@", dir)
-            ))
-            return
-        }
-        let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
-        let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
-        let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
         DispatchQueue.global(qos: .utility).async {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                DispatchQueue.main.async {
+                    completion(GitSyncResult(
+                        code: .invalidRepository,
+                        output: L("同步目录不是普通 Git 仓库：%@", dir)
+                    ))
+                }
+                return
+            }
+            // Preparing the snapshot can enumerate the Claude desktop quota cache.
+            let snapshotCommand = makeSnapshotCommand(deviceID, dir)
+            let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
+            let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
+            let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
             let proc = Process()
             let outputPipe = Pipe()
             if let supervisorExecutable = snapshotCommand.supervisorExecutable {

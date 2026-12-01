@@ -174,7 +174,7 @@ class GrokUsageTests(unittest.TestCase):
             daily = USAGE.build_daily_costs("all", refresh=False)
             wrapped = USAGE.build_wrapped("all", refresh=False)
             output = io.StringIO()
-            with mock.patch.object(USAGE, "compute"), contextlib.redirect_stdout(output):
+            with mock.patch.object(USAGE, "_scan_usage", return_value=cache), contextlib.redirect_stdout(output):
                 USAGE.projects()
             projects = json.loads(output.getvalue())
 
@@ -210,7 +210,7 @@ class GrokUsageTests(unittest.TestCase):
             daily = USAGE.build_daily_costs("all", refresh=False)
             wrapped = USAGE.build_wrapped("all", refresh=False)
             output = io.StringIO()
-            with mock.patch.object(USAGE, "compute"), contextlib.redirect_stdout(output):
+            with mock.patch.object(USAGE, "_scan_usage", return_value=cache), contextlib.redirect_stdout(output):
                 USAGE.projects()
             projects = json.loads(output.getvalue())
 

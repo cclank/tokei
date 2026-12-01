@@ -148,6 +148,40 @@ class ScanCacheShardTests(unittest.TestCase):
         self.assertNotIn("codex", cache, "缺了一个桶就整个工具重扫，不能只剩一部分会话")
         self.assertTrue(cache["_dirty"])
 
+    def test_selected_shards_preserve_bucket_order_and_ignore_unrelated_damage(self):
+        data = self.big_tool()
+        with mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1024):
+            self.save({"codex": data, "grok": {"a": 1}, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT})
+        next(self.shard_dir().glob("grok.*.json")).write_text("{")
+        view = USAGE._read_scan_view({"codex", "missing"})
+        self.assertEqual(view, {"codex": data})
+        self.assertEqual(list(view["codex"]), list(data))
+        self.assertEqual(USAGE._read_scan_view({"missing"}), {})
+        self.assertIsNone(USAGE._read_scan_view({"grok"}))
+        next(self.shard_dir().glob("codex.b*.json")).unlink()
+        self.assertIsNone(USAGE._read_scan_view({"codex"}))
+
+    def test_selected_shards_require_current_schema_pricing_and_freshness(self):
+        stamp = 1800000000
+        self.save({"codex": {}, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT})
+        path = self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST
+        os.utime(path, (stamp, stamp))
+        for age, valid in ((-2, False), (-1, True), (0, True), (60, True), (61, False)):
+            with self.subTest(age=age), mock.patch.object(USAGE._time, "time", return_value=stamp + age):
+                self.assertEqual(USAGE._read_scan_view(["codex"], max_age=60), {"codex": {}} if valid else None)
+        manifest = json.loads(path.read_bytes())
+        for key, value in (("v", 1), ("_pricing_fingerprint", "old")):
+            previous = manifest["meta"][key]
+            manifest["meta"][key] = value
+            path.write_text(json.dumps(manifest))
+            self.assertIsNone(USAGE._read_scan_view(["codex"]))
+            manifest["meta"][key] = previous
+        path.write_text(json.dumps(manifest))
+        self.path.write_text("{}")
+        os.utime(path, (stamp, stamp))
+        os.utime(self.path, (stamp + 1, stamp + 1))
+        self.assertIsNone(USAGE._read_scan_view(["codex"]))
+
     def test_resetting_the_cache_clears_both_formats(self):
         self.save({"claude": {"a": 1}})
         self.path.write_text("{}", encoding="utf-8")

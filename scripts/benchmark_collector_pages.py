@@ -17,7 +17,12 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def sessions(home, now, events, cost_state_interval=0, codex_multiday=False):
+def claude_user_turn(seq, stamp):
+    return {"parentUuid": None, "isSidechain": False, "type": "user",
+            "uuid": f"00000000-0000-4000-8000-{seq:012x}", "timestamp": stamp.isoformat()}
+
+
+def sessions(home, now, events, cost_state_interval=0, codex_multiday=False, claude_turns=False):
     for i in range(64):
         project = f"/fixture/project-{i}"
         start = now - timedelta(days=7 * (i % 52) + (5 if i % 2 else 1), minutes=events // 2)
@@ -35,11 +40,16 @@ def sessions(home, now, events, cost_state_interval=0, codex_multiday=False):
         ]
         for j in range(events):
             stamp = (start + timedelta(minutes=j)).isoformat()
+            if claude_turns and j % 8 == 0:
+                user = claude_user_turn(i * events + j, start + timedelta(minutes=j, seconds=-1))
+                claude_rows.append(user)
             claude_rows.append({
                 "type": "assistant", "timestamp": stamp, "cwd": project, "uuid": f"a-{i}-{j}",
                 "requestId": f"req-{i}-{j}", "message": {"id": f"m-{i}-{j}",
                 "model": "claude-opus-4-5", "usage": {"input_tokens": 800, "output_tokens": 200}},
             })
+            if claude_turns:
+                claude_rows[-1]["parentUuid"] = user["uuid"]
             if cost_state_interval and (j + 1) % cost_state_interval == 0:
                 claude_rows.append({"type": "cost-state", "sessionId": f"session-{i}",
                                     "startTime": int(start.timestamp() * 1000) + i,
@@ -51,10 +61,12 @@ def sessions(home, now, events, cost_state_interval=0, codex_multiday=False):
             codex_rows.append({"type": "event_msg", "timestamp": codex_stamp, "payload": {"type": "token_count",
                 "info": {"total_token_usage": {k: v * (j + 1) for k, v in usage.items()}, "last_token_usage": usage}}})
         for path, rows in [(claude, claude_rows), (codex, codex_rows)]:
-            path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+            lines = (json.dumps(row, separators=(",", ":") if row["type"] == "user" else None)
+                     for row in rows)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=None, cost_state_interval=0, codex_multiday=False):
+def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=None, cost_state_interval=0, codex_multiday=False, claude_turns=False):
     home = directory / "user"
     directory.mkdir()
     source = "Tokei/Sources/Tokei/DataLoader.swift"
@@ -71,7 +83,7 @@ def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=Non
             shutil.copyfile(ROOT / name, directory / name)
         else:
             (directory / name).write_bytes(subprocess.check_output(["git", "show", f"{ref}:{name}"], cwd=ROOT))
-    sessions(home, now, events, cost_state_interval, codex_multiday)
+    sessions(home, now, events, cost_state_interval, codex_multiday, claude_turns)
     if gemini_events:
         for i in range(64):
             chats = home / ".gemini/tmp" / f"fixture-{i}" / "chats"
@@ -140,7 +152,7 @@ def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=Non
     return run, state
 
 
-def append_claude_request(state, now, index):
+def append_claude_request(state, now, index, claude_turns=False):
     path = state.parent / ".claude/projects/-fixture-project-0/s0.jsonl"
     request = {
         "type": "assistant", "timestamp": (now + timedelta(seconds=index)).isoformat(),
@@ -149,6 +161,10 @@ def append_claude_request(state, now, index):
                     "usage": {"input_tokens": 800, "output_tokens": 200}},
     }
     with path.open("a", encoding="utf-8") as f:
+        if claude_turns:
+            user = claude_user_turn(2**44 + index, now + timedelta(seconds=index - 1))
+            f.write(json.dumps(user, separators=(",", ":")) + "\n")
+            request["parentUuid"] = user["uuid"]
         f.write(json.dumps(request) + "\n")
 
 
@@ -160,6 +176,8 @@ def main():
     parser.add_argument("--gemini-events-per-session", type=int, default=0)
     parser.add_argument("--cost-state-interval", type=int, default=0,
                         help="append a cumulative Claude cost-state every N requests, with one side-call token per request")
+    parser.add_argument("--claude-turns", action="store_true",
+                        help="include Claude user-turn checkpoints and start a new turn on each append")
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--refresh-workload", action="store_true",
                         help="measure local collection with unchanged logs and with one Claude append per refresh")
@@ -173,6 +191,8 @@ def main():
                           help="measure subscription detail with each Codex session spread over 14 calendar days")
     workload.add_argument("--multiday-dashboard", action="store_true",
                           help="measure local refreshes and opening dashboard periods with 14-day Codex sessions")
+    workload.add_argument("--dashboard-periods", action="store_true",
+                          help="time just the dashboard periods and subscription detail on the multiday fixture")
     options = parser.parse_args()
     if options.samples < 1:
         parser.error("samples must be positive")
@@ -199,14 +219,18 @@ def main():
     elif options.refresh_workload or options.multiday_dashboard:
         local = ["--json", "--no-sync-snapshot", "--local-only"]
         scenarios = [("unchanged local refresh", local), ("active local refresh", local)]
-    if options.multiday_dashboard:
+    if options.dashboard_periods:
+        scenarios = []
+    if options.multiday_dashboard or options.dashboard_periods:
         scenarios.extend((f"dashboard {period}", ["--dashboard", "--period", period])
                          for period in ("1d", "7d", "all"))
+        scenarios.append(("subscription detail", ["--quota-detail"]))
     with tempfile.TemporaryDirectory() as tmp:
         now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
         builds = [
             prepare(Path(tmp) / version, ref, now, options.events_per_session, options.gemini_events_per_session,
-                    cost_state_interval=options.cost_state_interval, codex_multiday=options.codex_multiday or options.multiday_dashboard,
+                    cost_state_interval=options.cost_state_interval, claude_turns=options.claude_turns,
+                    codex_multiday=options.codex_multiday or options.multiday_dashboard or options.dashboard_periods,
                     seed_cache_from=options.baseline if ref is None and options.upgrade_quota else None)
             for version, ref in [("baseline", options.baseline), ("current", None)]
         ]
@@ -233,7 +257,7 @@ def main():
                     if name == "first subscription detail":
                         (state / "quota_cycles.json").write_bytes(original_anchors[k])
                     if name == "active local refresh":
-                        append_claude_request(state, now, i)
+                        append_claude_request(state, now, i, options.claude_turns)
                     elapsed, value = run(args)
                     if options.project_preview:
                         elapsed, total_ms = elapsed
@@ -246,7 +270,7 @@ def main():
                         interval = options.cost_state_interval
                         side_tokens = 64 * (options.events_per_session // interval) * interval if interval else 0
                         assert ranges["claude"]["all"]["out"] == expected * 200 + side_tokens
-                        if not options.multiday_dashboard:
+                        if not (options.multiday_dashboard or options.claude_turns):
                             value = ranges
                     if name.endswith("subscription detail"):
                         value.pop("now")

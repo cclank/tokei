@@ -261,21 +261,150 @@ class ScanCacheShardTests(unittest.TestCase):
             bounds = USAGE.range_bounds()
             USAGE.scan_claude(bounds, cache)
             self.save(cache)
-            for record in (assistant("independent", 200), assistant("m42", 500)):
+            manifest = self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST
+            for index, record in enumerate((assistant("independent", 200), assistant("m42", 500))):
                 with logs[0].open("a") as f:
                     f.write(json.dumps(record) + "\n")
                 raw = USAGE._load_scan_cache()
                 expected = USAGE.scan_claude(bounds, raw)
                 cache = USAGE._load_scan_cache(scan_summary=True)
-                self.assertEqual(USAGE.scan_claude(bounds, cache), expected)
-                self.assertTrue(cache["_claude_reuse_buckets"])
-                with mock.patch.object(USAGE, "_scan_shard_name", wraps=USAGE._scan_shard_name) as digest:
+                committed = manifest.read_bytes()
+                with mock.patch.object(USAGE, "_read_scan_shard", wraps=USAGE._read_scan_shard) as read, \
+                     mock.patch.object(USAGE, "_write_scan_file", wraps=USAGE._write_scan_file) as write, \
+                     mock.patch.object(USAGE, "_claude_parse_file", wraps=USAGE._claude_parse_file) as parse:
+                    self.assertEqual(USAGE.scan_claude(bounds, cache), expected)
+                    self.assertEqual(parse.call_count, 1)
+                    self.assertEqual(manifest.read_bytes(), committed)
+                    reads = [c.args[2] for c in read.call_args_list if c.args[1] == "claude"]
+                    if index == 0:
+                        self.assertEqual(len(reads), 1)
+                    else:
+                        self.assertGreater(len(reads), 1)
                     self.save(cache)
-                encoded = [c.args[0] for c in digest.call_args_list if c.args[0].startswith("claude.b")]
-                self.assertTrue(1 <= len(encoded) <= 2)
+                    written = [c for c in write.call_args_list if Path(c.args[0]).name.startswith("claude.b")]
+                    self.assertTrue(1 <= len(written) <= 2)
+                self.assertEqual(USAGE._quota_claude_events(cache), USAGE._quota_claude_events(raw))
                 self.assertEqual(USAGE._load_scan_cache()["claude"], raw["claude"])
                 view = USAGE._read_scan_view(("claude",), quota_events=True)
                 self.assertEqual(USAGE._quota_claude_events(view), USAGE._quota_claude_events(raw))
+
+    def test_claude_partial_refresh_survives_interrupted_commit_and_rebuilds_old_indexes(self):
+        from test_claude_dedup import assistant
+        root = Path(self.tmp.name, "projects")
+        root.mkdir()
+        files = [root / f"s{i}.jsonl" for i in range(32)]
+        for i, path in enumerate(files):
+            path.write_text(json.dumps(assistant(f"m{i}", i + 10)) + "\n")
+        manifest = self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST
+        with mock.patch.object(USAGE, "CLAUDE_DIR", str(root)), \
+             mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            bounds = USAGE.range_bounds()
+            cache = {"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+            USAGE.scan_claude(bounds, cache)
+            self.save(cache)
+            for case in ("interrupted", "legacy", "damaged", "retry"):
+                with self.subTest(case=case):
+                    m = json.loads(manifest.read_bytes())
+                    info = m[USAGE._CLAUDE_QUOTA_VIEW]
+                    if case == "legacy":
+                        del info["links"]
+                        manifest.write_text(json.dumps(m))
+                    if case == "damaged":
+                        name = info["links"][0] if isinstance(info["links"], list) else info["links"]
+                        (self.shard_dir() / name).write_text("{}")
+                    committed = manifest.read_bytes()
+                    # Replace two files. Include an empty log and a smaller, rewritten session.
+                    files[0].write_text("" if case == "interrupted" else json.dumps(assistant(case, 3)) + "\n")
+                    with files[-1].open("a") as f:
+                        f.write(json.dumps(assistant("other-" + case, 19)) + "\n")
+                    raw = USAGE._load_scan_cache()
+                    expected = USAGE.scan_claude(bounds, raw)
+                    cache = USAGE._load_scan_cache(scan_summary=True)
+                    self.assertEqual(USAGE.scan_claude(bounds, cache), expected)
+                    partial = isinstance(cache["claude"], USAGE._ClaudeScanSummary)
+                    self.assertEqual(partial, case in ("interrupted", "retry"))
+                    if case == "interrupted":
+                        replace = os.replace
+                        def interrupt(src, dst):
+                            if Path(dst) == manifest:
+                                raise OSError("interrupted manifest")
+                            replace(src, dst)
+                        with mock.patch.object(USAGE.os, "replace", side_effect=interrupt):
+                            self.save(cache)
+                        self.assertEqual(manifest.read_bytes(), committed)
+                        cache = USAGE._load_scan_cache(scan_summary=True)
+                        self.assertEqual(USAGE.scan_claude(bounds, cache), expected)
+                    self.save(cache)
+                    self.assertEqual(USAGE._load_scan_cache()["claude"], raw["claude"])
+                    view = USAGE._read_scan_view(("claude",), quota_events=True)
+                    self.assertEqual(USAGE._quota_claude_events(view), USAGE._quota_claude_events(raw))
+
+    def test_partial_refresh_keeps_verification_stamp_of_unread_shards(self):
+        from test_claude_dedup import assistant
+        import zlib
+        root = Path(self.tmp.name, "projects")
+        root.mkdir()
+        paths = [root / f"s{i}.jsonl" for i in range(32)]
+        for i, path in enumerate(paths):
+            path.write_text(json.dumps(assistant(f"m{i}", 10)) + "\n")
+        with mock.patch.object(USAGE, "CLAUDE_DIR", str(root)), \
+             mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            bounds = USAGE.range_bounds()
+            cache = {"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+            USAGE.scan_claude(bounds, cache)
+            self.save(cache)
+            with paths[0].open("a") as f:
+                f.write(json.dumps(assistant("extra", 30)) + "\n")
+            raw = USAGE._load_scan_cache()
+            expected = USAGE.scan_claude(bounds, raw)
+            cache = USAGE._load_scan_cache(scan_summary=True)
+            bucket = zlib.crc32(str(paths[0]).encode()) % USAGE._SCAN_SHARD_BUCKETS
+            victim = next(name for name in cache["claude"].source if not name.startswith(f"claude.b{bucket:03d}."))
+            (self.shard_dir() / victim).write_text("{}")
+            self.assertEqual(USAGE.scan_claude(bounds, cache), expected)
+            self.assertIsInstance(cache["claude"], USAGE._ClaudeScanSummary)
+            self.save(cache)
+            repaired = USAGE._load_scan_cache(scan_summary=True)
+            self.assertNotIsInstance(repaired.get("claude"), USAGE._ClaudeScanSummary)
+            self.assertEqual(USAGE.scan_claude(bounds, repaired), expected)
+            self.save(repaired)
+            self.assertEqual(USAGE._load_scan_cache()["claude"], raw["claude"])
+
+    def test_changed_claude_sources_crossing_cost_state_and_subagent_boundaries(self):
+        from test_claude_dedup import assistant
+        from test_claude_side_usage import cost_state, HAIKU
+        root = Path(self.tmp.name, "projects")
+        root.mkdir()
+        paths = [root / f"s{i}.jsonl" for i in range(32)]
+        child = root / "s2" / "subagents" / "agent.jsonl"
+        child.parent.mkdir(parents=True)
+        paths.append(child)
+        for i, path in enumerate(paths):
+            path.write_text(json.dumps(assistant(f"m{i}", 6)) + "\n")
+        with paths[0].open("a") as f:
+            f.write(cost_state("s0", {HAIKU: {"in": 40}}, start_time=10001) + "\n")
+        with mock.patch.object(USAGE, "CLAUDE_DIR", str(root)), \
+             mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            bounds = USAGE.range_bounds()
+            cache = {"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+            USAGE.scan_claude(bounds, cache)
+            self.save(cache)
+            cases = [(paths[1], cost_state("s1", {HAIKU: {"in": 50}}, start_time=10001), False),
+                     (paths[2], cost_state("s2", {HAIKU: {"in": 60}}, start_time=20002), False),
+                     (paths[3], json.dumps(assistant("independent", 20)), True),
+                     (child, json.dumps(assistant("subagent", 7)), False)]
+            for path, line, independent in cases:
+                with self.subTest(path=path):
+                    with path.open("a") as f:
+                        f.write(line + "\n")
+                    raw = USAGE._load_scan_cache()
+                    expected = USAGE.scan_claude(bounds, raw)
+                    cache = USAGE._load_scan_cache(scan_summary=True)
+                    self.assertEqual(USAGE.scan_claude(bounds, cache), expected)
+                    self.assertEqual(isinstance(cache["claude"], USAGE._ClaudeScanSummary), independent)
+                    self.save(cache)
+                    self.assertEqual(USAGE._load_scan_cache()["claude"], raw["claude"])
+                    self.assertEqual(USAGE._quota_claude_events(cache), USAGE._quota_claude_events(raw))
 
     def test_one_changed_day_only_writes_its_summary_bucket(self):
         data = {key: {"days": {"2026-01-01": {"in": i}}, "events": "x" * 3000}

@@ -110,3 +110,34 @@ for checkout in ../tokei-previous .; do
   python scripts/benchmark_gemini_tabs.py "$checkout" --refresh-history --history-minutes 60 --samples 80
 done
 ```
+
+## macOS 原生额度图表的数据准备
+
+这一轮针对 SwiftUI 的额度曲线页。上一版的 `makeFrame()` 在视图重新求值时，会重新生成可见范围的图表数据、查找整周最近的额度回升，并重新汇总每日消耗。展开旧订阅周期也能触发这条路径。每日汇总原先逐条查本地零点，读数下降时还会为上一条记录再查一次。[对照提交](https://github.com/astkaasa/tokei/commit/cce382d41444bcccf4aedc48ee5913376b1e4afb)
+
+用生产 Swift 源码在 Linux x86-64 上编译运行，Swift 6.0.3，开启 `-O`。样本为跨纽约秋季夏令时切换的一周，共 10,080 条分钟记录。每组做三次独立运行，每次预热 5 次、采样 40 次。表内为各轮 P95 的中位数。
+
+| 数据准备操作 | 上一版 | 本版 |
+| --- | ---: | ---: |
+| 新历史快照，查看 Codex 最近 24 小时 | 88.78 ms | 5.68 ms |
+| 新历史快照，查看 Gemini 周额度最近 24 小时 | 92.15 ms | 8.70 ms |
+| 快照相同，Codex 在 1 小时与 24 小时之间切换 | 86.75 ms | 2.42 ms |
+| 快照相同，Gemini 周额度在相同范围之间切换 | 89.57 ms | 0.77 ms |
+
+新快照组每次使用相同的记录创建冷缓存。重复请求相同工具、窗口和可见数据时，两组查询的缓存命中耗时均低于 0.01 ms。计时覆盖准备曲线、回升事件与每日汇总，排除了文件读取、界面布局和图表绘制。macOS 使用 Darwin Foundation 和 Swift Charts，原生界面的帧时间仍需在 Mac 上实测。
+
+每次历史内容变化都会替换快照，包括改写同一分钟。缓存只保留最近一次可见范围的曲线、一组每日汇总和一次回升查询。可见范围以第一条实际入选的记录为准，图表横轴继续使用当前时间。切换查看跨度可以复用全周汇总，换时区会重新计算自然日边界。每日汇总按天计算本地零点，兼容乱序输入与长采样空档。另两处优化是将 Antigravity 周期窗口的选择移出逐行过滤，以及让数据面板的周视图按日期直接取用量和费用。
+
+对 Codex、Claude 和 Antigravity 的混合样本逐项比较了新旧结果，覆盖缺失窗口、乱序输入和四个时区，曲线、标记、事件与日汇总输出一致。Mac 实机上最值得单独计时的是一周稠密曲线的 Swift Charts 绘制，以及菜单栏弹窗尺寸缓存失效后的布局测量。一周曲线会逐个创建折线和活动标记，弹窗最多会为六个时间范围创建测量视图。
+
+在仓库根目录运行以下命令可以在 Mac 上复测相同的 Swift 数据路径。两版共用相同的分钟记录类型、二分查找和测试数据。
+
+```sh
+out=$(mktemp -d)
+src=Tokei/Sources/Tokei
+git show cce382d:Tokei/Sources/Tokei/QuotaHistoryProjection.swift > "$out/PreviousProjection.swift"
+swiftc -O -D BASELINE "$src/QuotaHistoryPoint.swift" "$out/PreviousProjection.swift" scripts/benchmark_swift_quota_history.swift -o "$out/previous"
+swiftc -O "$src/QuotaHistoryPoint.swift" "$src/QuotaHistoryProjection.swift" scripts/benchmark_swift_quota_history.swift -o "$out/current"
+"$out/previous" 40
+"$out/current" 40
+```

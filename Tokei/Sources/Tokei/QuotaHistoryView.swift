@@ -76,21 +76,24 @@ struct QuotaHistoryView: View {
     }
 
     private var visibleCycleTools: [String] {
-        guard let cycleTool, cycleTools.contains(cycleTool) else { return cycleTools }
+        let available = cycleTools
+        guard let cycleTool, available.contains(cycleTool) else { return available }
         return [cycleTool]
     }
 
     private func currentCycle(_ tool: String) -> QuotaCycle? {
-        (detail.payload?.cycles ?? []).first {
+        let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
+        return (detail.payload?.cycles ?? []).first {
             $0.tool == tool && $0.current &&
-                (tool != "antigravity" || $0.window_id == selectedAntigravityCycleWindow.rawValue)
+                (window == nil || $0.window_id == window)
         }
     }
 
     private func completedCycles(_ tool: String) -> [QuotaCycle] {
-        (detail.payload?.cycles ?? [])
+        let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
+        return (detail.payload?.cycles ?? [])
             .filter { $0.tool == tool && !$0.current &&
-                (tool != "antigravity" || $0.window_id == selectedAntigravityCycleWindow.rawValue) }
+                (window == nil || $0.window_id == window) }
             .sorted { $0.start > $1.start }
     }
 
@@ -100,8 +103,8 @@ struct QuotaHistoryView: View {
     }
 
     private var selectedAntigravityCycleWindow: AntigravityHistoryWindow {
-        antigravityCycleWindows.contains(antigravityCycleWindow)
-            ? antigravityCycleWindow : antigravityCycleWindows.first ?? .geminiWeek
+        let windows = antigravityCycleWindows
+        return windows.contains(antigravityCycleWindow) ? antigravityCycleWindow : windows.first ?? .geminiWeek
     }
 
     private var antigravityCyclePicker: some View {
@@ -685,7 +688,7 @@ struct QuotaHistoryView: View {
                     .foregroundStyle(Theme.tPrimary)
             }
             Spacer()
-            if let largest = projection.dropEvents.max(by: { $0.drop < $1.drop }) {
+            if let largest = projection.largestDrop {
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(L("最大区间下降"))
                         .font(.system(size: Theme.fontSize(9.5)))
@@ -821,19 +824,15 @@ struct QuotaHistoryView: View {
     private func makeFrame() -> QuotaHistoryFrame {
         let now = Date()
         let start = now.addingTimeInterval(TimeInterval(-span.rawValue * 60 * 60))
+        let window = tool == .antigravity ? antigravityWindow.title : nil
+        let snapshot = history.snapshot
+        let summary = snapshot.fullSummary(tool: tool, window: window)
         return QuotaHistoryFrame(
             now: now,
             start: start,
-            projection: QuotaHistoryProjection(
-                points: history.points(since: start),
-                tool: tool,
-                selectedWindow: tool == .antigravity ? antigravityWindow.title : nil
-            ),
-            latestRecovery: QuotaHistoryProjection.latestRecovery(
-                from: history.points, tool: tool,
-                selectedWindow: tool == .antigravity ? antigravityWindow.title : nil
-            ),
-            daily: QuotaHistoryProjection.dailyConsumption(from: history.points, tool: tool)
+            projection: snapshot.projection(since: start, tool: tool, window: window),
+            latestRecovery: summary.latestRecovery,
+            daily: summary.daily
         )
     }
 
@@ -1052,7 +1051,6 @@ private struct QuotaHistoryChart: View {
     let colors: [String: Color]
 
     var body: some View {
-        let recoveryIDs = Set(projection.recoveryEvents.map(\.id))
         Chart {
             ForEach(projection.lineData) { item in
                 LineMark(
@@ -1066,7 +1064,7 @@ private struct QuotaHistoryChart: View {
             }
             ForEach(projection.markerData) { item in
                 let isLatest = projection.latestDatumIDs.contains(item.id)
-                let isRecovery = recoveryIDs.contains(item.id)
+                let isRecovery = projection.recoveryIDs.contains(item.id)
                 PointMark(
                     x: .value(L("活动时间"), item.timestamp),
                     y: .value(L("活动额度"), item.remaining)

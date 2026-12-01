@@ -27,6 +27,9 @@ struct QuotaHistoryStoreCheck {
             ),
             at: base
         )
+        let originalSnapshot = store.snapshot
+        _ = originalSnapshot.fullSummary(tool: .codex, window: nil)
+        _ = originalSnapshot.projection(since: base, tool: .codex, window: nil)
         try expect(store.points.count == 1, "first capture should create one point")
         try expect(store.points[0].claudeActivity.isEmpty, "first capture should establish a baseline")
 
@@ -41,6 +44,9 @@ struct QuotaHistoryStoreCheck {
             ),
             at: base.addingTimeInterval(30)
         )
+        try expect(originalSnapshot !== store.snapshot, "a same-minute edit must replace cached chart inputs")
+        try expect(store.snapshot.projection(since: base, tool: .codex, window: nil).latestValues["周"] == 48.5,
+                   "the updated projection must show the corrected reading")
         try expect(store.points.count == 1, "captures in one minute should merge")
         try expect(store.points[0].claudeFiveHourRemaining == 80.5, "same-minute quota should use latest value")
         try expect(store.points[0].claudeFableWeekRemaining == 16.5, "Fable quota should use latest value")

@@ -497,8 +497,8 @@ struct DashboardView: View {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd"
         let dayLabels = Fmt.weekdayLabels
-        let activityMap = Dictionary(uniqueKeysWithValues: daily.map { ($0.date, Double($0.tokens)) })
-        let maxActivity = daily.map { Double($0.tokens) }.max() ?? 1
+        let byDate = Dictionary(daily.lazy.map { ($0.date, $0) }, uniquingKeysWith: { first, _ in first })
+        let maxActivity = daily.lazy.map { Double($0.tokens) }.max() ?? 1
 
         return HStack(alignment: .top, spacing: 4) {
             VStack(spacing: 2) {
@@ -514,8 +514,9 @@ struct DashboardView: View {
                     ForEach(0..<7, id: \.self) { i in
                         let realD = cal.date(byAdding: .day, value: -(6 - i), to: today)!
                         let ds = fmt.string(from: realD)
-                        let activity = activityMap[ds] ?? 0
-                        let cost = daily.first { $0.date == ds }?.total ?? 0
+                        let day = byDate[ds]
+                        let activity = Double(day?.tokens ?? 0)
+                        let cost = day?.total ?? 0
                         HStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
                                 .fill(heatColor(activity: activity, max: maxActivity))
@@ -533,8 +534,8 @@ struct DashboardView: View {
                                 .font(.system(size: Theme.fontSize(9), design: .monospaced))
                                 .foregroundStyle(Theme.tTertiary)
                                 .frame(width: 38, alignment: .leading)
-                            if cost > 0 || (daily.first { $0.date == ds }?.cost_cny ?? 0) > 0 {
-                                Text(nativeMoney(cost, daily.first { $0.date == ds }?.cost_cny))
+                            if cost > 0 || (day?.cost_cny ?? 0) > 0 {
+                                Text(nativeMoney(cost, day?.cost_cny))
                                     .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
                                     .foregroundStyle(Theme.tSecondary)
                             }
@@ -551,7 +552,7 @@ struct DashboardView: View {
         let totalDays: Int = heatRange == 1 ? 35 : 371
         let startDate = cal.date(byAdding: .day, value: -(totalDays - 1), to: today)!
         let activityMap = Dictionary(uniqueKeysWithValues: daily.map { ($0.date, Double($0.tokens)) })
-        let maxActivity = daily.map { Double($0.tokens) }.max() ?? 1
+        let maxActivity = daily.lazy.map { Double($0.tokens) }.max() ?? 1
 
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd"

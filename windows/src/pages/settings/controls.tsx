@@ -1,6 +1,6 @@
 // 设置页的复用部件，逐个对应 Mac 版 PanelView 的 settingsSection / settingsActionButton /
 // settingsToggleRow / settingsStackedValue / settingsRow / providerSettingsField。
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import {
   ALargeSmall,
   Bug,
@@ -42,6 +42,7 @@ export function SIcon({ name, size, color, strokeWidth = 2.2 }: { name: string; 
 export function SettingsSection({ icon, title, children }: { icon: string; title: string; children: ReactNode }) {
   return (
     <div
+      className="st-section"
       style={{
         display: "flex",
         flexDirection: "column",
@@ -191,45 +192,45 @@ export function TintToggleRow({
 }
 
 /** 一行放不下时先缩小字号（最小 0.72 倍，同 minimumScaleFactor），再放不下才省略。 */
+const widthCallbacks = new WeakMap<Element, (width: number) => void>();
+let labelObserver: ResizeObserver | undefined;
+
+function observeLabelWidth(element: Element, callback: (width: number) => void) {
+  labelObserver ??= new ResizeObserver(entries => {
+    for (const entry of entries) widthCallbacks.get(entry.target)?.(entry.contentRect.width);
+  });
+  widthCallbacks.set(element, callback);
+  labelObserver.observe(element);
+  return () => {
+    labelObserver?.unobserve(element);
+    widthCallbacks.delete(element);
+  };
+}
+
 function FitText({ text, size }: { text: string; size: number }) {
   const box = useRef<HTMLSpanElement>(null);
-  const inner = useRef<HTMLSpanElement>(null);
-  const [scale, setScale] = useState(1);
-  const scaleRef = useRef(1);
-  useLayoutEffect(() => {
-    const outer = box.current;
-    const content = inner.current;
-    if (!outer || !content) return;
+  const ruler = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const outer = box.current, inner = ruler.current;
+    if (!outer || !inner) return;
+    let available = 0, natural = 0;
     const fit = () => {
-      const natural = content.offsetWidth / scaleRef.current;
-      const available = outer.clientWidth;
-      const next = natural > 0 && available > 0 ? Math.max(0.72, Math.min(1, available / natural)) : 1;
-      if (Math.abs(next - scaleRef.current) > 0.005) {
-        scaleRef.current = next;
-        setScale(next);
-      }
+      if (!available || !natural) return;
+      const next = size * Math.max(0.72, Math.min(1, available / natural));
+      if (outer.style.fontSize !== next + "px") outer.style.fontSize = next + "px";
     };
-    fit();
-    const observer = new ResizeObserver(fit);
-    observer.observe(outer);
-    return () => observer.disconnect();
+    const stopBox = observeLabelWidth(outer, width => { available = width; fit(); });
+    const stopRuler = observeLabelWidth(inner, width => { natural = width; fit(); });
+    return () => { stopBox(); stopRuler(); };
   }, [text, size]);
   return (
-    <span
-      ref={box}
-      title={text}
-      style={{
-        flex: 1,
-        minWidth: 0,
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-        fontSize: size * scale,
-        fontWeight: 500,
-        color: T.primary,
-      }}
-    >
-      <span ref={inner}>{text}</span>
+    <span ref={box} title={text} style={{
+      position: "relative", flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis",
+      whiteSpace: "nowrap", fontSize: size, fontWeight: 500, color: T.primary,
+    }}>
+      {text}
+      <span aria-hidden="true" ref={ruler}
+        style={{ position: "absolute", visibility: "hidden", width: "max-content", fontSize: size }}>{text}</span>
     </span>
   );
 }

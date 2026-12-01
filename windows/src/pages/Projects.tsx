@@ -1,5 +1,6 @@
 // 项目足迹（Mac 版 ProjectTrailView）：按最近活跃把用过 AI 工具的项目目录分组列出，
 // 可搜索、置顶；点一行在资源管理器里显示，右键菜单复制路径。数据来自采集脚本 `--projects`。
+import { createPortal } from "react-dom";
 import { CircleX, Folder, Search, Star } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { collectJSON, inTauri } from "../lib/collector";
@@ -7,6 +8,7 @@ import * as Fmt from "../lib/fmt";
 import { data, L } from "../lib/i18n";
 import { openExternal } from "../lib/native";
 import { usePref } from "../lib/prefs";
+import { ProgressiveList } from "../ui/ProgressiveList";
 import { Icon } from "../ui/Icon";
 import { fill, fs, rgba, T, Theme, type RGB } from "../ui/theme";
 
@@ -391,19 +393,22 @@ function ContextMenu({ menu, onClose }: { menu: MenuState; onClose: () => void }
   useEffect(() => {
     const close = () => onClose();
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("blur", close);
     window.addEventListener("resize", close);
     window.addEventListener("wheel", close, { passive: true });
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("mousedown", close);
       window.removeEventListener("blur", close);
       window.removeEventListener("resize", close);
       window.removeEventListener("wheel", close);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [onClose]);
   const items: { label: string; action: () => void }[] = [
@@ -497,7 +502,9 @@ export default function ProjectsPage() {
     const map = new Map<Group, TrailProject[]>();
     for (const p of filtered) {
       const g = groupFor(p, pinned);
-      map.set(g, [...(map.get(g) ?? []), p]);
+      const group = map.get(g);
+      if (group) group.push(p);
+      else map.set(g, [p]);
     }
     return map;
   }, [filtered, pinned]);
@@ -533,7 +540,7 @@ export default function ProjectsPage() {
             return (
               <div key={g} style={{ display: "contents" }}>
                 <SectionHeader title={groupLabel(g)} dormant={g === "dormant"} />
-                {items.map((p) => (
+                <ProgressiveList key={query} items={items} renderItem={p => (
                   <ProjectRow
                     key={p.path}
                     p={p}
@@ -545,7 +552,7 @@ export default function ProjectsPage() {
                       setMenu({ x: event.clientX, y: event.clientY, path: p.path });
                     }}
                   />
-                ))}
+                )} />
               </div>
             );
           })}
@@ -554,7 +561,7 @@ export default function ProjectsPage() {
           </div>
         </>
       )}
-      {menu && <ContextMenu menu={menu} onClose={closeMenu} />}
+      {menu && createPortal(<ContextMenu menu={menu} onClose={closeMenu} />, document.body)}
     </div>
   );
 }

@@ -66,14 +66,14 @@ struct QuotaActivityEvent: Identifiable {
     var id: Int { timestamp }
 }
 
-struct QuotaHoverRow: Identifiable {
+struct QuotaHoverRow: Identifiable, Equatable {
     var window: String
     var remaining: Double
 
     var id: String { window }
 }
 
-struct QuotaHoverSample: Identifiable {
+struct QuotaHoverSample: Identifiable, Equatable {
     var timestamp: Date
     var rows: [QuotaHoverRow]
     var activity: [QuotaModelActivity]

@@ -2556,7 +2556,7 @@ struct PanelView: View {
     }
 
     @ViewBuilder
-    func modelDisclosure<Model>(
+    func modelDisclosure<Model: Identifiable>(
         _ models: [Model],
         open: Binding<Bool>,
         tint: Color,
@@ -2585,7 +2585,8 @@ struct PanelView: View {
                 Text(L("按模型 · %@", periodLabel ?? sel.label))
                     .font(.system(size: Theme.fontSize(11), weight: .semibold))
                     .foregroundStyle(Theme.tSecondary)
-                ForEach(models.map(row)) { m in
+                ForEach(models) { model in
+                    let m = row(model)
                     let isExpanded = expandedModels.contains(m.id) || Self.expandModelsForShot
                     let hasWebTools = m.webSearches > 0 || m.webFetches > 0
                     let name = L10n.data(m.name)
@@ -3089,6 +3090,8 @@ struct PanelView: View {
     @State private var miniMaxKey = ""
     @State private var miniMaxKeyStored = false
     @State private var providerSettingsResult = ""
+    @State private var providerReadID = UUID()
+    @State private var providerReadPending = false
     @State private var openCodeGoSettingsError = ""
     @State private var grokBotAuthorizing = false
     @State private var grokBotAuthorizationResult = ""
@@ -3143,7 +3146,7 @@ struct PanelView: View {
         .onAppear {
             guard !Shot.isOffline else { return }
             loginItem.refresh()
-            loadProviderSettings()
+            loadProviderSettings(inBackground: true)
             if let cfg = SyncManager.loadConfig() {
                 if let persistedID = Self.validSyncDeviceID(cfg.device_id) {
                     configuredDeviceID = persistedID
@@ -3522,7 +3525,8 @@ struct PanelView: View {
             store.refresh()
         }
         .onChange(of: showMiniMax) { enabled in
-            Self.setProviderQuotaEnabled("minimax", enabled && miniMaxKeyStored)
+            Self.setProviderQuotaEnabled("minimax", enabled && (providerReadPending
+                ? ProviderCredentialStore.token(for: .minimax) != nil : miniMaxKeyStored))
             store.refresh()
         }
         .onChange(of: showCursor) { enabled in
@@ -3695,12 +3699,30 @@ struct PanelView: View {
         }
     }
 
-    private func loadProviderSettings() {
+    private func loadProviderSettings(inBackground: Bool = false) {
         sub2APIBaseURL = SyncManager.providerSetting("sub2api_base_url") ?? ""
         zaiRegion = SyncManager.providerSetting("zai_region") ?? "global"
-        sub2APIKeyStored = ProviderCredentialStore.token(for: .sub2api) != nil
-        zaiKeyStored = ProviderCredentialStore.token(for: .zai) != nil
-        miniMaxKeyStored = ProviderCredentialStore.token(for: .minimax) != nil
+        let id = UUID()
+        providerReadID = id
+        providerReadPending = inBackground
+        let read = {
+            (ProviderCredentialStore.token(for: .sub2api) != nil,
+             ProviderCredentialStore.token(for: .zai) != nil,
+             ProviderCredentialStore.token(for: .minimax) != nil)
+        }
+        let apply: ((Bool, Bool, Bool)) -> Void = { flags in
+            guard providerReadID == id else { return }
+            (sub2APIKeyStored, zaiKeyStored, miniMaxKeyStored) = flags
+            providerReadPending = false
+        }
+        if inBackground {
+            DispatchQueue.global(qos: .utility).async {
+                let flags = read()
+                DispatchQueue.main.async { apply(flags) }
+            }
+        } else {
+            apply(read())
+        }
     }
 
     private func saveProviderSettings() {

@@ -1,6 +1,7 @@
 // Codex 卡片（PanelView.codexBlock、codexResetCardsRow、codexReserveBlock）。
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import * as Fmt from "../lib/fmt";
+import { usePrefsVersion } from "../lib/prefs";
 import { L } from "../lib/i18n";
 import { getRange, type CodexRange, type CodexResetCards } from "../lib/types";
 import { Icon } from "../ui/Icon";
@@ -107,6 +108,27 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
   extra.push(...perfMetrics(r.perf));
   const reserve = x.reserve_ranges ? getRange(x.reserve_ranges, ctx.range, EMPTY_CODEX_RANGE) : null;
   const reserveQuota = x.reserve_quota;
+  const preferences = usePrefsVersion();
+  const nowSecond = Math.floor(Date.now() / 1000);
+  const quotaContent = useMemo(() => (
+    <>
+      {x.p5 != null && <QuotaRow title={L("5h 剩余")} pct={100 - x.p5} reset={x.r5} tint={Theme.codex} stale={x.p5_stale === true} />}
+      {x.pw != null && <>
+        <QuotaRow title={L("周剩余")} pct={100 - x.pw} reset={x.rw} tint={Theme.codex} stale={x.pw_stale === true} />
+        <CycleSpendRow payload={ctx.quotaDetail} tool="codex" reset={x.rw} />
+      </>}
+      {reserveQuota?.used_percent != null && (
+        <QuotaRow
+          title={L("Reserve 剩余")}
+          pct={100 - reserveQuota.used_percent}
+          detail={L("常规额度外")}
+          reset={reserveQuota.resets_at}
+          tint={Theme.codex}
+          stale={reserveQuota.stale === true}
+        />
+      )}
+    </>
+  ), [x, ctx.quotaDetail, preferences, nowSecond]);
   return (
     <VStack>
       <CardHead title="Codex" tint={Theme.codex} sessions={sessions} />
@@ -116,7 +138,7 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
           <MetricGrid top={[metric("dollarsign.circle", L("≈成本"), Fmt.dollars(r.cost))]} hit={r.hit} extra={extra} tint={Theme.codex} />
           {(r.models?.length ?? 0) > 0 && (
             <ModelDisclosure
-              rows={tokenModelRows(r.models ?? [], { reasonIncludedInOutput: true, perf: r.perf })}
+              rows={{ count: r.models?.length ?? 0, build: () => tokenModelRows(r.models ?? [], { reasonIncludedInOutput: true, perf: r.perf }) }}
               tint={Theme.codex}
               periodLabel={ctx.rangeLabel}
             />
@@ -135,24 +157,10 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
         )
       )}
       {hasQuota && <ThinDivider />}
-      {x.p5 != null && <QuotaRow title={L("5h 剩余")} pct={100 - x.p5} reset={x.r5} tint={Theme.codex} stale={x.p5_stale === true} />}
-      {x.pw != null && <>
-        <QuotaRow title={L("周剩余")} pct={100 - x.pw} reset={x.rw} tint={Theme.codex} stale={x.pw_stale === true} />
-        <CycleSpendRow payload={ctx.quotaDetail} tool="codex" reset={x.rw} />
-      </>}
-      {reserveQuota?.used_percent != null && (
-        <QuotaRow
-          title={L("Reserve 剩余")}
-          pct={100 - reserveQuota.used_percent}
-          detail={L("常规额度外")}
-          reset={reserveQuota.resets_at}
-          tint={Theme.codex}
-          stale={reserveQuota.stale === true}
-        />
-      )}
+      {quotaContent}
       {reserve && (reserve.sessions ?? 0) > 0 && (
         <ModelDisclosure
-          rows={tokenModelRows(reserve.models ?? [], { reasonIncludedInOutput: true })}
+          rows={{ count: reserve.models?.length ?? 0, build: () => tokenModelRows(reserve.models ?? [], { reasonIncludedInOutput: true }) }}
           tint={Theme.codex}
           periodLabel={ctx.rangeLabel}
         />

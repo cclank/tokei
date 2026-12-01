@@ -1036,8 +1036,6 @@ private struct QuotaHistoryChart: View {
     let span: QuotaHistorySpan
     let colors: [String: Color]
 
-    @State private var hover: (sample: QuotaHoverSample, x: CGFloat)?
-
     var body: some View {
         let recoveryIDs = Set(projection.recoveryEvents.map(\.id))
         Chart {
@@ -1109,30 +1107,44 @@ private struct QuotaHistoryChart: View {
         }
         .frame(height: 235)
         .chartOverlay { proxy in
-            GeometryReader { geometry in
-                let plot = geometry[proxy.plotAreaFrame]
-                Rectangle()
-                    .fill(.clear)
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let location):
-                            guard plot.contains(location),
-                                  let date: Date = proxy.value(atX: location.x - plot.minX),
-                                  let sample = projection.nearestHoverSample(to: date),
-                                  let x = proxy.position(forX: sample.timestamp)
-                            else {
-                                hover = nil
-                                return
-                            }
-                            hover = (sample: sample, x: x + plot.minX)
-                        case .ended:
+            QuotaHoverOverlay(proxy: proxy, projection: projection, colors: colors)
+        }
+    }
+}
+
+private struct QuotaHoverOverlay: View {
+    let proxy: ChartProxy
+    let projection: QuotaHistoryProjection
+    let colors: [String: Color]
+    @State private var hover: (sample: QuotaHoverSample, x: CGFloat)?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let plot = geometry[proxy.plotAreaFrame]
+            Rectangle()
+                .fill(.clear)
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        guard plot.contains(location),
+                              let date: Date = proxy.value(atX: location.x - plot.minX),
+                              let sample = projection.nearestHoverSample(to: date),
+                              let x = proxy.position(forX: sample.timestamp)
+                        else {
                             hover = nil
+                            return
                         }
+                        let position = x + plot.minX
+                        if hover?.sample != sample || hover?.x != position {
+                            hover = (sample: sample, x: position)
+                        }
+                    case .ended:
+                        hover = nil
                     }
-                if let hover {
-                    hoverBubble(at: hover, plot: plot)
                 }
+            if let hover {
+                hoverBubble(at: hover, plot: plot)
             }
         }
     }

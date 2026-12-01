@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { runCollector } from "../../lib/collector";
 import { dataLines, L } from "../../lib/i18n";
-import { useUsageStore } from "../../lib/store";
+import { useRefreshUsage } from "../../lib/store";
 import { Icon } from "../../ui/Icon";
 import { fill, fs, T } from "../../ui/theme";
 import { ActionButton, MiniSpinner, SettingsSection } from "./controls";
@@ -20,7 +20,7 @@ function collectorError(err: unknown): string {
 }
 
 export function PricingSection() {
-  const { refresh } = useUsageStore();
+  const refresh = useRefreshUsage();
   const [updating, setUpdating] = useState(false);
   const [result, setResult] = useState("");
 

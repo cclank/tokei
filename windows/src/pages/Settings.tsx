@@ -1,14 +1,14 @@
 // 设置页（Mac 版 PanelView.settingsContent）：顶部标题，下面左右两列分块。
 // 左列：显示卡片、Provider 额度、诊断、价格表；右列：界面、托盘显示、隐私与额度、系统。
 // Mac 独有、Windows 上还没有实现的块（版本与更新、久坐提醒、多设备同步、远程采集）不显示。
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { CARDS } from "../cards/registry";
 import type { CardSpec } from "../cards/spec";
 import { call, inTauri } from "../lib/collector";
-import { L, selectedLanguage, setLanguage, type LangSetting } from "../lib/i18n";
+import { L, LANGUAGE_KEY, selectedLanguage, setLanguage, type LangSetting } from "../lib/i18n";
 import { autostartEnabled, openExternal, setAutostart } from "../lib/native";
 import { getPref, setPref, usePrefsVersion } from "../lib/prefs";
-import { useUsageStore } from "../lib/store";
+import { useRefreshUsage } from "../lib/store";
 import { Icon } from "../ui/Icon";
 import { FONT_SIZE_KEY, fs, rgba, T, Theme } from "../ui/theme";
 import { CARD_CONFIG_KEYS, minimaxKeyStored, writeCollectorFlag } from "./settings/collectorConfig";
@@ -60,6 +60,9 @@ function settingsCards(): CardSpec[] {
   };
   return [...CARDS].sort((a, b) => rank(a) - rank(b));
 }
+
+const sortedCards = settingsCards();
+const trayKeys = [MENU_BAR_CONTENT_KEY, TOKEN_PERIOD_KEY, ...TRAY_TOKEN_SOURCES.map(s => s.key), ...TRAY_QUOTA_SOURCES.map(s => s.key)];
 
 function GitHubMark({ size }: { size: number }) {
   return (
@@ -114,9 +117,15 @@ function SettingsHeader({ onClose }: { onClose?: () => void }) {
   );
 }
 
+function CardVisibilityToggle({ spec, toggle }: { spec: CardSpec; toggle: (spec: CardSpec, enabled: boolean) => void }) {
+  usePrefsVersion([spec.visibleKey]);
+  return <TintToggleRow name={cardLabel(spec)} tint={spec.tint}
+    on={getPref(spec.visibleKey, spec.visibleDefault)} onChange={enabled => toggle(spec, enabled)} />;
+}
+
 /** 显示卡片：开关就是首页卡片的显示偏好，几张卡同时决定采集脚本要不要去查它的额度。 */
 function AgentsSection() {
-  const { refresh } = useUsageStore();
+  const refresh = useRefreshUsage();
   const toggle = (spec: CardSpec, enabled: boolean) => {
     setPref(spec.visibleKey, enabled);
     const configKey = CARD_CONFIG_KEYS[spec.visibleKey];
@@ -135,14 +144,8 @@ function AgentsSection() {
   return (
     <SettingsSection icon="square.grid.2x2" title={L("显示卡片")}>
       <ToggleGrid>
-        {settingsCards().map((spec) => (
-          <TintToggleRow
-            key={spec.id}
-            name={cardLabel(spec)}
-            tint={spec.tint}
-            on={getPref(spec.visibleKey, spec.visibleDefault)}
-            onChange={(enabled) => toggle(spec, enabled)}
-          />
+        {sortedCards.map((spec) => (
+          <CardVisibilityToggle key={spec.id} spec={spec} toggle={toggle} />
         ))}
       </ToggleGrid>
     </SettingsSection>
@@ -150,6 +153,7 @@ function AgentsSection() {
 }
 
 function AppearanceSection() {
+  usePrefsVersion([TRAY_CLICK_KEY]);
   const fontSize = getPref<string>(FONT_SIZE_KEY, "small") === "large" ? "large" : "small";
   const trayAction = normalizeTrayClickAction(getPref(TRAY_CLICK_KEY, "quick"));
   const [savingTray, setSavingTray] = useState(false);
@@ -226,6 +230,7 @@ function AppearanceSection() {
  * 共用来源和周期偏好；菜单栏文字样式与信息量仅在 Mac 上提供。
  */
 export function TrayQuotaSection() {
+  usePrefsVersion(trayKeys);
   const content = trayContent();
   return (
     <SettingsSection icon="menubar.rectangle" title={L("托盘显示")}>
@@ -304,9 +309,9 @@ function SystemSection() {
 
 const column = { display: "flex", flexDirection: "column", gap: 11, minWidth: 0 } as const;
 
-export default function SettingsPage({ onClose }: { onClose?: () => void } = {}) {
+export default memo(function SettingsPage({ onClose }: { onClose?: () => void } = {}) {
   // 换语言、字号时整页重算（App 里把这一页缓存成同一个元素，不会顺带重渲染）。
-  usePrefsVersion();
+  usePrefsVersion([LANGUAGE_KEY, FONT_SIZE_KEY]);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <SettingsHeader onClose={onClose} />
@@ -327,4 +332,4 @@ export default function SettingsPage({ onClose }: { onClose?: () => void } = {})
       </div>
     </div>
   );
-}
+});

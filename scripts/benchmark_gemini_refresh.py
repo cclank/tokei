@@ -4,6 +4,7 @@ from datetime import datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -14,6 +15,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("checkout", type=Path)
 parser.add_argument("--messages", type=int, default=500)
 parser.add_argument("--samples", type=int, default=100)
+parser.add_argument("--desktop", action="store_true", help="use the checkout's Windows/Linux desktop Python invocation")
 args = parser.parse_args()
 args.checkout = args.checkout.resolve()
 if min(args.messages, args.samples) < 1:
@@ -36,9 +38,17 @@ def scan():
     return USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]["in"]
 
 
+command = [sys.executable]
+env = os.environ.copy()
+launcher = args.checkout / "windows/src-tauri/src/collector_main.py"
+if args.desktop and launcher.is_file():
+    command.extend(["-c", launcher.read_text()])
+env["TOKEI_WINDOWS_STATE_DIR"] = str(Path(USAGE.HOME) / ".tokei")
+command.extend([str(args.checkout / "usage.30s.py"), "--json", "--local-only", "--no-sync-snapshot"])
+
+
 def refresh():
-    result = subprocess.check_output([sys.executable, str(args.checkout / "usage.30s.py"),
-                                      "--json", "--local-only", "--no-sync-snapshot"])
+    result = subprocess.check_output(command, env=env)
     usage = json.loads(result)
     assert "gemini" not in (usage.get("_errors") or {})
     gemini = usage["gemini"]

@@ -1,5 +1,5 @@
 // Windows 桌面窗口：导航、页签、卡片网格、页脚，以及设置等其他页面。
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CARDS } from "./cards/registry";
 import type { CardContext, CardSpec } from "./cards/spec";
 import { sortedUsageCards } from "./lib/cardOrder";
@@ -118,16 +118,18 @@ interface CopyFeedback {
 function useCopyFeedback() {
   const [state, setState] = useState<CopyFeedback>({ footer: false, tool: null });
   const timer = useRef<number | undefined>(undefined);
-  const mark = (next: CopyFeedback) => {
-    setState(next);
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setState({ footer: false, tool: null }), 1600);
-  };
-  return {
-    state,
-    markFooter: () => mark({ footer: true, tool: null }),
-    markTool: (id: string) => mark({ footer: false, tool: id }),
-  };
+  return useMemo(() => {
+    const mark = (next: CopyFeedback) => {
+      setState(next);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setState({ footer: false, tool: null }), 1600);
+    };
+    return {
+      state,
+      markFooter: () => mark({ footer: true, tool: null }),
+      markTool: (id: string) => mark({ footer: false, tool: id }),
+    };
+  }, [state]);
 }
 
 type Copy = ReturnType<typeof useCopyFeedback>;
@@ -280,6 +282,7 @@ function Panel({ ready }: { ready: boolean }) {
     const value = new URLSearchParams(window.location.search).get("range") as RangeKey;
     return DISPLAY_RANGES.includes(value) ? value : "today";
   });
+  const closeSettings = useCallback(() => setMode("cards"), []);
   const copy = useCopyFeedback();
   const scroll = useRef<HTMLElement>(null);
   usePrefsVersion();
@@ -324,12 +327,13 @@ function Panel({ ready }: { ready: boolean }) {
       window.removeEventListener("keydown", onKey);
     };
   }, []);
+  const home = useMemo(() => <CardsPage range={range} setRange={setRange} copy={copy} />, [range, copy]);
   const content = useMemo(() => {
-    if (isQuickSurface) return <CardsPage range={range} setRange={setRange} copy={copy} />;
-    if (!ready && mode !== "cards") return <Loading />;
+    if (isQuickSurface || mode === "cards") return null;
+    if (!ready) return <Loading />;
     switch (mode) {
       case "settings":
-        return <SettingsPage onClose={() => setMode("cards")} />;
+        return <SettingsPage onClose={closeSettings} />;
       case "dashboard":
         return <DashboardPage />;
       case "projects":
@@ -337,15 +341,16 @@ function Panel({ ready }: { ready: boolean }) {
       case "quotaHistory":
         return <QuotaHistoryPage />;
       default:
-        return <CardsPage range={range} setRange={setRange} copy={copy} />;
+        return null;
     }
-  }, [mode, range, copy, ready]);
+  }, [mode, ready, closeSettings]);
   return (
     <div className={`panel${isQuickSurface ? " quick-window" : ""}`}>
       {isQuickSurface ? <QuickHeader range={range} /> : <Header mode={mode} setMode={setMode} />}
       <main className="panel-scroll" ref={scroll}>
         <div className="panel-content">
-        <Suspense fallback={<Loading />}>{content}</Suspense>
+          <Activity mode={isQuickSurface || mode === "cards" ? "visible" : "hidden"}>{home}</Activity>
+          <Suspense fallback={<Loading />}>{content}</Suspense>
         </div>
       </main>
       <Footer mode={mode} range={range} copy={copy} quick={isQuickSurface} />

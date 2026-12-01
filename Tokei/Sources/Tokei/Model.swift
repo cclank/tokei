@@ -37,6 +37,9 @@ struct ClaudeModelStat: Codable, Identifiable {
 /// o/g/th 是算出它们的累加值（输出 token、生成秒数、TTFT 细分桶直方图），合并多台设备时据此重算。
 /// 用不可变的引用类型：Usage 里有一百多处 perf，做成值类型会把本来就很大的 Usage 再撑大。
 final class PerfStat: Codable, Equatable {
+    private enum CodingKeys: String, CodingKey { case tps, ttft, n, o, g, tn, th, models, en }
+    private let indexLock = NSLock()
+    private var normalizedModels: [String: PerfModelStat]?
     let tps: Double
     let ttft: Double?
     let n: Int
@@ -63,9 +66,15 @@ final class PerfStat: Codable, Equatable {
     /// 按模型行的显示名找这一行的速度。两边名字出自同一套归并规则，但同一模型的大小写、
     /// 标点写法可能不完全一样（GLM-5.3 / glm 5.3），对不上时只比字母和数字。
     func model(named name: String) -> PerfModelStat? {
-        if let exact = models?[name] { return exact }
-        let key = Self.matchKey(name)
-        return models?.first { Self.matchKey($0.key) == key }?.value
+        guard let models, !models.isEmpty else { return nil }
+        if let exact = models[name] { return exact }
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        if normalizedModels == nil {
+            normalizedModels = Dictionary(models.map { (Self.matchKey($0.key), $0.value) },
+                                          uniquingKeysWith: { first, _ in first })
+        }
+        return normalizedModels?[Self.matchKey(name)]
     }
 
     static func matchKey(_ name: String) -> String {

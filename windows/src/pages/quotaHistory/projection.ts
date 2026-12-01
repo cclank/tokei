@@ -265,10 +265,14 @@ export function dailyConsumption(
   }
   const windows = windowNames(tool);
   const days = new Map<string, Map<number, Day>>();
-  const previous = new Map<string, { value: number; timestamp: number }>();
+  const previous = new Map<string, { value: number; timestamp: number; day: number }>();
   const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
+  let today = -Infinity, tomorrow = -Infinity;
   for (const point of sorted) {
-    const today = localDayStart(point.timestamp);
+    if (point.timestamp >= tomorrow) {
+      today = localDayStart(point.timestamp);
+      tomorrow = nextDayStart(today);
+    }
     for (const window of windows) {
       const remaining = windowValue(window, point, tool);
       if (remaining === undefined) continue;
@@ -288,7 +292,7 @@ export function dailyConsumption(
       if (prior) {
         if (remaining < prior.value) {
           day.consumed += prior.value - remaining;
-          const priorDay = localDayStart(prior.timestamp);
+          const priorDay = prior.day;
           if (priorDay !== today) {
             // 这次下降跨过了零点：离当天开头太远，可能有一部分属于前一天
             if (point.timestamp - today > edgeTolerance) day.uncertain = true;
@@ -301,7 +305,7 @@ export function dailyConsumption(
           day.refills += 1;
         }
       }
-      previous.set(window, { value: remaining, timestamp: point.timestamp });
+      previous.set(window, { value: remaining, timestamp: point.timestamp, day: today });
     }
   }
 

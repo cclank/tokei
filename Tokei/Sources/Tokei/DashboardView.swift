@@ -557,21 +557,14 @@ struct DashboardView: View {
         fmt.dateFormat = "yyyy-MM-dd"
         let dayLabels = Fmt.weekdayLabels
 
-        struct Cell: Identifiable {
-            var id: Int; var row: Int; var col: Int; var activity: Double; var dateStr: String
-        }
-
-        var cells: [Cell] = []
         let startWeekday = (cal.component(.weekday, from: startDate) + 5) % 7
+        var dates = [String?](repeating: nil, count: startWeekday + totalDays)
         for i in 0..<totalDays {
-            guard let d = cal.date(byAdding: .day, value: i, to: startDate) else { continue }
-            let ds = fmt.string(from: d)
-            let offset = startWeekday + i
-            let row = offset % 7
-            let col = offset / 7
-            cells.append(Cell(id: i, row: row, col: col, activity: activityMap[ds] ?? 0, dateStr: ds))
+            if let date = cal.date(byAdding: .day, value: i, to: startDate) {
+                dates[startWeekday + i] = fmt.string(from: date)
+            }
         }
-        let cols = (cells.last?.col ?? 0) + 1
+        let cols = (dates.count + 6) / 7
         let cellSize: CGFloat = heatRange == 1 ? 20 : 12
         let gap: CGFloat = heatRange == 1 ? 3 : 2
         let radius: CGFloat = heatRange == 1 ? 4 : 2.5
@@ -591,9 +584,9 @@ struct DashboardView: View {
                         ForEach(0..<cols, id: \.self) { c in
                             VStack(spacing: gap) {
                                 ForEach(0..<7, id: \.self) { r in
-                                    let cell = cells.first { $0.row == r && $0.col == c }
-                                    let ds = cell?.dateStr ?? ""
-                                    let activity = cell?.activity ?? 0
+                                    let index = c * 7 + r
+                                    let ds = index < dates.count ? dates[index] ?? "" : ""
+                                    let activity = activityMap[ds] ?? 0
                                     RoundedRectangle(cornerRadius: radius, style: .continuous)
                                         .fill(heatColor(activity: activity, max: maxActivity))
                                         .frame(width: cellSize, height: cellSize)

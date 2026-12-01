@@ -3,7 +3,7 @@ import { call, inTauri } from "../../lib/collector";
 import { L } from "../../lib/i18n";
 import { updateTokeiConfig } from "../../lib/native";
 import { getPref, setPref, usePrefsVersion } from "../../lib/prefs";
-import { useUsageStore } from "../../lib/store";
+import { useRefreshUsage } from "../../lib/store";
 import { ThinDivider } from "../../ui/kit";
 import { PRIVACY_CONFIG_KEYS } from "./collectorConfig";
 import { ActionButton, Note, SettingsSection, ToggleRow } from "./controls";
@@ -18,7 +18,7 @@ function authorizationText(status: string): string {
 }
 
 export function PrivacySection() {
-  const { refresh } = useUsageStore();
+  const refresh = useRefreshUsage();
   usePrefsVersion();
   const enabled = getPref("grokBotQuotaEnabled", false);
   const [saving, setSaving] = useState<string | null>(null);

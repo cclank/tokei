@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=28
+# TOKEI_COLLECTOR_REVISION=29
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -40,7 +40,9 @@
 #                (assistant message 自带 usage + costUsd,按 message.id 去重;
 #                 inputTokens 含 cached,与 Codex 同口径)
 
+import base64
 import calendar
+import zlib
 import os
 import sys
 import glob
@@ -6144,6 +6146,8 @@ def _load_gemini_usage_file(path):
 # 3：TTFT 改存细分桶直方图，取中位数。
 # 账本按「取大」合并，修正后更小的数要靠版本号才能替换掉旧记录。
 _GEMINI_PARSE_VERSION = 3
+# Older collectors will reparse an entry whose raw CLI events are packed.
+_GEMINI_PACKED_VERSION = f"{_GEMINI_PARSE_VERSION}-packed1"
 # Pricing migration is independent of token parsing: existing source DBs may
 # contain only part of a retained day and must not replace its historical total.
 _ANTIGRAVITY_ROLE_PRICING_VERSION = 1
@@ -6221,6 +6225,42 @@ def _gemini_session_days(events, price_for):
     return session_days
 
 
+def _gemini_cached_days(entry, path, zone, price_for, cache):
+    # A changed file replaces its entry above. Rebuild an unchanged file's
+    # local-day totals if its timezone, prices, or aggregation rules change.
+    summary = entry.get("day_summary") or {}
+    if (summary.get("zone") != zone or summary.get("version") != _ANTIGRAVITY_ROLE_PRICING_VERSION
+            or not isinstance(summary.get("days"), dict) or not isinstance(summary.get("prices"), dict)
+            or any(price_for(model) != price for model, price in summary["prices"].items())):
+        events = entry.get("events", [])
+        if entry.get("v") == _GEMINI_PACKED_VERSION:
+            try:
+                events = json.loads(zlib.decompress(base64.b64decode(entry["packed_events"], validate=True)))
+            except (KeyError, ValueError, TypeError, zlib.error):
+                recovered = _load_gemini_usage_file(path)
+                if recovered is None:
+                    return summary.get("days", {})
+                entry.pop("packed_events", None)
+                events = entry["events"] = recovered["events"]
+                entry["v"] = _GEMINI_PARSE_VERSION
+        days = _gemini_session_days(events, price_for)
+        prices = {model: price_for(model) for day in days.values() for model in day["models"]}
+        summary = {"zone": zone, "version": _ANTIGRAVITY_ROLE_PRICING_VERSION,
+                   "prices": prices, "days": days}
+        entry["day_summary"] = summary
+        cache["_dirty"] = True
+    # The hot path only needs day totals. Keep CLI events losslessly for
+    # timezone/price changes without decoding thousands of objects per refresh.
+    # Antigravity DB events are also consumed by the quota cycle collector.
+    if entry.get("rank") in (1, 2) and len(entry.get("events", [])) >= 64:
+        raw = json.dumps(entry["events"], separators=(",", ":")).encode()
+        entry["packed_events"] = base64.b64encode(zlib.compress(raw, 1)).decode("ascii")
+        entry["v"] = _GEMINI_PACKED_VERSION
+        del entry["events"]
+        cache["_dirty"] = True
+    return summary["days"]
+
+
 def scan_gemini(bounds, cache):
     _reprice_antigravity_ledger()
     ledger_touch("gemini")
@@ -6240,7 +6280,7 @@ def scan_gemini(bounds, cache):
         signature = (_sqlite_signature(path) if is_db
                      else f"{stat.st_mtime_ns}:{stat.st_size}")
         entry = fc.get(path)
-        if (entry and entry.get("sig") == signature and entry.get("v") == _GEMINI_PARSE_VERSION
+        if (entry and entry.get("sig") == signature and entry.get("v") in (_GEMINI_PARSE_VERSION, _GEMINI_PACKED_VERSION)
                 and (not is_db or entry.get("db_identity_checked"))):
             continue
         parsed = _load_gemini_usage_file(path)
@@ -6270,26 +6310,16 @@ def scan_gemini(bounds, cache):
         score = (int(entry.get("rank", 0)), entry.get("updated") or "", int(entry.get("mtime", 0)))
         current = sessions.get(sid)
         if current is None or score > current[0]:
-            sessions[sid] = (score, entry)
+            sessions[sid] = (score, path, entry)
 
     source_days = {}
     live_sessions = {}
     price_for = lru_cache(maxsize=None)(gemini_price)
     zone = [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone]
-    for sid, (_, entry) in sessions.items():
-        # A changed file replaces its entry above. Rebuild an unchanged file's
-        # local-day totals if its timezone, prices, or aggregation rules change.
-        summary = entry.get("day_summary") or {}
-        if (summary.get("zone") != zone or summary.get("version") != _ANTIGRAVITY_ROLE_PRICING_VERSION
-                or any(price_for(model) != price for model, price in summary["prices"].items())):
-            days = _gemini_session_days(entry.get("events", []), price_for)
-            prices = {model: price_for(model) for day in days.values() for model in day["models"]}
-            summary = {"zone": zone, "version": _ANTIGRAVITY_ROLE_PRICING_VERSION,
-                       "prices": prices, "days": days}
-            entry["day_summary"] = summary
-            cache["_dirty"] = True
-        source_days[sid] = summary["days"]
-        for day_key in summary["days"]:
+    for sid, (_, path, entry) in sessions.items():
+        days = _gemini_cached_days(entry, path, zone, price_for, cache)
+        source_days[sid] = days
+        for day_key in days:
             live_sessions.setdefault(day_key, set()).add(sid)
 
     B = {k: {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0,

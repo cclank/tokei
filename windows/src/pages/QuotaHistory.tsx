@@ -152,7 +152,7 @@ export default function QuotaHistoryPage() {
   const [span, setSpan] = useState<QuotaHistorySpan>(24);
 
   useEffect(() => {
-    loadQuotaDetail(true);
+    loadQuotaDetail();
   }, []);
 
   // 账本只存有用量的日子，按行数取后 N 条会跨出区间，必须按日期截断

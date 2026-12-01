@@ -72,6 +72,31 @@ class GeminiUsageTests(unittest.TestCase):
                     USAGE.scan_gemini(bounds, cache)
                 self.assertEqual(rebuild.call_count, 3)
 
+    def test_packed_cli_events_survive_repricing_and_recover_from_damage(self):
+        with tempfile.TemporaryDirectory() as root:
+            USAGE.GEMINI_DIR, USAGE.GEMINI_DIRS = root, [root]
+            path = Path(root) / "session-large.json"
+            now = datetime.now().astimezone().isoformat()
+            path.write_text(json.dumps({"sessionId": "large", "messages": [
+                gemini_message(str(i), 100 + i, now) for i in range(80)]}))
+            cache = {}
+            bounds = USAGE.range_bounds()
+            first = USAGE.scan_gemini(bounds, cache)
+            cache = json.loads(json.dumps(cache))
+            entry = cache["gemini"][str(path.resolve())]
+            self.assertNotIn("events", entry)
+            price = {"in": 100, "out": 50, "cache_read": 0}
+            with mock.patch.object(USAGE, "gemini_price", return_value=price), \
+                 mock.patch.object(USAGE, "_load_gemini_usage_file", side_effect=AssertionError("reopened log")):
+                repriced = USAGE.scan_gemini(bounds, cache)
+            self.assertEqual(first["ranges"]["all"]["in"], repriced["ranges"]["all"]["in"])
+            self.assertNotEqual(first["ranges"]["all"]["cost"], repriced["ranges"]["all"]["cost"])
+            entry["packed_events"] = "damaged"
+            with mock.patch.object(USAGE, "_load_gemini_usage_file", wraps=USAGE._load_gemini_usage_file) as read:
+                recovered = USAGE.scan_gemini(bounds, cache)
+                read.assert_called_once_with(str(path.resolve()))
+            self.assertEqual(first, recovered)
+
     def test_named_profile_totals_exclude_ambiguous_session_and_sync_labels(self):
         with tempfile.TemporaryDirectory() as root:
             paths = {name: Path(root, name) for name in ("personal", "work")}

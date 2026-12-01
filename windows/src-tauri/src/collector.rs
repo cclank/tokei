@@ -245,6 +245,9 @@ fn run_runtime(
     timeout: Duration,
 ) -> Result<RawOutput, String> {
     let mut command = Command::new(&runtime.python);
+    if runtime.script.file_name().and_then(|s| s.to_str()) == Some("usage.30s.py") {
+        command.args(["-c", include_str!("collector_main.py")]);
+    }
     command
         .arg(&runtime.script)
         .args(args)

@@ -154,8 +154,10 @@ struct EqualHeightGrid: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let width = proposal.width ?? 600
         let colW = colWidth(in: width)
-        let heights = measureRows(at: colW, subviews: subviews)
-        cache = Cache(columnWidth: colW, rowHeights: heights)
+        if cache.columnWidth != colW {
+            cache = Cache(columnWidth: colW, rowHeights: measureRows(at: colW, subviews: subviews))
+        }
+        let heights = cache.rowHeights
         guard !heights.isEmpty else { return .zero }
         let height = heights.reduce(0, +) + CGFloat(heights.count - 1) * vSpacing
         return CGSize(width: width, height: height)

@@ -5,11 +5,16 @@ import { useCallback, useSyncExternalStore } from "react";
 type Listener = () => void;
 const listeners = new Set<Listener>();
 let version = 0;
+const values = new Map<string, unknown>();
 
 function read(key: string): unknown {
+  if (values.has(key)) return values.get(key);
   try {
     const raw = localStorage.getItem(key);
-    return raw === null ? undefined : JSON.parse(raw);
+    const value = raw === null ? undefined : JSON.parse(raw);
+    // Preserve fresh object values for callers that modify arrays or objects.
+    if (value === null || typeof value !== "object") values.set(key, value);
+    return value;
   } catch {
     return undefined;
   }
@@ -31,6 +36,7 @@ export function setPref<T>(key: string, value: T) {
 
 /** Refresh derived preferences after a local dependency (such as a language table) finishes loading. */
 export function invalidatePrefs() {
+  values.clear();
   version++;
   listeners.forEach((listener) => listener());
 }

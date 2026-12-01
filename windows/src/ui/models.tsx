@@ -142,20 +142,26 @@ export function ModelDetailRow({ row, tint }: { row: ModelRow; tint: RGB }) {
 }
 
 /** 「按模型 (N)」开关 + 展开后的模型列表。 */
-export function ModelDisclosure({
-  rows,
-  tint,
-  periodLabel,
-  defaultOpen = false,
-  alwaysShowCost = false,
-}: {
-  rows: ModelRow[];
+type ModelDisclosureProps = {
+  rows: ModelRow[] | { count: number; build: () => ModelRow[] };
   tint: RGB;
   periodLabel: string;
   defaultOpen?: boolean;
   /** Mac 的 modelDisclosure（Claude、Gemini）总是写 $0.00；tokenModelDisclosure 为 0 时不写。 */
   alwaysShowCost?: boolean;
-}) {
+};
+
+export function ModelDisclosure(props: ModelDisclosureProps) {
+  return <ModelDisclosureBody key={props.periodLabel} {...props} />;
+}
+
+function ModelDisclosureBody({
+  rows,
+  tint,
+  periodLabel,
+  defaultOpen = false,
+  alwaysShowCost = false,
+}: ModelDisclosureProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const toggle = (id: string) =>
@@ -167,11 +173,11 @@ export function ModelDisclosure({
     });
   return (
     <>
-      <Disclosure open={open} onToggle={() => setOpen((v) => !v)} label={L("按模型 (%@)", rows.length)} tint={tint} />
+      <Disclosure open={open} onToggle={() => setOpen((v) => !v)} label={L("按模型 (%@)", Array.isArray(rows) ? rows.length : rows.count)} tint={tint} />
       {open && (
         <div style={{ padding: 10, borderRadius: 7, background: fill(0.05), display: "flex", flexDirection: "column", gap: 6 }}>
           <span style={{ fontSize: fs(11), fontWeight: 600, color: T.secondary }}>{L("按模型 · %@", periodLabel)}</span>
-          {rows.map((row) => {
+          {(Array.isArray(rows) ? rows : rows.build()).map((row) => {
             const isExpanded = expanded.has(row.id);
             const webSearches = row.webSearches ?? 0;
             const webFetches = row.webFetches ?? 0;

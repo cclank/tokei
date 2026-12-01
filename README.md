@@ -241,6 +241,24 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Devin | Token：`~/.local/share/devin/cli/sessions.db`；额度：`~/Library/Application Support/{Devin,Windsurf}/User/globalStorage/state.vscdb`（桌面端启动时写入的套餐缓存，落款取自 `logs/` 目录名） |
 | MiniMax Code | Token：`~/.minimax/v2/sqlite/runtime-state.sqlite`（`local_runtime_token_usage`）；模型：同级 `observability/logs/runtime-*.log`；额度：macOS Keychain Token Plan Key + 官方 `coding_plan/remains` 接口（填 Key 后才查询） |
 
+### Gemini 多账户
+
+运行多个已登录的 Antigravity 实例后，Gemini 卡片会显示每个可识别账户的额度和更新时间。同一账户的多个窗口共用一行。暂时离线的账户最多保留一小时的上次成功读数。多个账户同时显示期间，只有账户各自的额度可以直接比较，共用的周期曲线暂停记录。
+
+如果不同 Gemini CLI 账户各有独立的日志目录，可在已有的 `~/.tokei/config.json` 中加入 `gemini_usage_profiles`。键是你想在卡片上看到的本机名称，值是该账户实际使用的日志目录。下例中的路径需要换成自己的路径。
+
+```json
+{
+  "gemini_usage_profiles": {
+    "工作": "~/profiles/work/.gemini/tmp",
+    "个人": "~/profiles/personal/.gemini/tmp"
+  }
+}
+```
+
+每次刷新会按所选时段统计目录内的 Token。多个账户共用的会话、未绑定目录及仅存于历史账本的用量归入“未归属”。账户名称和分项用量仅保存在本机。
+
+
 ## 对比 CodexBar
 
 | 功能 | Tokei | [CodexBar](https://github.com/steipete/CodexBar) |

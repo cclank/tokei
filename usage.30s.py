@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=27
+# TOKEI_COLLECTOR_REVISION=28
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -44,6 +44,7 @@ import calendar
 import os
 import sys
 import glob
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -5784,9 +5785,18 @@ def _t3_antigravity_db_files():
                 yield path
 
 
-def _gemini_session_files():
+def _gemini_profile_roots():
+    profiles = _tokei_config().get("gemini_usage_profiles")
+    if not isinstance(profiles, dict):
+        return {}
+    return {label: os.path.normcase(os.path.realpath(_expand_path(root)))
+            for label, root in profiles.items()
+            if isinstance(label, str) and label.strip() and isinstance(root, str) and root.strip()}
+
+
+def _gemini_session_files(profile_roots=()):
     files = list(_t3_antigravity_db_files())
-    roots = _path_candidates("TOKEI_GEMINI_DIR", GEMINI_DIR, *GEMINI_DIRS)
+    roots = _path_candidates("TOKEI_GEMINI_DIR", GEMINI_DIR, *GEMINI_DIRS, *profile_roots)
     patterns = []
     for root in roots:
         root = glob.escape(root)
@@ -6139,8 +6149,7 @@ _GEMINI_PARSE_VERSION = 3
 _ANTIGRAVITY_ROLE_PRICING_VERSION = 1
 
 
-def _gemini_event_cost(model, inp, out, cached, thoughts):
-    price = gemini_price(model)
+def _gemini_event_cost(price, inp, out, cached, thoughts):
     return (max(inp - cached, 0) * price["in"]
             + cached * price["cache_read"]
             + (out + thoughts) * price["out"]) / 1e6
@@ -6155,7 +6164,7 @@ def _reprice_antigravity_day(day):
         normalized = _normalize(model)
         if not normalized or normalized.removeprefix("google/") not in _ANTIGRAVITY_MODEL_ALIASES:
             continue
-        cost = _gemini_event_cost(model, usage.get("in", 0), usage.get("out", 0),
+        cost = _gemini_event_cost(gemini_price(model), usage.get("in", 0), usage.get("out", 0),
                                   usage.get("cached", 0), usage.get("thoughts", 0))
         delta += cost - usage.get("cost", 0)
         usage["cost"] = cost
@@ -6177,11 +6186,47 @@ def _reprice_antigravity_ledger():
         _ledger_mark_dirty(changed_days)
 
 
+def _gemini_session_days(events, price_for):
+    session_days = {}
+    for event in events:
+        dt = parse_ts(event.get("timestamp", ""))
+        if dt is None:
+            continue
+        dt = dt.astimezone()
+        tokens = event.get("tokens") or {}
+        model = event.get("model") or "unknown"
+        inp = int(tokens.get("input", 0) or 0)
+        out = int(tokens.get("output", 0) or 0)
+        cached = int(tokens.get("cached", 0) or 0)
+        thoughts = int(tokens.get("thoughts", 0) or 0)
+        cost = _gemini_event_cost(price_for(model), inp, out, cached, thoughts)
+        day_key = dt.date().isoformat()
+        day = session_days.setdefault(
+            day_key, {"in": 0, "out": 0, "cached": 0, "thoughts": 0,
+                      "cost": 0.0, "models": {}, "hours": [0] * 24,
+                      "_ledger_version": _GEMINI_PARSE_VERSION,
+                      "_role_pricing_version": _ANTIGRAVITY_ROLE_PRICING_VERSION})
+        timing = event.get("timing")
+        if timing:
+            _perf_add(day.setdefault("perf", {}), model, out, timing[1], timing[0])
+        day["in"] += inp; day["out"] += out; day["cached"] += cached
+        day["thoughts"] += thoughts; day["cost"] += cost
+        day["hours"][dt.hour] += inp + out + thoughts
+        model_usage = day["models"].setdefault(
+            model, {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0})
+        model_usage["in"] += inp; model_usage["out"] += out
+        model_usage["cached"] += cached; model_usage["thoughts"] += thoughts
+        model_usage["cost"] += cost
+
+    return session_days
+
+
 def scan_gemini(bounds, cache):
     _reprice_antigravity_ledger()
     ledger_touch("gemini")
     fc = cache.setdefault("gemini", {})
-    files = _gemini_session_files()
+    profiles = _gemini_profile_roots()
+    files = _gemini_session_files(profiles.values())
 
     stale = set(fc)
     for path in files:
@@ -6213,8 +6258,15 @@ def scan_gemini(bounds, cache):
         cache["_dirty"] = True
 
     sessions = {}
+    owners = {}
     for path, entry in fc.items():
         sid = entry.get("sid") or path
+        if profiles:
+            # Conflicting roots or copies of one session must never count for two accounts.
+            matches = [label for label, root in profiles.items()
+                       if os.path.normcase(path).startswith(root.rstrip(os.sep) + os.sep)]
+            owner = matches[0] if len(matches) == 1 else None
+            owners[sid] = owner if owners.get(sid, owner) == owner else None
         score = (int(entry.get("rank", 0)), entry.get("updated") or "", int(entry.get("mtime", 0)))
         current = sessions.get(sid)
         if current is None or score > current[0]:
@@ -6222,38 +6274,23 @@ def scan_gemini(bounds, cache):
 
     source_days = {}
     live_sessions = {}
+    price_for = lru_cache(maxsize=None)(gemini_price)
+    zone = [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone]
     for sid, (_, entry) in sessions.items():
-        session_days = source_days.setdefault(sid, {})
-        for event in entry.get("events", []):
-            dt = parse_ts(event.get("timestamp", ""))
-            if dt is None:
-                continue
-            dt = dt.astimezone()
-            tokens = event.get("tokens") or {}
-            model = event.get("model") or "unknown"
-            inp = int(tokens.get("input", 0) or 0)
-            out = int(tokens.get("output", 0) or 0)
-            cached = int(tokens.get("cached", 0) or 0)
-            thoughts = int(tokens.get("thoughts", 0) or 0)
-            cost = _gemini_event_cost(model, inp, out, cached, thoughts)
-            day_key = dt.date().isoformat()
-            day = session_days.setdefault(
-                day_key, {"in": 0, "out": 0, "cached": 0, "thoughts": 0,
-                          "cost": 0.0, "models": {}, "hours": [0] * 24,
-                          "_ledger_version": _GEMINI_PARSE_VERSION,
-                          "_role_pricing_version": _ANTIGRAVITY_ROLE_PRICING_VERSION})
+        # A changed file replaces its entry above. Rebuild an unchanged file's
+        # local-day totals if its timezone, prices, or aggregation rules change.
+        summary = entry.get("day_summary") or {}
+        if (summary.get("zone") != zone or summary.get("version") != _ANTIGRAVITY_ROLE_PRICING_VERSION
+                or any(price_for(model) != price for model, price in summary["prices"].items())):
+            days = _gemini_session_days(entry.get("events", []), price_for)
+            prices = {model: price_for(model) for day in days.values() for model in day["models"]}
+            summary = {"zone": zone, "version": _ANTIGRAVITY_ROLE_PRICING_VERSION,
+                       "prices": prices, "days": days}
+            entry["day_summary"] = summary
+            cache["_dirty"] = True
+        source_days[sid] = summary["days"]
+        for day_key in summary["days"]:
             live_sessions.setdefault(day_key, set()).add(sid)
-            timing = event.get("timing")
-            if timing:
-                _perf_add(day.setdefault("perf", {}), model, out, timing[1], timing[0])
-            day["in"] += inp; day["out"] += out; day["cached"] += cached
-            day["thoughts"] += thoughts; day["cost"] += cost
-            day["hours"][dt.hour] += inp + out + thoughts
-            model_usage = day["models"].setdefault(
-                model, {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0})
-            model_usage["in"] += inp; model_usage["out"] += out
-            model_usage["cached"] += cached; model_usage["thoughts"] += thoughts
-            model_usage["cost"] += cost
 
     B = {k: {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0,
              "models": {}, "sessions": set()}
@@ -6288,7 +6325,22 @@ def scan_gemini(bounds, cache):
                 for field in ("in", "out", "cached", "thoughts"):
                     model_usage[field] += usage.get(field, 0)
                 model_usage["cost"] += usage.get("cost", 0)
-    return {"ranges": B, "days": days}
+    result = {"ranges": B, "days": days}
+    if profiles:
+        by_profile = {label: dict.fromkeys(RANGE_KEYS, 0) for label in profiles}
+        for sid, days_by_session in source_days.items():
+            owner = owners[sid]
+            if owner is not None:
+                for dk, day in days_by_session.items():
+                    amount = _gemini_token_total(day)
+                    for key in classify_date(date.fromisoformat(dk), bounds):
+                        by_profile[owner][key] += amount
+        unassigned = {key: max(0, _gemini_token_total(B[key]) - sum(row[key] for row in by_profile.values()))
+                      for key in RANGE_KEYS}
+        result["profiles"] = [{"label": label, "tokens": amounts} for label, amounts in sorted(by_profile.items())]
+        if any(unassigned.values()):
+            result["profiles"].append({"label": None, "tokens": unassigned})
+    return result
 
 
 # ---------- Grok Build ----------
@@ -9996,62 +10048,158 @@ def _antigravity_user_identity(payload):
     return {"plan": plan, "account": account}
 
 
-def fetch_antigravity_quota():
-    paths = {
-        "summary": "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-        "status": "/exa.language_server_pb.LanguageServerService/GetUserStatus",
-    }
-    metadata = {"metadata": {
-        "ideName": "antigravity", "extensionName": "antigravity",
-        "ideVersion": "unknown", "locale": "en",
-    }}
-    last_error = None
-    for process in _antigravity_running_processes():
-        endpoints = _antigravity_endpoints(process)
-        if not endpoints:
-            continue
-        marker = _provider_credential_marker(
-            "antigravity", "quota-summary-v4", process.get("pid"),
-            process.get("csrf_token"), endpoints)
-        cached = _cached_provider_quota("antigravity", marker, _PROVIDER_QUOTA_TTL)
-        if cached:
-            return cached
-        process_error = None
-        for endpoint in endpoints:
+_ANTIGRAVITY_ACCOUNT_CACHE = "account-quotas-v1"
+_ANTIGRAVITY_SERVICE = "/exa.language_server_pb.LanguageServerService/"
+
+
+def _antigravity_endpoint_identity(endpoint):
+    metadata = {"ideName": "antigravity", "extensionName": "antigravity",
+                "ideVersion": "unknown", "locale": "en"}
+    payload = _antigravity_request(endpoint, _ANTIGRAVITY_SERVICE + "GetUserStatus",
+                                   {"metadata": metadata})
+    return _antigravity_user_identity(payload)
+
+
+def _antigravity_account_id(quota, marker):
+    account = (quota.get("account") or "").strip().casefold()
+    return _provider_credential_marker("antigravity-account", account) if account else marker
+
+
+def _antigravity_instance_quota(process, saved, retries, now):
+    endpoints = _antigravity_endpoints(process)
+    marker = _provider_credential_marker("antigravity", "quota-summary-v4", process.get("pid"),
+                                         process.get("csrf_token"), endpoints)
+    entry = saved.get(marker)
+    if not entry and not saved:
+        # v1.0.59 stored one quota. Accept it only for the exact v4 parser and instance.
+        legacy = _cached_provider_quota("antigravity", marker, _PROVIDER_QUOTA_FALLBACK_TTL)
+        if legacy and legacy.get("updated") and legacy.get("available"):
+            legacy["account_id"] = _antigravity_account_id(legacy, marker)
+            entry = {"marker": marker, "endpoint": 0, "quota": legacy}
+    cached = entry["quota"] if entry else {}
+    preferred = entry["endpoint"] if entry else 0
+    retry = retries.get(marker) or {}
+    start = retry.get("next_endpoint", preferred)
+    order = list(range(len(endpoints)))
+    if start in order:
+        order = order[start:] + order[:start]
+    ttl = 3600 if _provider_quota_exhausted_reset_at(cached, now) else _PROVIDER_QUOTA_TTL
+    error = None
+    deadline = _time.monotonic() + 8
+    attempted = False
+    for index in order:
+        if retry.get("after", 0) > now:
+            break
+        if _time.monotonic() >= deadline:
+            start = index  # Resume at the first untried endpoint in the next round.
+            break
+        attempted = True
+        endpoint = endpoints[index]
+        try:
+            # A running service can switch Google accounts without changing PID or port.
+            fresh = index == preferred and cached and -300 <= now - cached["updated"] <= ttl
+            if fresh and not cached.get("account"):
+                return entry, None
             try:
-                summary_payload = _antigravity_request(
-                    endpoint, paths["summary"], {"forceRefresh": True})
-                quota = _normalize_antigravity_quota_summary(summary_payload)
-                if quota.get("available"):
-                    try:
-                        identity_payload = _antigravity_request(endpoint, paths["status"], metadata)
-                        identity = _antigravity_user_identity(identity_payload)
-                        quota["plan"] = identity.get("plan")
-                        quota["account"] = identity.get("account")
-                    except Exception:
-                        pass
-                    _save_provider_quota_cache("antigravity", marker, quota)
-                    return quota
-            except Exception as error:
-                if process_error is None or (
-                        _antigravity_error_priority(error)
-                        > _antigravity_error_priority(process_error)):
-                    process_error = error
-        if process_error is not None:
-            # 只有服务端明确说凭据无效才丢弃;SSL/超时说明不了 token 好坏。
-            if _antigravity_error_priority(process_error) >= 3:
-                _antigravity_drop_credentials(process.get("pid"))
-            if last_error is None or (
-                    _antigravity_error_priority(process_error)
-                    > _antigravity_error_priority(last_error)):
-                last_error = process_error
-        fallback = _cached_provider_quota(
-            "antigravity", marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
-        if fallback:
-            return fallback
-    if last_error:
-        raise last_error
-    return {}
+                identity = _antigravity_endpoint_identity(endpoint)
+            except RuntimeError as exc:
+                if str(exc) not in ("HTTP 404", "HTTP 405", "HTTP 501"):
+                    raise
+                identity = {}  # Older endpoints only implement the quota method.
+            if fresh and identity.get("account") == cached["account"]:
+                return entry, None
+            payload = _antigravity_request(endpoint, _ANTIGRAVITY_SERVICE + "RetrieveUserQuotaSummary",
+                                           {"forceRefresh": True})
+            quota = _normalize_antigravity_quota_summary(payload)
+            if not quota["available"]:
+                continue
+            if identity.get("account"):
+                confirmed = _antigravity_endpoint_identity(endpoint)
+                if confirmed.get("account") != identity["account"]:
+                    raise RuntimeError("Account changed during quota refresh")
+                quota.update(confirmed)
+            quota["account_id"] = _antigravity_account_id(quota, marker)
+            return {"marker": marker, "endpoint": index, "quota": quota}, None
+        except Exception as exc:
+            if error is None or _antigravity_error_priority(exc) > _antigravity_error_priority(error):
+                error = exc
+    if attempted:
+        delay = min(60, max(10, retry.get("delay", 0) * 2))
+        retry = {"after": now + delay, "delay": delay, "next_endpoint": start}
+    quota = (dict(cached, stale=True, source="cache") if cached else
+             {"available": False, "account_id": marker, "status": "unavailable"})
+    return {"marker": marker, "quota": quota, "retry": retry}, error
+
+
+def _antigravity_quota_rank(quota):
+    return quota["available"], not quota.get("stale"), quota.get("updated", 0)
+
+
+def fetch_antigravity_quota():
+    from concurrent.futures import ThreadPoolExecutor
+
+    now = int(_time.time())
+    bundle = _cached_provider_quota("antigravity", _ANTIGRAVITY_ACCOUNT_CACHE,
+                                    _PROVIDER_QUOTA_FALLBACK_TTL) or {}
+    saved = {}
+    for item in bundle.get("entries", []):
+        if not isinstance(item, dict) or not isinstance(item.get("quota"), dict):
+            continue
+        quota = item["quota"]
+        updated = _provider_number(quota.get("updated"))
+        if (quota.get("available") and isinstance(quota.get("account_id"), str)
+                and isinstance(item.get("marker"), str) and isinstance(item.get("endpoint"), int)
+                and updated is not None and -300 <= now - updated <= _PROVIDER_QUOTA_FALLBACK_TTL):
+            saved[item["marker"], quota["account_id"]] = item
+    # The same account may have several windows, or one instance may switch accounts.
+    by_marker = {item["marker"]: item for item in sorted(saved.values(), key=lambda e: e["quota"]["updated"])}
+    processes = _antigravity_running_processes()
+    previous_retries = bundle.get("retries") or {}
+    retries = {}
+    accounts = {}
+    errors = []
+    if processes:
+        with ThreadPoolExecutor(max_workers=min(4, len(processes))) as pool:
+            futures = {pool.submit(_antigravity_instance_quota, proc, by_marker, previous_retries, now): proc for proc in processes}
+            for future, process in futures.items():
+                try:
+                    item, error = future.result()
+                except Exception as exc:
+                    errors.append(exc)
+                    continue
+                quota = item["quota"]
+                key = quota["account_id"]
+                if item.get("retry"):
+                    retries[item["marker"]] = item["retry"]
+                if error is not None:
+                    errors.append(error)
+                    if _antigravity_error_priority(error) >= 3:
+                        _antigravity_drop_credentials(process.get("pid"))
+                if quota["available"] and not quota.get("stale"):
+                    saved[item["marker"], key] = item
+                current = accounts.get(key)
+                if current is None or _antigravity_quota_rank(quota) > _antigravity_quota_rank(current):
+                    accounts[key] = quota
+
+    entries = [saved[key] for key in sorted(saved)]
+    if entries != bundle.get("entries", []) or retries != previous_retries:
+        _save_provider_quota_cache("antigravity", _ANTIGRAVITY_ACCOUNT_CACHE,
+                                   {"available": True, "entries": entries, "retries": retries})
+    for item in entries:
+        quota = item["quota"]
+        if quota.get("account"):
+            fallback = dict(quota, source="cache", stale=True)
+            key = quota["account_id"]
+            if key not in accounts or _antigravity_quota_rank(fallback) > _antigravity_quota_rank(accounts[key]):
+                accounts[key] = fallback
+    if errors and not any(quota.get("available") for quota in accounts.values()):
+        raise max(errors, key=_antigravity_error_priority)
+    accounts = sorted(accounts.values(), key=lambda q: (not q["available"], bool(q.get("stale")),
+                                                         (q.get("account") or "").casefold(), q["account_id"]))
+    if not accounts:
+        return {}
+    # Older clients still read the top-level quota. Never add percentages across accounts.
+    return dict(accounts[0], accounts=accounts)
 
 
 def scan_antigravity_quota():
@@ -10795,6 +10943,8 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
                 if errors is not None:
                     error_name = "cursor" if name == "cursor_bundle" else name
                     errors[f"{error_name}_quota"] = f"{type(error).__name__}: {error}"
+                if name == "antigravity":
+                    result[name] = {"available": False, "status": "unavailable"}
     return result
 
 
@@ -18444,6 +18594,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
         },
         "gemini": {
             "ranges": granges,
+            **({"profiles": gm["profiles"]} if gm.get("profiles") else {}),
         },
         "antigravity": provider_quotas["antigravity"],
         "devin": {
@@ -18726,6 +18877,9 @@ def _sync_safe_usage_payload(payload):
     # contain an email/login label. Keep them in the local cache only.
     for key in ("cursor", "zed", "sub2api", "zai", "antigravity"):
         snapshot.pop(key, None)
+    gemini = snapshot.get("gemini")
+    if isinstance(gemini, dict) and "profiles" in gemini:
+        snapshot["gemini"] = {key: value for key, value in gemini.items() if key != "profiles"}
     errors = snapshot.get("_errors")
     local_quota_errors = {"antigravity_quota", "opencode_go_quota"}
     if isinstance(errors, dict) and local_quota_errors.intersection(errors):
@@ -20782,7 +20936,7 @@ def _antigravity_cycle_windows():
 
 def _quota_antigravity_readings(payload, now):
     quota = (payload or {}).get("antigravity") or {}
-    if not quota.get("available") or quota.get("stale"):
+    if not quota.get("available") or quota.get("stale") or len(quota.get("accounts") or []) > 1:
         return {}
     known = {key: 7 * 86400
              for key, _title, window in _antigravity_cycle_windows()}
@@ -20896,6 +21050,8 @@ def _remember_antigravity_quota_usage(file_cache, now=None):
 
 
 def _quota_antigravity_cycles(payload, cache, anchors, now):
+    if len(((payload or {}).get("antigravity") or {}).get("accounts") or []) > 1:
+        return []  # Local token events have no reliable account binding.
     windows = _antigravity_cycle_windows()
     if not any(anchors.get(key) for key, _title, _window in windows):
         return []
@@ -20903,6 +21059,7 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
     separate_argon = bool(anchors.get("antigravity-gemini-argon-weekly"))
     pools = {"gemini": [], "3p": [], "argon": []}
     unknown = []
+    price_for = lru_cache(maxsize=None)(gemini_price)
     for row in rows.values():
         if not isinstance(row, list) or len(row) != 6:
             continue
@@ -20923,7 +21080,7 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
             unknown.append(stamp)
             continue
         pools[pool].append((stamp, inp + out + thoughts,
-                            _gemini_event_cost(model, inp, out, cached, thoughts)))
+                            _gemini_event_cost(price_for(model), inp, out, cached, thoughts)))
     # Prefix sums keep a year's cycle history linear in the number of events.
     import bisect
     indexes = {}

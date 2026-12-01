@@ -53,14 +53,14 @@ class ProviderQuotaModelTests(unittest.TestCase):
         self.assertNotIn("北京时间", source)
         self.assertNotIn("beijingTime", source)
 
-    def test_gemini_card_requires_selected_range_usage(self):
+    def test_gemini_card_shows_quota_without_selected_range_usage(self):
         source = (ROOT / "Tokei/Sources/Tokei/PanelView.swift").read_text()
         start = source.index('ToolCardItem(id: "gemini"')
         end = source.index('ToolCardItem(id: "cursor"', start)
         gemini_card = source[start:end]
 
         self.assertIn("active: geminiRange.hasUsage", gemini_card)
-        self.assertNotIn("antigravity.available", gemini_card)
+        self.assertIn("antigravity.available", gemini_card)
         self.assertNotIn("displayRange", source)
 
     def test_cursor_card_requires_selected_range_usage(self):

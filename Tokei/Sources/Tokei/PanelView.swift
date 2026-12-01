@@ -483,9 +483,9 @@ struct PanelView: View {
                              (u.codex.reset_cards?.count ?? 0) > 0,
                          tint: Theme.codex, content: AnyView(codexBlock(u.codex, xr))),
             ToolCardItem(id: "gemini", name: "Gemini", visible: showGemini,
-                         active: geminiRange.hasUsage,
+                         active: geminiRange.hasUsage || u.antigravity.available || u.antigravity.status != nil,
                          tint: Theme.gemini,
-                         content: AnyView(geminiBlock(geminiRange, quota: u.antigravity))),
+                         content: AnyView(geminiBlock(geminiRange, profiles: u.gemini.profiles ?? [], quota: u.antigravity))),
             ToolCardItem(id: "cursor", name: "Cursor", visible: showCursor,
                          active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0,
                          tint: Theme.cursor,
@@ -674,17 +674,17 @@ struct PanelView: View {
                     .init("bolt.fill", L("缓存读"), Fmt.human(r.cr)),
                     .init("square.stack.3d.up.fill", L("缓存写"), Fmt.human(r.cw)),
                 ] + perfMetrics(r.perf), tint: Theme.claude)
-                let claudeRows = r.models.filter { $0.name != "合成" }.map { m in // l10n-ignore
-                    let denom = m.cr + m.cw + m.in
-                    let hit = denom > 0 ? Double(m.cr) / Double(denom) * 100 : 0
-                    return ModelRow(name: m.name, pin: m.pin, pout: m.pout, pcr: m.pcr ?? 0,
-                                   cost: m.cost, total: m.total, hit: hit,
-                                   tokIn: m.in, tokOut: m.out, tokCR: m.cr, tokCW: m.cw,
-                                   perf: r.perf?.model(named: m.name),
-                                   webSearches: m.web_searches ?? 0, webFetches: m.web_fetches ?? 0)
-                }
-                if !claudeRows.isEmpty {
-                    modelDisclosure(claudeRows, open: $claudeModelsOpen, tint: Theme.claude)
+                let models = r.models.filter { $0.name != "合成" } // l10n-ignore
+                if !models.isEmpty {
+                    modelDisclosure(models, open: $claudeModelsOpen, tint: Theme.claude) { m in
+                        let denom = m.cr + m.cw + m.in
+                        let hit = denom > 0 ? Double(m.cr) / Double(denom) * 100 : 0
+                        return ModelRow(name: m.name, pin: m.pin, pout: m.pout, pcr: m.pcr ?? 0,
+                                       cost: m.cost, total: m.total, hit: hit,
+                                       tokIn: m.in, tokOut: m.out, tokCR: m.cr, tokCW: m.cw,
+                                       perf: r.perf?.model(named: m.name),
+                                       webSearches: m.web_searches ?? 0, webFetches: m.web_fetches ?? 0)
+                    }
                 }
             } else if quotaState != .unavailable {
                 usageEmptyHint(recent: recentUsageHint { key in
@@ -960,13 +960,14 @@ struct PanelView: View {
     @ViewBuilder
     func geminiBlock(
         _ r: GeminiRange,
+        profiles: [GeminiProfileUsage],
         quota: ProviderQuotaStat
     ) -> some View {
         let usageLabel = sel.label
         VStack(alignment: .leading, spacing: 11) {
+            cardHead("Gemini / Antigravity", tint: Theme.gemini, sessions: r.sessions,
+                     toolID: "gemini")
             if r.hasUsage {
-                cardHead("Gemini / Antigravity", tint: Theme.gemini, sessions: r.sessions,
-                         toolID: "gemini")
                 CostHeadline(value: Fmt.human(r.totalTokens), caption: L("%@ 总量", usageLabel), tint: Theme.gemini)
                 metricGrid([.init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost))],
                     hit: r.hit, extra: {
@@ -979,7 +980,8 @@ struct PanelView: View {
                     return items + perfMetrics(r.perf)
                 }(), tint: Theme.gemini)
                 if !r.models.isEmpty {
-                    let geminiRows = r.models.map { m in
+                    modelDisclosure(r.models, open: $geminiModelsOpen, tint: Theme.gemini,
+                                    periodLabel: usageLabel) { m in
                         let total = m.in + m.out + m.cached + m.thoughts
                         let denom = m.cached + m.in
                         let hit = denom > 0 ? Double(m.cached) / Double(denom) * 100 : 0
@@ -988,12 +990,20 @@ struct PanelView: View {
                                         tokIn: m.in, tokOut: m.out, tokCR: m.cached, tokReason: m.thoughts,
                                         perf: r.perf?.model(named: m.name))
                     }
-                    modelDisclosure(geminiRows, open: $geminiModelsOpen, tint: Theme.gemini,
-                                    periodLabel: usageLabel)
                 }
-                if quota.available {
+            }
+            ForEach(profiles, id: \.label) { profile in
+                if let tokens = profile.tokens[sel.rawValue], tokens > 0 {
+                    LabeledContent(profile.label ?? L("未归属"), value: "\(Fmt.human(tokens)) Token")
+                        .font(.system(size: Theme.fontSize(10)))
+                }
+            }
+            ForEach(quota.accounts ?? [quota], id: \.account_id) { account in
+                if account.available {
                     thinDivider
-                    providerQuotaContent(quota, tint: Theme.gemini)
+                    providerQuotaContent(account, tint: Theme.gemini)
+                } else if account.status == "unavailable" {
+                    Text(L("暂时无法读取")).foregroundStyle(Theme.tTertiary)
                 }
             }
         }
@@ -2546,11 +2556,12 @@ struct PanelView: View {
     }
 
     @ViewBuilder
-    func modelDisclosure(
-        _ models: [ModelRow],
+    func modelDisclosure<Model>(
+        _ models: [Model],
         open: Binding<Bool>,
         tint: Color,
-        periodLabel: String? = nil
+        periodLabel: String? = nil,
+        row: @escaping (Model) -> ModelRow
     ) -> some View {
         Button {
             open.wrappedValue.toggle()
@@ -2574,7 +2585,7 @@ struct PanelView: View {
                 Text(L("按模型 · %@", periodLabel ?? sel.label))
                     .font(.system(size: Theme.fontSize(11), weight: .semibold))
                     .foregroundStyle(Theme.tSecondary)
-                ForEach(models) { m in
+                ForEach(models.map(row)) { m in
                     let isExpanded = expandedModels.contains(m.id) || Self.expandModelsForShot
                     let hasWebTools = m.webSearches > 0 || m.webFetches > 0
                     let name = L10n.data(m.name)

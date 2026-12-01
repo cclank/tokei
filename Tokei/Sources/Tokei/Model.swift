@@ -368,8 +368,14 @@ struct GeminiRanges: Codable {
     }
 }
 
+struct GeminiProfileUsage: Codable {
+    var label: String?
+    var tokens: [String: Int]
+}
+
 struct GeminiStat: Codable {
     var ranges: GeminiRanges
+    var profiles: [GeminiProfileUsage]?
 }
 
 struct GrokRange: Codable {
@@ -1048,6 +1054,8 @@ struct ProviderQuotaStat: Codable {
     var status: String?
     var plan: String?
     var account: String?
+    var account_id: String?
+    var accounts: [ProviderQuotaStat]?
     var windows: [ProviderQuotaWindow] = []
     var details: [ProviderQuotaDetail] = []
     var usage: TokenUsageStat? = nil
@@ -1058,7 +1066,7 @@ struct ProviderQuotaStat: Codable {
 
     /// Only current, known quota readings may become history points.
     func remainingByWindow(at date: Date = Date()) -> [String: Double] {
-        guard available, !stale else { return [:] }
+        guard available, !stale, (accounts?.count ?? 0) < 2 else { return [:] }
         let now = Int(date.timeIntervalSince1970)
         return windows.reduce(into: [:]) { result, window in
             guard !window.id.isEmpty, window.usage_known,
@@ -1076,6 +1084,8 @@ struct ProviderQuotaStat: Codable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         plan = try? c.decodeIfPresent(String.self, forKey: .plan)
         account = try? c.decodeIfPresent(String.self, forKey: .account)
+        account_id = try? c.decodeIfPresent(String.self, forKey: .account_id)
+        accounts = try? c.decodeIfPresent([ProviderQuotaStat].self, forKey: .accounts)
         windows = (try? c.decodeIfPresent([ProviderQuotaWindow].self, forKey: .windows)) ?? []
         details = (try? c.decodeIfPresent([ProviderQuotaDetail].self, forKey: .details)) ?? []
         usage = try? c.decodeIfPresent(TokenUsageStat.self, forKey: .usage)

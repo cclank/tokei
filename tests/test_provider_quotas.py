@@ -1004,7 +1004,7 @@ class ProviderQuotaTests(unittest.TestCase):
             })
             with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=[process]), \
                     mock.patch.object(USAGE, "_antigravity_endpoints", return_value=endpoints), \
-                    mock.patch.object(USAGE, "_antigravity_request", side_effect=[summary, {}]) as request:
+                    mock.patch.object(USAGE, "_antigravity_request", side_effect=[{}, summary]) as request:
                 quota = USAGE.fetch_antigravity_quota()
                 self.assertEqual(quota["windows"][1]["used_pct"], 0.0)
                 self.assertTrue(quota["windows"][1]["usage_known"])
@@ -1116,7 +1116,7 @@ class ProviderQuotaTests(unittest.TestCase):
             })
             with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=[process]), \
                     mock.patch.object(USAGE, "_antigravity_endpoints", return_value=endpoints), \
-                    mock.patch.object(USAGE, "_antigravity_request", side_effect=[summary, {}]) as request:
+                    mock.patch.object(USAGE, "_antigravity_request", side_effect=[{}, summary]) as request:
                 quota = USAGE.fetch_antigravity_quota()
         self.assertEqual(quota["windows"][-1]["id"], "antigravity-gemini-argon-weekly")
         self.assertEqual(quota["windows"][-1]["used_pct"], 0.0)
@@ -1133,11 +1133,11 @@ class ProviderQuotaTests(unittest.TestCase):
             self.isolate_cache(Path(tmp))
             with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=[process]), \
                     mock.patch.object(USAGE, "_antigravity_endpoints", return_value=endpoints):
-                with mock.patch.object(USAGE, "_antigravity_request", side_effect=[summary, {}]):
+                with mock.patch.object(USAGE, "_antigravity_request", side_effect=[{}, summary]):
                     fresh = USAGE.fetch_antigravity_quota()
                 cache_path = Path(USAGE.PROVIDER_QUOTA_CACHE)
                 cache = json.loads(cache_path.read_text())
-                cache["providers"]["antigravity"]["fetched_at"] -= USAGE._PROVIDER_QUOTA_TTL + 1
+                cache["providers"]["antigravity"]["quota"]["entries"][0]["quota"]["updated"] -= USAGE._PROVIDER_QUOTA_TTL + 1
                 cache_path.write_text(json.dumps(cache))
                 with mock.patch.object(USAGE, "_antigravity_request", side_effect=TimeoutError) as request:
                     stale = USAGE.fetch_antigravity_quota()
@@ -1145,13 +1145,93 @@ class ProviderQuotaTests(unittest.TestCase):
                 self.assertEqual(stale["windows"], fresh["windows"])
                 self.assertEqual(len(stale["windows"]), 4)
                 self.assertEqual(request.call_count, 1)
-                self.assertTrue(request.call_args.args[1].endswith("/RetrieveUserQuotaSummary"))
+                self.assertTrue(request.call_args.args[1].endswith("/GetUserStatus"))
 
                 cache_path.unlink()
                 with mock.patch.object(USAGE, "_antigravity_request", side_effect=TimeoutError) as request:
                     with self.assertRaises(TimeoutError):
                         USAGE.fetch_antigravity_quota()
                 self.assertEqual(request.call_count, 1)
+
+    def test_antigravity_retries_after_cooldown_and_checks_identity_during_refresh(self):
+        summary = {"groups": [{"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-5h", "remainingFraction": 0.5}]}]}
+        first = {"userStatus": {"email": "a@example.test"}}
+        second = {"userStatus": {"email": "b@example.test"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=[{"pid": 123}]), \
+                 mock.patch.object(USAGE, "_antigravity_endpoints", return_value=[("http", 123, "", False)]), \
+                 mock.patch.object(USAGE, "_antigravity_request", side_effect=[
+                     first, summary, second, second, summary, second]) as request:
+                with self.assertRaisesRegex(RuntimeError, "Account changed"):
+                    USAGE.fetch_antigravity_quota()
+                waiting = USAGE.fetch_antigravity_quota()
+                self.assertFalse(waiting["available"])
+                self.assertEqual(request.call_count, 3)
+                cache_path = Path(USAGE.PROVIDER_QUOTA_CACHE)
+                cache = json.loads(cache_path.read_text())
+                bundle = cache["providers"]["antigravity"]["quota"]
+                self.assertEqual(bundle["entries"], [])
+                retry, = bundle["retries"].values()
+                retry["after"] = 0
+                cache_path.write_text(json.dumps(cache))
+                recovered = USAGE.fetch_antigravity_quota()
+                self.assertEqual([a["account"] for a in recovered["accounts"]], ["b@example.test"])
+                self.assertFalse(recovered["stale"])
+
+    def test_multi_account_refresh_isolated_across_windows_failures_and_switches(self):
+        processes = [{"pid": 1}, {"pid": 2}, {"pid": 3}]
+        identities = {1: "a@example.test", 2: "b@example.test", 3: "A@example.test"}
+        fractions = {1: 0.1, 2: 0.9, 3: 0.1}
+        failed = set()
+
+        def request(endpoint, path, body):
+            pid = endpoint[1]
+            if pid in failed:
+                raise TimeoutError()
+            if path.endswith("GetUserStatus"):
+                return {"userStatus": {"email": identities[pid]}}
+            return {"groups": [{"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-5h", "remainingFraction": fractions[pid]}]}]}
+
+        def collect():
+            result = USAGE.fetch_antigravity_quota()
+            accounts = {account["account"].lower(): account for account in result["accounts"]}
+            self.assertEqual(len(accounts), len(result["accounts"]))
+            self.assertNotIn("antigravity", USAGE._sync_safe_usage_payload({"antigravity": result}))
+            return result, accounts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=processes), \
+                 mock.patch.object(USAGE, "_antigravity_endpoints", side_effect=lambda p: [
+                     ("http", p["pid"], "", False)]), \
+                 mock.patch.object(USAGE, "_antigravity_request", side_effect=request):
+                first, accounts = collect()
+                self.assertEqual(set(accounts), {"a@example.test", "b@example.test"})
+                self.assertEqual(accounts["a@example.test"]["windows"][1]["used_pct"], 90)
+                self.assertEqual(accounts["b@example.test"]["windows"][1]["used_pct"], 10)
+                self.assertEqual(first["account_id"], accounts["a@example.test"]["account_id"])
+                self.assertEqual(USAGE._quota_antigravity_readings({"antigravity": first}, 0), {})
+
+                failed.update((1, 3))
+                result, accounts = collect()
+                self.assertEqual(result["account"], "b@example.test")
+                self.assertTrue(accounts["a@example.test"]["stale"])
+                self.assertFalse(accounts["b@example.test"]["stale"])
+
+                processes[:] = [{"pid": 2}]
+                identities[2] = "c@example.test"
+                fractions[2] = 0.4
+                result, accounts = collect()
+                self.assertEqual(result["account"], "c@example.test")
+                self.assertEqual(result["windows"][1]["used_pct"], 60)
+                self.assertTrue(accounts["b@example.test"]["stale"])
+                self.assertEqual(accounts["b@example.test"]["windows"][1]["used_pct"], 10)
+                processes.clear()
+                _, accounts = collect()
+                self.assertTrue(all(value["stale"] for value in accounts.values()))
 
     def test_antigravity_user_status_only_supplies_account_identity(self):
         identity = USAGE._antigravity_user_identity({"userStatus": {
@@ -1440,7 +1520,7 @@ class ProviderQuotaTests(unittest.TestCase):
                     mock.patch.object(USAGE, "_antigravity_endpoints", return_value=endpoints):
                 # 第一次请求 (http) 报 400，第二次请求 (https) 成功
                 with mock.patch.object(USAGE, "_antigravity_request",
-                                       side_effect=[RuntimeError("HTTP 400"), summary, {}]) as request:
+                                       side_effect=[RuntimeError("HTTP 400"), {}, summary]) as request:
                     quota = USAGE.fetch_antigravity_quota()
                     self.assertTrue(quota["available"])
                     self.assertEqual(quota["windows"][1]["used_pct"], 20.0)

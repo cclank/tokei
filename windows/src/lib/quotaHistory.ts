@@ -391,7 +391,7 @@ export function quotaCapture(usage: Usage, now = Date.now() / 1000): QuotaCaptur
   const codex = usage.codex;
   const quota = usage.antigravity as ProviderQuotaStat | undefined;
   const antigravityRemaining: Record<string, number> = {};
-  if (quota?.available && !quota.stale) {
+  if (quota?.available && !quota.stale && (quota.accounts?.length ?? 0) < 2) {
     for (const window of quota.windows ?? []) {
       const used = finite(window.used_pct);
       const reset = finite(window.reset);

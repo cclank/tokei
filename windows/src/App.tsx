@@ -201,7 +201,7 @@ function CardsPage({ range, setRange, copy }: { range: RangeKey; setRange: (k: R
   const ordered = sortedUsageCards(shown, usage, range);
   const inactive = visible.filter((spec) => !shown.includes(spec)).map(cardName);
   const render = (spec: CardSpec) => (
-    <Card key={`${spec.id}:${range}`} tint={spec.tint}>
+    <Card key={spec.id} tint={spec.tint}>
       <CardHeadTrailing.Provider
         value={safe(() => spec.copyable?.(ctx) ?? true, false) ? <CardCopyButton spec={spec} range={range} copy={copy} /> : null}
       >

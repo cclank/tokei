@@ -21,7 +21,7 @@ test("Gemini model details preserve cache hit and show thinking as reasoning", (
   const element = geminiCard.render(ctx);
   const card = element.type(element.props);
   const disclosure = card.props.children.find(child => child?.type === ModelDisclosure);
-  const [row] = disclosure.props.rows;
+  const [row] = disclosure.props.rows.build();
   assert.equal(row.total, 5_807_372);
   assert.ok(Math.abs(row.hit - 43.96930375350715) < 1e-9);
   assert.equal(row.tokCW, 0);
@@ -30,4 +30,17 @@ test("Gemini model details preserve cache hit and show thinking as reasoning", (
   assert.match(html, /缓存读/);
   assert.match(html, /推理/);
   assert.doesNotMatch(html, /缓存写/);
+});
+
+test("quota-only Gemini card displays each account with its own freshness", () => {
+  const accounts = [
+    { account_id: "a", available: true, account: "a@example.test", stale: true, updated: 1800000000 },
+    { account_id: "b", available: true, account: "b@example.test", stale: false, updated: 1800000300 },
+  ];
+  const ctx = { usage: { antigravity: { ...accounts[1], accounts } }, range: "today", rangeLabel: "今日" };
+  assert.equal(geminiCard.active(ctx), true);
+  const html = renderToStaticMarkup(geminiCard.render(ctx));
+  assert.match(html, /a@example\.test/);
+  assert.match(html, /b@example\.test/);
+  assert.doesNotMatch(html, /今日 总量/);
 });

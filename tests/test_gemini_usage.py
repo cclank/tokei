@@ -45,6 +45,53 @@ class GeminiUsageTests(unittest.TestCase):
         USAGE.GEMINI_DIR = self.old_dir
         USAGE.GEMINI_DIRS = self.old_dirs
 
+    def test_warm_session_summary_survives_json_cache_roundtrip_and_rebuilds_only_changed_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            USAGE.GEMINI_DIR, USAGE.GEMINI_DIRS = root, [root]
+            now = datetime.now().astimezone().isoformat()
+            paths = [Path(root) / f"session-{i}.json" for i in (1, 2)]
+
+            def write(path, amount):
+                path.write_text(json.dumps({"sessionId": path.stem, "messages": [
+                    gemini_message(path.stem, amount, now)]}))
+
+            for path in paths:
+                write(path, 100)
+            cache = {}
+            bounds = USAGE.range_bounds()
+            first = USAGE.scan_gemini(bounds, cache)
+            cache = json.loads(json.dumps(cache))
+            with mock.patch.object(USAGE, "_gemini_session_days", wraps=USAGE._gemini_session_days) as rebuild:
+                self.assertEqual(USAGE.scan_gemini(bounds, cache), first)
+                rebuild.assert_not_called()
+                write(paths[1], 2000)
+                updated = USAGE.scan_gemini(bounds, cache)
+                self.assertEqual(updated["ranges"]["all"]["in"], 2100)
+                self.assertEqual(rebuild.call_count, 1)
+                with mock.patch.object(USAGE, "_local_timezone_name", return_value="changed"):
+                    USAGE.scan_gemini(bounds, cache)
+                self.assertEqual(rebuild.call_count, 3)
+
+    def test_named_profile_totals_exclude_ambiguous_session_and_sync_labels(self):
+        with tempfile.TemporaryDirectory() as root:
+            paths = {name: Path(root, name) for name in ("personal", "work")}
+            for path in paths.values():
+                path.mkdir()
+            now = datetime.now().astimezone().isoformat()
+            for folder, sid, amount in [("personal", "a", 100), ("work", "b", 200),
+                                        ("personal", "shared", 50), ("work", "shared", 50)]:
+                (paths[folder] / f"session-{sid}.json").write_text(json.dumps({
+                    "sessionId": sid, "messages": [gemini_message(sid, amount, now)]}))
+            config = {"gemini_usage_profiles": {name: str(path) for name, path in paths.items()}}
+            with mock.patch.object(USAGE, "_tokei_config", return_value=config):
+                result = USAGE.scan_gemini(USAGE.range_bounds(), {})
+            amounts = {row["label"]: row["tokens"]["today"] for row in result["profiles"]}
+            self.assertEqual(amounts, {"personal": 112, "work": 212, None: 62})
+            self.assertEqual(sum(amounts.values()), USAGE._gemini_token_total(result["ranges"]["today"]))
+            synced = USAGE._sync_safe_usage_payload({"gemini": result})
+            self.assertNotIn("profiles", synced["gemini"])
+            self.assertIn("profiles", result)
+
     def test_orchestrator_roles_use_official_gemini_4_prices_offline(self):
         aliases = {
             "gemini-pro-orchestrator-g1-pro": ("google/gemini-4-argon", (2, 10, 0.1)),

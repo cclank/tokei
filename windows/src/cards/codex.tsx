@@ -163,7 +163,7 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
           help={L("窗口重置后本机又用过 Codex，旧读数不再准确；等下一条额度记录更新。")}
         />
       )}
-      {x.reset_cards && x.reset_cards.count > 0 && <ResetCardsRow cards={x.reset_cards} />}
+      {x.reset_cards && x.reset_cards.count > 0 && <ResetCardsRow key={ctx.range} cards={x.reset_cards} />}
       {x.plan && <LabeledBadge label="plan" value={x.plan} tint={Theme.codex} />}
       {sessions > 0 && !hasQuota && (
         <>

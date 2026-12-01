@@ -10,6 +10,14 @@ TOKEI_SRC = ROOT / "Tokei" / "Sources" / "Tokei"
 
 
 class MenuBarQuotaSourceTests(unittest.TestCase):
+    def test_missing_quota_uses_icon_instead_of_token_total(self):
+        source = (TOKEI_SRC / "main.swift").read_text()
+        refresh = source.split("func updateStatusTitle()", 1)[1].split(
+            "let presentation = MenuBarTitleRenderer.render", 1
+        )[0]
+        quota_branch = refresh.split("metrics = MenuBarQuotaSource.metrics(in: u)", 1)[1]
+        self.assertTrue(quota_branch.startswith("\n            }\n            fallbackIcon = metrics.isEmpty"))
+
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_codex_5h_source_is_opt_in_and_does_not_disturb_weekly(self):
         with tempfile.TemporaryDirectory() as tmp:

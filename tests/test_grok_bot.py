@@ -547,6 +547,34 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
                 self.assertEqual(quota["usage_fetch"]["received_events"], 0)
                 self.assertEqual(quota["usage_fetch"]["reported_events"], reported)
 
+    def test_initial_backfill_accepts_the_reported_seventeen_megabyte_result(self):
+        path, state = (Path(value) for value in USAGE._grok_bot_helper_files())
+        payload = self.payload(self.today, [self.event(self.today, 123)])
+        raw = json.dumps(payload).encode("utf-8")
+        path.write_bytes(raw.ljust(17_378_979, b" "))
+        USAGE._atomic_write_json(str(state), {"marker": "fixture", "done": False})
+        self.assertEqual(USAGE._grok_bot_helper_take_result("fixture"), payload)
+        self.assertFalse(path.exists())
+        self.assertTrue(json.loads(state.read_text())["done"])
+
+    def test_oversize_backfill_retries_recent_usage_for_the_same_authorization(self):
+        path, state = (Path(value) for value in USAGE._grok_bot_helper_files())
+        path.write_bytes(b"x" * 1025)
+        USAGE._atomic_write_json(str(state), {"marker": "fixture", "done": False})
+        with mock.patch.object(USAGE, "_GROK_BOT_HELPER_MAX_BYTES", 1024):
+            self.assertIsNone(USAGE._grok_bot_helper_take_result("fixture"))
+        start = max(self.today - timedelta(days=1), self.today.replace(month=1, day=1))
+        expected = self.ms(start, 0)
+        self.assertEqual(json.loads(state.read_text())["minimum_start"], expected)
+        with mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+                mock.patch.object(USAGE, "_grok_bot_helper_path", return_value="/fixture/helper"), \
+                mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=1), \
+                mock.patch.object(USAGE.subprocess, "Popen", return_value=mock.Mock(pid=123)) as launch:
+            self.assertEqual(USAGE._grok_bot_helper_start("fixture"), (True, True))
+            self.assertEqual(launch.call_args.args[0][-2], str(expected))
+            self.assertEqual(USAGE._grok_bot_helper_start("other-account"), (True, True))
+            self.assertEqual(launch.call_args.args[0][-2], "")
+
     def test_last_years_files_are_removed(self):
         directory = Path(USAGE._grok_bot_event_dir())
         directory.mkdir(parents=True)

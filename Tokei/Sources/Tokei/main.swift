@@ -468,60 +468,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     in: u, period: .current, detail: QuotaDetailRepository.shared.payload,
                     allDevices: store.syncEnabled && store.showAllDevices
                 )
-                fallbackIcon = metrics.isEmpty
             } else {
-                let ud = UserDefaults.standard
-                // 菜单栏额度来源与「显示卡片」独立：卡片可开，但状态栏只显示用户勾选的窗口。
+                // Quota and token modes keep their units when data is unavailable.
                 metrics = MenuBarQuotaSource.metrics(in: u)
-                if metrics.isEmpty {
-                    // 用户把额度来源全部关掉时：只保留图标，不再回退显示今日 token 总量。
-                    let anyQuotaSourceOn = MenuBarQuotaSource.allCases.contains { $0.isEnabled }
-                    if !anyQuotaSourceOn {
-                        fallbackIcon = true
-                    } else {
-                        let showC = ud.object(forKey: "showClaude") as? Bool ?? true
-                        let showX = ud.object(forKey: "showCodex") as? Bool ?? true
-                        let showP = ud.object(forKey: "showPi") as? Bool ?? true
-                        let showW = ud.object(forKey: "showWorkBuddy") as? Bool ?? true
-                        let showWAI = ud.object(forKey: "showWorkBuddyAI") as? Bool ?? true
-                        let showCB = ud.object(forKey: "showCodeBuddy") as? Bool ?? true
-                        let showD = ud.object(forKey: "showDeepSeekHarness") as? Bool ?? true
-                        let showO = ud.object(forKey: "showOpenCode") as? Bool ?? true
-                        let showQC = ud.object(forKey: "showQwenCode") as? Bool ?? true
-                        let showQ = ud.object(forKey: "showQoderIde") as? Bool ?? false
-                        let showQW = ud.object(forKey: "showQoderWork") as? Bool ?? true
-                        let showQoderCli = ud.object(forKey: "showQoderCli") as? Bool ?? true
-                        let showQoderCliCN = ud.object(forKey: "showQoderCliCN") as? Bool ?? true
-                        let showZ = ud.object(forKey: "showZcode") as? Bool ?? true
-                        let showM = ud.object(forKey: "showMimoCode") as? Bool ?? true
-                        var total = 0
-                        if showC { let r = u.claude.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw) }
-                        if showX {
-                            let r = u.codex.ranges.get(.today)
-                            let reserve = u.codex.reserveRanges?.get(.today) ?? CodexRange()
-                            total += r.tokens + reserve.tokens
-                        }
-                        if showP { let r = u.pi.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw + r.reason) }
-                        if showW { let r = u.workbuddy.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw) }
-                        if showWAI { let r = u.workbuddyAI.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw) }
-                        if showCB { let r = u.codebuddy.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw + r.reason) }
-                        if showD { let r = u.deepseekHarness.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw + r.reason) }
-                        if showO { let r = u.opencode.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw + r.reason) }
-                        if showQC { let r = u.qwencode.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.reason) }
-                        if showQ { let r = u.qoder.ranges.get(.today); total += Int(r.in + r.out + r.cached) }
-                        if showQW { let r = u.qoderwork.ranges.get(.today); total += r.totalTokens }
-                        if showQoderCli { let r = u.qodercli.ranges.get(.today); total += r.totalTokens }
-                        if showQoderCliCN { let r = u.qodercliCN.ranges.get(.today); total += r.totalTokens }
-                        if showZ { let r = u.zcode.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw + r.reason) }
-                        if showM { let r = u.mimocode.ranges.get(.today); total += Int(r.in + r.out + r.cr + r.cw + r.reason) }
-                        if total > 0 {
-                            metrics.append(.init(kind: .total, value: Fmt.human(total)))
-                        } else {
-                            fallbackIcon = true
-                        }
-                    }
-                }
             }
+            fallbackIcon = metrics.isEmpty
         } else {
             metrics.append(.init(kind: .total, value: "…"))
         }

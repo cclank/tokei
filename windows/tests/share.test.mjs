@@ -7,7 +7,7 @@ const runtime = await testRuntime();
 after(() => runtime.close());
 beforeEach(() => runtime.clear());
 const share = await runtime.load("src/lib/share.tsx");
-const { cursorCard, zaiCard, zedCard, sub2apiCard } = await runtime.load("src/cards/providerQuota.tsx");
+const { cursorCard, zaiCard, zedCard, sub2apiCard, devinCard } = await runtime.load("src/cards/providerQuota.tsx");
 const { grokBotDisplay, grokBotCard } = await runtime.load("src/cards/grok.tsx");
 const ctx = usage => ({ usage, range: "today", rangeLabel: "今日", refreshing: false, pref: (_key, fallback) => fallback });
 const r = { in: 100, out: 20, sessions: 1, requests: 3, cost: 1, cost_cny: 2 };
@@ -93,4 +93,15 @@ test("quota-only providers stay compact; token or request usage stays standard/c
     assert.equal(card.presentation(ctx({})), "compact");
     assert.equal(card.copyable(ctx({})), false);
   }
+});
+
+test("Devin displays the desktop quota expiry alongside CLI token usage", () => {
+  const ranges = { today: r };
+  const html = renderToStaticMarkup(devinCard.render(ctx({
+    devin: { ranges, quota: { status: "cache_expired" } },
+  })));
+  assert.match(html, /今日 总量/);
+  assert.match(html, /Devin 额度缓存已过期/);
+  const unknown = renderToStaticMarkup(devinCard.render(ctx({ devin: { ranges } })));
+  assert.doesNotMatch(unknown, /缓存已过期/);
 });

@@ -595,3 +595,4 @@
 "Gemini / Antigravity 的今日用量包含 Gemini CLI；本周期为 Antigravity 各周额度池的本机用量合计。" = "오늘 사용량에는 Gemini CLI가 포함됩니다. 현재 주기는 Antigravity의 각 활성 주간 한도 풀에 대한 로컬 사용량 합계입니다.";
 "托盘显示" = "트레이 표시";
 "Windows 通过托盘悬停提示展示所选数据。" = "Windows에서는 선택한 데이터를 트레이 아이콘의 툴팁에 표시합니다.";
+"Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Devin 한도 캐시가 만료되었습니다. Devin 데스크톱 앱을 열어 갱신하세요。";

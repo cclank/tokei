@@ -46,6 +46,7 @@ export interface ProviderQuotaDetail {
 
 export interface ProviderQuotaStat {
   available?: boolean;
+  status?: string | null;
   plan?: string | null;
   account?: string | null;
   windows?: ProviderQuotaWindow[];
@@ -330,6 +331,7 @@ function tokenAndQuotaCard(config: {
   visibleKey: string;
   tint: RGB;
   emptyHint: () => string;
+  quotaHint?: (quota: ProviderQuotaStat) => string | undefined;
 }): CardSpec {
   const statOf = (ctx: CardContext) => (ctx.usage[config.key] as TokenAndQuotaStat | undefined) ?? {};
   return {
@@ -348,6 +350,7 @@ function tokenAndQuotaCard(config: {
       const r = tokenRange(raw);
       const quota = stat.quota ?? EMPTY_QUOTA;
       const hasUsage = r.sessions > 0;
+      const quotaHint = config.quotaHint?.(quota) ?? (hasUsage ? undefined : config.emptyHint());
       return (
         <VStack>
           <CardHead title={config.name} tint={config.tint} sessions={r.sessions} />
@@ -371,13 +374,20 @@ function tokenAndQuotaCard(config: {
               {hasUsage && <ThinDivider />}
               <ProviderQuotaContent quota={quota} tint={config.tint} />
             </>
-          ) : (
-            !hasUsage && <SetupHint text={config.emptyHint()} />
+          ) : quotaHint && (
+            <>
+              {hasUsage && <ThinDivider />}
+              <SetupHint text={quotaHint} />
+            </>
           )}
         </VStack>
       );
     },
   };
+}
+
+function devinDesktopHint(): string {
+  return L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；") + L("Token 统计来自 Devin CLI 的会话库。");
 }
 
 export const devinCard = tokenAndQuotaCard({
@@ -386,7 +396,12 @@ export const devinCard = tokenAndQuotaCard({
   name: "Devin",
   visibleKey: "showDevin",
   tint: Theme.devin,
-  emptyHint: () => L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；") + L("Token 统计来自 Devin CLI 的会话库。"),
+  emptyHint: devinDesktopHint,
+  quotaHint: (quota) => {
+    if (quota.status === "cache_expired") return L("Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。");
+    if (quota.status === "desktop_cache_missing") return devinDesktopHint();
+    return undefined;
+  },
 });
 
 export const minimaxCard = tokenAndQuotaCard({

@@ -428,7 +428,7 @@ class CodexLunaReserveTests(unittest.TestCase):
         model = (sources / "Model.swift").read_text()
         dashboard = (sources / "DashboardView.swift").read_text()
         panel = (sources / "PanelView.swift").read_text()
-        main = (sources / "main.swift").read_text()
+        menu_bar_tokens = (sources / "MenuBarTokens.swift").read_text()
 
         self.assertIn("var stale: Bool?", model)
         # 过期的 Reserve 读数不得当成当前值展示。原先的做法是整行藏掉，但额度
@@ -440,7 +440,7 @@ class CodexLunaReserveTests(unittest.TestCase):
         self.assertIn("SubscriptionQuotaPresentation.hasResetSinceReading", panel)
         self.assertIn("+ reserve.tokens", dashboard)
         self.assertIn("+ (usage.codex.reserveRanges?.get(key).cost ?? 0)", dashboard)
-        self.assertIn("total += r.tokens + reserve.tokens", main)
+        self.assertIn("Self.sum([r.in, r.cached, r.out, reserve.in, reserve.cached, reserve.out])", menu_bar_tokens)
 
     def test_expired_reserve_quota_resets_or_becomes_stale_from_consumption(self):
         now = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)

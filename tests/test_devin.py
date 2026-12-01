@@ -167,12 +167,15 @@ class DevinQuotaTests(unittest.TestCase):
         # 落款是那次启动，不是抓取时刻
         self.assertEqual(quota["updated"], int(launched.timestamp()))
 
-    def test_an_undated_or_day_old_snapshot_is_not_shown_at_all(self):
+    def test_day_old_snapshot_is_marked_expired_without_quota_readings(self):
         now = datetime.now().astimezone()
         plan = dict(PRO_PLAN, dailyResetAtUnix=int((now + timedelta(days=9)).timestamp()))
 
         self.assertEqual(self.quota({plan_key(): plan}, None), {})
-        self.assertEqual(self.quota({plan_key(): plan}, now - timedelta(hours=25)), {})
+        launched = (now - timedelta(hours=25)).replace(microsecond=0)
+        self.assertEqual(self.quota({plan_key(): plan}, launched), {
+            "status": "cache_expired", "updated": int(launched.timestamp()), "source": "devin-app-cache",
+        })
         # 未来的落款同样不可信
         self.assertEqual(self.quota({plan_key(): plan}, now + timedelta(hours=1)), {})
 
@@ -352,6 +355,77 @@ class DevinCLIUsageTests(unittest.TestCase):
         expected = (11496 * price["in"] + 256 * price["out"]
                     + 6450 * price["cache_read"] + 5 * price["cache_write"]) / 1_000_000
         self.assertAlmostEqual(today["cost"], expected, places=6)
+
+    def test_reasoning_variants_keep_their_name_and_use_the_exact_base_price(self):
+        now = datetime.now().astimezone()
+        created = now.isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp, "sessions.db")
+            entries = [
+                ("claude-opus-5-5-xhigh", "anthropic/claude-opus-5.5-xhigh", "anthropic/claude-opus-5.5"),
+                ("gemini-4-argon-high", "google/gemini-4-argon-high", "google/gemini-4-argon"),
+                ("gemini-unlisted-high", "gemini-unlisted-high", None),
+            ]
+            self.create_db(db, [
+                ("session", self.assistant(raw, {"input_tokens": 1000000}, created), int(now.timestamp()))
+                for raw, _, _ in entries
+            ])
+            day = USAGE._scan_devin_cli_database(str(db))[now.date().isoformat()]
+            models = USAGE._format_devin_models(day["models"])
+            USAGE._recalc_costs({"devin": {"ranges": {"today": {"models": models}}}})
+            by_id = {model["model_id"]: model for model in models}
+            self.assertEqual(set(by_id), {identity for _, identity, _ in entries})
+            for raw, identity, base in entries:
+                model = by_id[identity]
+                if base:
+                    self.assertTrue(model["name"].endswith(" · " + raw.rsplit("-", 1)[-1]))
+                    self.assertAlmostEqual(model["cost"], USAGE._raw_price(base)["in"])
+                    self.assertIsNone(model["pref"])
+                else:
+                    self.assertEqual(model["name"], raw)
+                    self.assertEqual(model["cost"], 0)
+                    self.assertEqual(model["pin"], 0)
+
+    def test_indexed_devin_sessions_reuse_history_and_recheck_in_place_edits(self):
+        now = datetime.now().astimezone()
+        created = now.isoformat()
+        epoch = int(now.timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp, "sessions.db")
+            a = self.assistant(None, {"input_tokens": 10}, created)
+            b = self.assistant(None, {"input_tokens": 20}, created)
+            self.create_db(db, [("a", a, epoch), ("b", b, epoch)],
+                           sessions=[("a", "gemini-4-argon"), ("b", "claude-opus-5-5")])
+            with sqlite3.connect(db) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("ALTER TABLE sessions ADD COLUMN last_activity_at INTEGER")
+                conn.execute("CREATE INDEX idx_message_nodes_session ON message_nodes(session_id)")
+            USAGE.DEVIN_CLI_DB_PATHS = (str(db),)
+            USAGE._LEDGER_FILE = str(Path(tmp, "ledger.json"))
+            cache = {}
+            bounds = USAGE.range_bounds()
+            self.assertEqual(USAGE.scan_devin(bounds, cache)["ranges"]["today"]["in"], 30)
+            entry = cache["devin"]["db:" + str(db.resolve())]
+            self.assertEqual(set(entry["partitions"]), {"a", "b"})
+
+            appended = self.assistant(None, {"input_tokens": 30}, created)
+            with sqlite3.connect(db) as conn:
+                conn.execute("INSERT INTO message_nodes VALUES (NULL, 'b', 3, NULL, ?, ?)",
+                             (json.dumps(appended), epoch))
+            with mock.patch.object(USAGE, "_devin_days_from_rows", wraps=USAGE._devin_days_from_rows) as parse:
+                self.assertEqual(USAGE.scan_devin(bounds, cache)["ranges"]["today"]["in"], 60)
+                self.assertEqual(parse.call_count, 1)
+            latest = cache["devin"]["db:" + str(db.resolve())]
+            self.assertIs(latest["partitions"]["a"], entry["partitions"]["a"])
+            self.assertEqual(latest["days"], USAGE._scan_devin_cli_database(str(db)))
+
+            amended = self.assistant(None, {"input_tokens": 40}, created)
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE message_nodes SET chat_message = ? WHERE session_id = 'a'",
+                             (json.dumps(amended),))
+            USAGE.scan_devin(bounds, cache)
+            with mock.patch.object(USAGE, "_DEVIN_SESSION_RECHECK_SECONDS", 0):
+                self.assertEqual(USAGE.scan_devin(bounds, cache)["ranges"]["today"]["in"], 90)
 
     def test_a_store_without_the_message_table_is_empty_not_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:

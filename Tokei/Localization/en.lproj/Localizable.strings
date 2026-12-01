@@ -746,3 +746,4 @@
 "远端持续更新，三次同步重试均失败" = "The remote kept changing; all three sync retries failed";
 "检测到其他设备同时更新，正在重试 %@/3" = "Another device updated at the same time; retrying %@/3";
 "push 失败" = "Push failed";
+"Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Devin’s quota cache has expired. Open Devin Desktop to refresh it.";

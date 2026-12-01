@@ -774,7 +774,7 @@ enum MenuBarTitleRenderer {
             appendDecorated(metric, to: title, style: style)
         }
 
-        if fallbackIcon && visibleMetrics.isEmpty {
+        if fallbackIcon && visibleMetrics.isEmpty && leadingImage == nil {
             leadingImage = MenuBarArtwork.brand(color: nil)
         }
 

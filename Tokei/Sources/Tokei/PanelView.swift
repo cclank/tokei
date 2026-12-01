@@ -1045,11 +1045,20 @@ struct PanelView: View {
     /// Devin 的两个来源互不相干，卡片上也分开呈现：上半是 CLI 会话库里的
     /// 本地 token，下半是桌面端启动时写下的套餐额度。任何一半有数据就画那一半。
     func devinBlock(_ r: TokenUsageRange, quota: ProviderQuotaStat) -> some View {
-        tokenAndQuotaBlock(
+        let setupHint = L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；")
+            + L("Token 统计来自 Devin CLI 的会话库。")
+        let quotaHint: String?
+        switch quota.status {
+        case "cache_expired":
+            quotaHint = L("Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。")
+        case "desktop_cache_missing":
+            quotaHint = setupHint
+        default:
+            quotaHint = nil
+        }
+        return tokenAndQuotaBlock(
             title: "Devin", toolID: "devin", tint: Theme.devin, r, quota: quota,
-            modelsOpen: $devinModelsOpen,
-            emptyHint: L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；")
-                + L("Token 统计来自 Devin CLI 的会话库。"))
+            modelsOpen: $devinModelsOpen, emptyHint: setupHint, quotaHint: quotaHint)
     }
 
     /// MiniMax Code：token 来自桌面端的本地库，额度要用户在设置里填 Token Plan Key
@@ -1064,7 +1073,7 @@ struct PanelView: View {
 
     private func tokenAndQuotaBlock(
         title: String, toolID: String, tint: Color, _ r: TokenUsageRange,
-        quota: ProviderQuotaStat, modelsOpen: Binding<Bool>, emptyHint: String
+        quota: ProviderQuotaStat, modelsOpen: Binding<Bool>, emptyHint: String, quotaHint: String? = nil
     ) -> some View {
         let hasUsage = r.sessions > 0
         return VStack(alignment: .leading, spacing: 11) {
@@ -1082,8 +1091,9 @@ struct PanelView: View {
             if quota.available {
                 if hasUsage { thinDivider }
                 providerQuotaContent(quota, tint: tint)
-            } else if !hasUsage {
-                Text(emptyHint)
+            } else if let hint = quotaHint ?? (hasUsage ? nil : emptyHint) {
+                if hasUsage { thinDivider }
+                Text(hint)
                     .font(.system(size: Theme.fontSize(10)))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)

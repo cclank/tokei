@@ -2,8 +2,8 @@ name: macOS performance
 
 on:
   push:
-    branches: [perf/gemini-refresh]
-    paths: [.github/workflows/macos-performance.yml, scripts/benchmark_project_and_journal.py]
+    # A fresh benchmark tag can retry the identical revision after a hosted runner outage.
+    tags: ['bench-macos/**']
   workflow_dispatch:
     inputs:
       runner:

@@ -55,3 +55,27 @@ for checkout in ../tokei-previous .; do
   python scripts/benchmark_gemini_refresh.py "$checkout" --desktop --samples 100
 done
 ```
+
+## 后续优化：月度和年度 Token 柱状图
+
+这一组与上轮提交 `0d9e2b5` 比较。上游 12 月 1 日发布的 `v1.0.59` 已包含在该基线中。本次改动覆盖额度曲线页的“1月”和“1年”视图。[上轮提交](https://github.com/astkaasa/tokei/commit/0d9e2b5b71a4babe15fab7da22857614b335dda7) · [上游发布说明](https://github.com/cclank/tokei/releases/tag/v1.0.59)
+
+Linux Chromium 生产构建，900 × 850 窗口，每项预热后采样 150 次。常用账本大部分日期有用量，每 13 天留一个空白日期；稀疏账本每 15 天有一次用量。切换计时到图表完成布局，悬停计时到对应日期的浮层更新并完成布局。每次悬停都与输入账本核对日期和总量，也检查了空白日期。
+
+| 操作 | 常用账本 P95，上一版 → 本版 | 稀疏账本 P95，上一版 → 本版 |
+| --- | ---: | ---: |
+| 切到 1 月 | 6.3 → 2.3 ms | 4.5 → 2.1 ms |
+| 切到 1 年 | 12.6 → 3.1 ms | 6.4 → 2.3 ms |
+| 1 月视图逐日查看 | 2.5 → 1.7 ms | 1.6 → 1.5 ms |
+| 1 年视图逐日查看 | 4.6 → 2.0 ms | 2.1 → 1.5 ms |
+
+鼠标移动时只更新浮层，切换时间范围时直接复用上方的订阅周期卡片。每种工具的柱子合并成一条 SVG 路径，空白日期保留自己的位置。横轴根据实际跨度安排刻度，稀疏账本也能控制刻度数量。macOS 的 Swift Charts 同样把悬停状态移到浮层中，原生耗时仍需实机测量。
+
+复测时将上文的对照工作树改为 `0d9e2b5`，构建两个版本后运行下面的命令。时区覆盖夏令时切换，测试数据完全由本地生成。
+
+```sh
+for checkout in ../tokei-previous .; do
+  TZ=America/New_York python scripts/benchmark_gemini_tabs.py "$checkout" --daily-charts --samples 150
+  TZ=America/New_York python scripts/benchmark_gemini_tabs.py "$checkout" --daily-charts --sparse-ledger --samples 150
+done
+```

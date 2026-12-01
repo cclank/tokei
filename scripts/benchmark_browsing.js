@@ -177,3 +177,67 @@ async function samplePages([screens, n]) {
   }
   return result;
 }
+
+async function sampleDailyRanges(n) {
+  const find = (label) => Array.from(document.querySelectorAll("button.segment"))
+    .find((button) => button.textContent === label);
+  const ranges = [["month", find("1月")], ["year", find("1年")]];
+  const results = { month: [], year: [] };
+  for (let i = 0; i < n + 5; i++) {
+    for (const [name, button] of ranges) {
+      await new Promise(requestAnimationFrame);
+      const start = performance.now();
+      button.click();
+      await Promise.resolve();
+      if (!button.classList.contains("on")) throw Error("daily range did not change");
+      document.querySelector('svg rect[fill="transparent"]').getBoundingClientRect();
+      if (i >= 5) results[name].push(performance.now() - start);
+    }
+  }
+  return results;
+}
+
+async function sampleDailyReadings(rect, [points, n]) {
+  const box = rect.getBoundingClientRect();
+  const chart = rect.closest("svg").parentElement;
+  const bubble = () => chart.querySelector('div[style*="pointer-events: none"]');
+  const first = Date.parse(points[0].d);
+  const offset = (date) => (Date.parse(date) - first) / 86_400_000;
+  const slots = offset(points.at(-1).d) + 1;
+  const move = (slot) => rect.dispatchEvent(new MouseEvent("mousemove", {
+    bubbles: true, clientX: Math.round(box.left + box.width * (slot + 0.5) / slots),
+    clientY: box.top + 8,
+  }));
+  const times = [];
+  for (let i = 0; i < n + 5; i++) {
+    const point = points[(i * 17) % points.length];
+    await new Promise(requestAnimationFrame);
+    const changed = new Promise((resolve, reject) => {
+      const observer = new MutationObserver(() => {
+        if (!bubble()?.textContent.includes(point.d)) return;
+        observer.disconnect();
+        clearTimeout(timeout);
+        resolve();
+      });
+      const timeout = setTimeout(() => { observer.disconnect(); reject(Error("missing reading " + point.d)); }, 1500);
+      observer.observe(chart, { subtree: true, childList: true, characterData: true, attributes: true });
+    });
+    const start = performance.now();
+    move(offset(point.d));
+    await changed;
+    chart.getBoundingClientRect();
+    if (i >= 5) times.push(performance.now() - start);
+    const total = (point.c + point.x + point.g).toLocaleString("en-US");
+    if (!bubble().textContent.includes("合计 " + total)) throw Error("incorrect daily total for " + point.d);
+  }
+  const present = new Set(points.map((p) => offset(p.d)));
+  for (let i = 1; i < slots; i++) {
+    if (present.has(i)) continue;
+    move(i);
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    if (bubble()) throw Error("missing day showed a reading");
+    break;
+  }
+  return times;
+}

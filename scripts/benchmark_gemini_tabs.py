@@ -20,9 +20,13 @@ parser.add_argument("--samples", type=int, default=100)
 parser.add_argument("--browser", default=shutil.which("chromium"), help="Chromium executable (default: system or Playwright)")
 parser.add_argument("--browse", action="store_true", help="exercise Codex and Gemini token details and quota charts")
 parser.add_argument("--pages", action="store_true", help="measure warm navigation and scrolling on every main page")
+parser.add_argument("--daily-charts", action="store_true", help="measure monthly and annual token charts and verify daily readings")
 parser.add_argument("--quick", action="store_true", help="measure time-range changes on the compact tray surface")
+parser.add_argument("--sparse-ledger", action="store_true", help="sample two active days a month in the daily chart benchmark")
 args = parser.parse_args()
-if args.quick and (args.pages or args.browse):
+if args.sparse_ledger and not args.daily_charts:
+    parser.error("--sparse-ledger requires --daily-charts")
+if args.quick and (args.pages or args.browse or args.daily_charts):
     parser.error("--quick measures the tray surface independently")
 args.checkout = args.checkout.resolve()
 if min(args.models, args.samples) < 1:
@@ -39,7 +43,7 @@ for value in usage["gemini"]["ranges"].values():
     value["in"] = 1000 * len(rows)
 history = None
 dashboard = projects = detail = None
-if args.browse or args.pages or args.quick:
+if args.browse or args.pages or args.quick or args.daily_charts:
     now = int(time.time()) // 60 * 60
     for key, value in usage["codex"]["ranges"].items():
         factor = 1 if key == "today" else 3
@@ -73,7 +77,13 @@ if args.browse or args.pages or args.quick:
                    window_title="Gemini 周" if tool=="antigravity" else "Codex", current=i==0, approx=False,
                    start=now-(i+1)*604800+86400, end=now-i*604800+86400, used_pct=40, tokens=5000, cost=.1,
                    devices={"fixture":5000}) for tool in ("codex","antigravity") for i in range(12)]
-    detail = json.dumps(dict(now=now, daily=[dict(d=d,c=0,x=2000,g=0) for d in days],
+    daily = [dict(d=d,c=0,x=2000,g=0) for d in days]
+    if args.daily_charts:
+        active_days = [(i, d) for i, d in enumerate(days) if i % 13 != 4]
+        if args.sparse_ledger:
+            active_days = [(i, d) for i, d in enumerate(days) if i % 15 == 10]
+        daily = [dict(d=d, c=(i % 5) * 103, x=2000 + i, g=(i % 3) * 71) for i, d in active_days]
+    detail = json.dumps(dict(now=now, daily=daily,
                              cycles=cycles, devices=["fixture"], missing=[]))
 dist = args.checkout / "windows" / "dist"
 data = json.dumps(usage)
@@ -143,6 +153,22 @@ with sync_playwright() as runner:
         for screen, metrics in page_samples.items():
             for metric, values in metrics.items():
                 report(f"{screen} {metric}", values)
+    if args.daily_charts:
+        if not page.get_by_role("combobox", name="额度轨迹", exact=True).is_visible():
+            page.get_by_role("button", name="额度曲线", exact=True).click()
+        page.get_by_role("combobox", name="额度轨迹", exact=True).select_option("Codex")
+        buttons = [page.get_by_role("button", name=name, exact=True) for name in ("1月", "1年")]
+        buttons[1].click()
+        page.locator('svg rect[fill="transparent"]').wait_for()
+        for name, values in page.evaluate("n => sampleDailyRanges(n)", args.samples).items():
+            report(name + " open", values)
+        for name, button, span in zip(("month", "year"), buttons, (30, 365)):
+            button.click()
+            chart = page.locator('svg rect[fill="transparent"]')
+            chart.scroll_into_view_if_needed()
+            readings = [p for p in daily if p["d"] >= (date.today()-timedelta(days=span-1)).isoformat()]
+            result = chart.evaluate("(el, args) => sampleDailyReadings(el, args)", [readings, args.samples])
+            report(name + " daily hover", result)
     browser.close()
 for name, values in zip(("click through layout", "click through next frame callback"), zip(*timings)):
     report(name, values)

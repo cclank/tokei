@@ -887,28 +887,46 @@ struct QuotaHistoryView: View {
 private struct QuotaDailyChart: View {
     let points: [QuotaDailyPoint]
 
-    @State private var hover: QuotaDailyPoint?
-
     private struct Bar: Identifiable {
-        var id: String { "\(day.timeIntervalSince1970)-\(tool)" }
+        var id: String
         var day: Date
         var tool: String
         var tokens: Int
     }
 
-    private var bars: [Bar] {
-        points.flatMap { point -> [Bar] in
-            guard let day = Self.dayFormatter.date(from: point.d) else { return [] }
-            return [
-                Bar(day: day, tool: "Claude Code", tokens: point.c),
-                Bar(day: day, tool: "Codex", tokens: point.x),
-                Bar(day: day, tool: "Grok", tokens: point.g),
-            ]
-        }
+    private struct Series {
+        var bars: [Bar] = []
+        var pointsByDay: [Date: QuotaDailyPoint] = [:]
+        var strideDays = 1
     }
 
+    private var series: Series {
+        var result = Series()
+        result.bars.reserveCapacity(points.count * 3)
+        for point in points {
+            guard let day = Self.dayFormatter.date(from: point.d) else { continue }
+            let start = Calendar.current.startOfDay(for: day)
+            if result.pointsByDay[start] == nil { result.pointsByDay[start] = point }
+            for (tool, tokens) in [("Claude Code", point.c), ("Codex", point.x), ("Grok", point.g)] {
+                result.bars.append(Bar(id: "\(point.d)-\(tool)", day: day, tool: tool, tokens: tokens))
+            }
+        }
+        if let first = result.pointsByDay.keys.min(), let last = result.pointsByDay.keys.max(),
+           let distance = Calendar.current.dateComponents([.day], from: first, to: last).day {
+            result.strideDays = max(1, (distance + 9) / 9)
+        }
+        return result
+    }
+
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
     var body: some View {
-        Chart(bars) { bar in
+        let data = series
+        Chart(data.bars) { bar in
             BarMark(
                 x: .value(L("日期"), bar.day, unit: .day),
                 y: .value("Token", bar.tokens)
@@ -921,7 +939,7 @@ private struct QuotaDailyChart: View {
         )
         .chartLegend(position: .top, alignment: .trailing, spacing: 10)
         .chartXAxis {
-            AxisMarks(values: .stride(by: .day, count: axisStrideDays)) { _ in
+            AxisMarks(values: .stride(by: .day, count: data.strideDays)) { _ in
                 AxisGridLine().foregroundStyle(Color.white.opacity(0.06))
                 AxisValueLabel(format: .dateTime.month(.twoDigits).day(.twoDigits))
                     .font(.system(size: Theme.fontSize(8.5), design: .monospaced))
@@ -942,39 +960,41 @@ private struct QuotaDailyChart: View {
         }
         .frame(height: 235)
         .chartOverlay { proxy in
-            GeometryReader { geometry in
-                let plot = geometry[proxy.plotAreaFrame]
-                Rectangle()
-                    .fill(.clear)
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let location):
-                            guard plot.contains(location),
-                                  let date: Date = proxy.value(atX: location.x - plot.minX)
-                            else {
-                                hover = nil
-                                return
-                            }
-                            hover = nearestPoint(to: date)
-                        case .ended:
-                            hover = nil
-                        }
-                    }
-                if let hover {
-                    hoverBubble(hover, plot: plot)
-                }
-            }
+            DailyHoverOverlay(proxy: proxy, pointsByDay: data.pointsByDay)
         }
     }
+}
 
-    private var axisStrideDays: Int {
-        max(points.count / 8, 1)
-    }
+private struct DailyHoverOverlay: View {
+    let proxy: ChartProxy
+    let pointsByDay: [Date: QuotaDailyPoint]
+    @State private var selectedDay: Date?
 
-    private func nearestPoint(to date: Date) -> QuotaDailyPoint? {
-        let key = Self.dayFormatter.string(from: date)
-        return points.first { $0.d == key }
+    var body: some View {
+        GeometryReader { geometry in
+            let plot = geometry[proxy.plotAreaFrame]
+            Rectangle()
+                .fill(.clear)
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        guard plot.contains(location),
+                              let date: Date = proxy.value(atX: location.x - plot.minX)
+                        else {
+                            selectedDay = nil
+                            return
+                        }
+                        let day = Calendar.current.startOfDay(for: date)
+                        if selectedDay != day { selectedDay = day }
+                    case .ended:
+                        selectedDay = nil
+                    }
+                }
+            if let selectedDay, let point = pointsByDay[selectedDay] {
+                hoverBubble(point, plot: plot)
+            }
+        }
     }
 
     private func hoverBubble(_ point: QuotaDailyPoint, plot: CGRect) -> some View {
@@ -1020,11 +1040,6 @@ private struct QuotaDailyChart: View {
         }
     }
 
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
 }
 
 /// Owns hover state so pointer movement redraws only the chart, not the parent

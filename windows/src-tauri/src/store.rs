@@ -3,8 +3,7 @@
 //! - `config.json`：采集脚本读的开关（额度查询、同步目录等），按键合并写入，不整份覆盖，
 //!   和 Mac 版 SyncManager.setConfigValue 一样。
 //! - 其他文件（额度曲线的历史等）：只允许读写 `~/.tokei` 下的单层文件名，防止前端拼出别的路径。
-//! - Key：由系统密钥库保存。OpenCode Go 在各平台通过 stdin 传给采集器，
-//!   Linux 从已解锁的条目读取，其他 Provider 也通过 stdin 传递。
+//! - Key：由系统密钥库保存。Linux 仅从已解锁的条目读取，通过 stdin 传给采集器。
 
 use std::fs;
 use std::io::Write;
@@ -14,7 +13,6 @@ use std::sync::Mutex;
 use serde_json::{Map, Value};
 
 const KEYRING_SERVICE: &str = "com.tokei.windows.provider-api-key";
-pub(crate) const OPENCODE_GO_KEY: &str = "TOKEI_OPENCODE_GO_API_KEY";
 
 /// 命令在各自线程里跑，两次按键合并同时读改写会丢掉一边（Mac 版用 config.lock 串行）。
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -24,7 +22,6 @@ pub(crate) const SECRETS: &[(&str, &str)] = &[
     ("sub2api", "SUB2API_API_KEY"),
     ("zai", "Z_AI_API_KEY"),
     ("minimax", "TOKEI_MINIMAX_API_KEY"),
-    ("opencode_go", OPENCODE_GO_KEY),
 ];
 
 pub fn tokei_dir() -> Result<PathBuf, String> {
@@ -235,10 +232,7 @@ pub(crate) fn collector_credentials(args: &[String]) -> CollectorCredentials {
         let opencode_go_enabled = go_live_json && opencode_go_enabled(&config);
         let enabled = SECRETS
             .iter()
-            .filter(|(provider, name)| {
-                if *name == OPENCODE_GO_KEY {
-                    return opencode_go_enabled;
-                }
+            .filter(|(provider, _)| {
                 let env = format!("TOKEI_{}_QUOTA", provider.to_ascii_uppercase());
                 match std::env::var(env).as_deref() {
                     Ok("0") => false,
@@ -249,26 +243,17 @@ pub(crate) fn collector_credentials(args: &[String]) -> CollectorCredentials {
             })
             .collect::<Vec<_>>();
         if enabled.is_empty() {
-            return CollectorCredentials::default();
+            return CollectorCredentials { opencode_go_enabled, ..Default::default() };
         }
         let service = linux_secret_service().ok();
         let keys = enabled
             .into_iter()
             .filter_map(|(provider, name)| {
-                let stored = service
+                let value = service
                     .as_ref()
-                    .ok_or(())
-                    .and_then(|service| linux_secret_value(service, provider));
-                let value = if *name == OPENCODE_GO_KEY {
-                    // The empty entry prevents automatic discovery when the vault cannot be read.
-                    stored.unwrap_or_else(|()| Some(String::new()))
-                } else {
-                    stored
-                        .ok()
-                        .flatten()
-                        .filter(|value| !value.is_empty())
-                        .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))
-                }?;
+                    .and_then(|service| linux_secret_value(service, provider).ok().flatten())
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
                 Some((name.to_string(), value))
             })
             .collect();
@@ -280,18 +265,11 @@ pub(crate) fn collector_credentials(args: &[String]) -> CollectorCredentials {
             go_live_json && read_config().is_ok_and(|config| opencode_go_enabled(&config));
         let keys = SECRETS
             .iter()
-            .filter(|(_, name)| *name != OPENCODE_GO_KEY || opencode_go_enabled)
             .filter_map(|(provider, name)| {
-                let stored = keyring::Entry::new(KEYRING_SERVICE, provider)
-                    .and_then(|entry| entry.get_password());
-                let value = if *name == OPENCODE_GO_KEY {
-                    match stored {
-                        Err(keyring::Error::NoEntry) => None,
-                        result => Some(result.unwrap_or_default()),
-                    }
-                } else {
-                    stored.ok().filter(|value| !value.is_empty())
-                }?;
+                let value = keyring::Entry::new(KEYRING_SERVICE, provider)
+                    .and_then(|entry| entry.get_password())
+                    .ok()
+                    .filter(|value| !value.is_empty())?;
                 Some((name.to_string(), value))
             })
             .collect();
@@ -346,23 +324,27 @@ mod linux_tests {
             Value::Bool(true),
         )]))
         .unwrap();
-        let absent = collector_credentials(&refresh);
-        assert!(absent.opencode_go_enabled);
-        assert_eq!(absent.keys, vec![sub2api.clone()]);
-        set_secret("opencode_go".into(), "synthetic-opencode-key".into()).unwrap();
         let enabled = collector_credentials(&refresh);
         assert!(enabled.opencode_go_enabled);
-        assert_eq!(
-            enabled.keys,
-            vec![
-                sub2api,
-                (OPENCODE_GO_KEY.into(), "synthetic-opencode-key".into()),
-            ]
-        );
+        assert_eq!(enabled.keys, vec![sub2api]);
+        assert!(check_provider("opencode_go").is_err());
+        update_tokei_config(Map::from_iter([(
+            "sub2api_quota_enabled".into(),
+            Value::Bool(false),
+        )]))
+        .unwrap();
+        let go_only = collector_credentials(&refresh);
+        assert!(go_only.opencode_go_enabled);
+        assert!(go_only.keys.is_empty());
         let local = collector_credentials(&["--json".into(), "--local-only".into()]);
         assert!(!local.opencode_go_enabled);
         assert!(local.keys.is_empty());
 
+        update_tokei_config(Map::from_iter([(
+            "sub2api_quota_enabled".into(),
+            Value::Bool(true),
+        )]))
+        .unwrap();
         let service = linux_secret_service().unwrap();
         let collection = service.get_default_collection().unwrap();
         collection.lock().unwrap();
@@ -371,7 +353,7 @@ mod linux_tests {
         assert_eq!(items.locked.len(), 1);
         let locked = collector_credentials(&refresh);
         assert!(locked.opencode_go_enabled);
-        assert_eq!(locked.keys, vec![(OPENCODE_GO_KEY.to_owned(), String::new())]);
+        assert!(locked.keys.is_empty());
         assert!(collection.is_locked().unwrap());
     }
 }

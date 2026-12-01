@@ -7,7 +7,6 @@ enum ProviderSecret: String {
     case sub2api
     case zai
     case minimax
-    case openCodeGo = "opencode_go"
 }
 
 enum ProviderCredentialStore {
@@ -18,8 +17,6 @@ enum ProviderCredentialStore {
     private static let testKeychainURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("tokei-provider-" + UUID().uuidString + ".keychain-db")
     static let providerConfigURL = testKeychainURL.deletingPathExtension().appendingPathExtension("json")
-    static var simulateLockedOpenCodeGoKeychain = false
-    static var simulateLockedSystemKeychain = false
     private static let testKeychain: SecKeychain = {
         let password = Data("tokei-provider-test".utf8)
         var keychain: SecKeychain?
@@ -50,11 +47,11 @@ enum ProviderCredentialStore {
 #endif
     private static let interactionLock = NSLock()
     private static let clearedMarker = "__TOKEI_PROVIDER_CLEARED_V1__"
-    static let openCodeGoEnvironmentKey = "TOKEI_OPENCODE_GO_API_KEY"
+    private static let openCodeGoProvider = "opencode_go"
 
 #if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
     static func purgeTestItems() {
-        for provider in [ProviderSecret.sub2api, .zai, .minimax, .openCodeGo] {
+        for provider in [ProviderSecret.sub2api, .zai, .minimax] {
             var query = baseQuery(for: provider, service: service)
             applyNoUI(to: &query)
             _ = withoutKeychainUI { SecItemDelete(query as CFDictionary) }
@@ -68,13 +65,6 @@ enum ProviderCredentialStore {
     }
 
 #endif
-
-    private enum TokenLookup {
-        case missing
-        case cleared
-        case unavailable
-        case value(String)
-    }
 
     static func runIfRequested() -> Bool {
         if CommandLine.arguments.contains("--zed-authorize") {
@@ -91,82 +81,23 @@ enum ProviderCredentialStore {
     }
 
     static func token(for provider: ProviderSecret) -> String? {
-        switch tokenLookup(for: provider, service: service) {
-        case .value(let value): return value
-        case .cleared, .missing, .unavailable: return nil
-        }
-    }
-
-    private static func tokenLookup(
-        for provider: ProviderSecret,
-        service: String
-    ) -> TokenLookup {
         var query = baseQuery(for: provider, service: service)
-        if provider == .openCodeGo {
-            guard let keychains = openCodeGoSearchList() else { return .unavailable }
-            query[kSecMatchSearchList as String] = keychains
-        }
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         applyNoUI(to: &query)
         var result: AnyObject?
         let status = withoutKeychainUI { SecItemCopyMatching(query as CFDictionary, &result) }
-        if status == errSecItemNotFound { return .missing }
         guard status == errSecSuccess,
               let data = result as? Data,
-              let rawValue = String(data: data, encoding: .utf8) else { return .unavailable }
-        if rawValue == clearedMarker { return .cleared }
+              let rawValue = String(data: data, encoding: .utf8),
+              rawValue != clearedMarker else { return nil }
         let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard
-              !value.isEmpty else { return .cleared }
-        return .value(value)
-    }
-
-    private static func openCodeGoSearchList() -> [SecKeychain]? {
-        var keychains: [SecKeychain]
-        var defaultKeychain: SecKeychain?
-        var systemKeychain: SecKeychain?
-#if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
-        if simulateLockedOpenCodeGoKeychain { return nil }
-        keychains = [testKeychain]
-        defaultKeychain = testKeychain
-        if simulateLockedSystemKeychain {
-            guard SecKeychainCopyDomainDefault(.system, &systemKeychain) == errSecSuccess,
-                  let systemKeychain else { return nil }
-            keychains.append(systemKeychain)
-        }
-#else
-        var searchList: CFArray?
-        guard SecKeychainCopySearchList(&searchList) == errSecSuccess,
-              let searchKeychains = searchList as? [SecKeychain] else { return nil }
-        keychains = searchKeychains
-        if SecKeychainCopyDefault(&defaultKeychain) == errSecSuccess {
-            _ = SecKeychainCopyDomainDefault(.system, &systemKeychain)
-        }
-#endif
-        // Go keys are added to the default store. Exclude the system store
-        // when it is unrelated, both from the lock check and the actual query.
-        if let systemKeychain, let defaultKeychain, !CFEqual(systemKeychain, defaultKeychain) {
-            keychains.removeAll { CFEqual($0, systemKeychain) }
-        }
-        guard !keychains.isEmpty else { return nil }
-        let unlocked = keychains.allSatisfy { keychain in
-#if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
-            if let systemKeychain, CFEqual(systemKeychain, keychain) { return false }
-#endif
-            var status: SecKeychainStatus = 0
-            return SecKeychainGetStatus(keychain, &status) == errSecSuccess &&
-                (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0
-        }
-        return unlocked ? keychains : nil
+        return value.isEmpty ? nil : value
     }
 
     @discardableResult
     static func setToken(_ token: String, for provider: ProviderSecret) -> Bool {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if provider == .openCodeGo, !value.isEmpty, openCodeGoCredentialPayload(value) == nil {
-            return false
-        }
         if value.isEmpty {
             let currentStatus = writeTokenData(
                 Data(clearedMarker.utf8),
@@ -177,14 +108,6 @@ enum ProviderCredentialStore {
         return writeTokenData(
             Data(value.utf8), for: provider, service: service, createIfMissing: true
         ) == errSecSuccess
-    }
-
-    static func openCodeGoCredentialPayload(_ token: String) -> Data? {
-        // Keep the entire JSON message within one atomic pipe write.
-        guard token.utf8.count <= Int(PIPE_BUF),
-              let data = try? JSONEncoder().encode([openCodeGoEnvironmentKey: token]),
-              data.count <= Int(PIPE_BUF) else { return nil }
-        return data
     }
 
     private static func writeTokenData(
@@ -207,7 +130,7 @@ enum ProviderCredentialStore {
         return SecItemAdd(item as CFDictionary, nil)
     }
 
-    static func environmentOverrides(includeOpenCodeGo: Bool = true) -> [String: String] {
+    static func environmentOverrides() -> [String: String] {
         var result: [String: String] = [:]
         if providerQuotaEnabled("sub2api"), let token = token(for: .sub2api) {
             result["SUB2API_API_KEY"] = token
@@ -218,13 +141,6 @@ enum ProviderCredentialStore {
         if providerQuotaEnabled("minimax"), let token = token(for: .minimax) {
             result["TOKEI_MINIMAX_API_KEY"] = token
         }
-        if includeOpenCodeGo, openCodeGoQuotaEnabled {
-            switch tokenLookup(for: .openCodeGo, service: service) {
-            case .value(let token): result[openCodeGoEnvironmentKey] = token
-            case .unavailable: result[openCodeGoEnvironmentKey] = ""
-            case .cleared, .missing: break
-            }
-        }
         if providerQuotaEnabled("zed"), let credentials = zedCredentials() {
             result["TOKEI_ZED_USER_ID"] = credentials.userID
             result["TOKEI_ZED_ACCESS_TOKEN"] = credentials.accessToken
@@ -233,7 +149,7 @@ enum ProviderCredentialStore {
     }
 
     static var openCodeGoQuotaEnabled: Bool {
-        providerQuotaEnabled(ProviderSecret.openCodeGo.rawValue)
+        providerQuotaEnabled(openCodeGoProvider)
     }
 
     private static func baseQuery(
@@ -259,7 +175,7 @@ enum ProviderCredentialStore {
     }
 
     private static func providerQuotaEnabled(_ provider: String) -> Bool {
-        let openCodeGo = provider == ProviderSecret.openCodeGo.rawValue
+        let openCodeGo = provider == openCodeGoProvider
         if !openCodeGo {
             let envKey = "TOKEI_\(provider.uppercased())_QUOTA"
             if ProcessInfo.processInfo.environment[envKey] == "1" { return true }

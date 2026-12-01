@@ -44,30 +44,18 @@ struct ProviderCredentialStoreCheck {
                        "deleted item is still readable for " + provider.rawValue)
         }
 
-        try expect(ProviderCredentialStore.setToken(first, for: .openCodeGo), "Go key save failed")
         setenv("TOKEI_OPENCODE_GO_QUOTA", "1", 1)
         let config = ProviderCredentialStore.providerConfigURL
-        for setting in ["{}", #"{"opencode_go_quota_enabled":false}"#, #"{"opencode_go_quota_enabled":1}"#] {
+        for (setting, expected) in [
+            ("{}", false), (#"{"opencode_go_quota_enabled":false}"#, false),
+            (#"{"opencode_go_quota_enabled":1}"#, false), (#"{"opencode_go_quota_enabled":true}"#, true),
+        ] {
             try Data(setting.utf8).write(to: config, options: .atomic)
+            try expect(ProviderCredentialStore.openCodeGoQuotaEnabled == expected,
+                       "Go lookup requires explicit consent in the app config")
             try expect(ProviderCredentialStore.environmentOverrides().isEmpty,
-                       "Go key must require explicit consent in the app config")
+                       "Go lookup should not export an override")
         }
-        try Data(#"{"opencode_go_quota_enabled":true}"#.utf8).write(to: config, options: .atomic)
-        try expect(ProviderCredentialStore.environmentOverrides()[ProviderCredentialStore.openCodeGoEnvironmentKey] == first,
-                   "Go key must be available after explicit consent")
-        ProviderCredentialStore.simulateLockedSystemKeychain = true
-        try expect(ProviderCredentialStore.environmentOverrides()[ProviderCredentialStore.openCodeGoEnvironmentKey] == first,
-                   "an unrelated locked system keychain must not block the saved Go key")
-        try expect(ProviderCredentialStore.environmentOverrides(includeOpenCodeGo: false).isEmpty,
-                   "non-quota commands must omit the Go key")
-        try expect(ProviderCredentialStore.setToken("", for: .openCodeGo), "Go key clear failed")
-        try expect(ProviderCredentialStore.environmentOverrides().isEmpty,
-                   "clearing the override allows OpenCode credential discovery")
-        ProviderCredentialStore.simulateLockedSystemKeychain = false
-        try expect(ProviderCredentialStore.setToken(first, for: .openCodeGo), "Go key restore failed")
-        ProviderCredentialStore.simulateLockedOpenCodeGoKeychain = true
-        try expect(ProviderCredentialStore.environmentOverrides()[ProviderCredentialStore.openCodeGoEnvironmentKey] == "",
-                   "a locked Go override must stop the collector from switching accounts")
 
         print("provider credential keychain checks passed")
     }

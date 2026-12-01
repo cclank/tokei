@@ -1032,9 +1032,9 @@ struct PanelView: View {
     private func openCodeGoQuotaMessage(_ status: String?) -> String {
         switch status {
         case "missing_key":
-            return L("未找到 OpenCode Go 密钥。请在 OpenCode 中配置，或在「隐私与额度」中填写。")
+            return L("请打开已登录的 OpenCode。")
         case "invalid_key":
-            return L("OpenCode Go 密钥验证失败。请检查或更换密钥。")
+            return L("OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。")
         case "no_subscription":
             return L("此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。")
         default:
@@ -3068,10 +3068,7 @@ struct PanelView: View {
     @State private var miniMaxKey = ""
     @State private var miniMaxKeyStored = false
     @State private var providerSettingsResult = ""
-    @State private var openCodeGoManualKeyExpanded = false
-    @State private var openCodeGoKey = ""
-    @State private var openCodeGoKeyStored = false
-    @State private var openCodeGoSettingsResult = ""
+    @State private var openCodeGoSettingsError = ""
     @State private var grokBotAuthorizing = false
     @State private var grokBotAuthorizationResult = ""
     @State private var zedAuthorizing = false
@@ -3780,88 +3777,24 @@ struct PanelView: View {
         settingsToggleRow(L("OpenCode Go / Go Plus 额度查询"), isOn: Binding(
             get: { openCodeGoQuotaEnabled }, set: setOpenCodeGoQuotaEnabled
         ))
-        Text(L("开启后默认使用 OpenCode 已配置的 Go 密钥查询官方额度。"))
+        Text(L("开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。"))
             .font(.system(size: Theme.fontSize(8.5)))
             .foregroundStyle(Theme.tTertiary)
             .fixedSize(horizontal: false, vertical: true)
-        if openCodeGoQuotaEnabled {
-            DisclosureGroup(isExpanded: $openCodeGoManualKeyExpanded) {
-                if openCodeGoManualKeyExpanded {
-                    openCodeGoManualKeySettings
-                }
-            } label: {
-                Text(L("手动指定密钥（可选）"))
-                    .font(.system(size: Theme.fontSize(10), weight: .medium))
-                    .foregroundStyle(Theme.tSecondary)
-            }
-        }
-        if !openCodeGoSettingsResult.isEmpty {
-            Text(openCodeGoSettingsResult)
+        if !openCodeGoSettingsError.isEmpty {
+            Text(openCodeGoSettingsError)
                 .font(.system(size: Theme.fontSize(8.5)))
                 .foregroundStyle(Theme.tSecondary)
         }
     }
 
-    private var openCodeGoManualKeySettings: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(L("手动密钥优先使用，保存在系统凭据库。清除后恢复自动读取。"))
-                .font(.system(size: Theme.fontSize(8.5)))
-                .foregroundStyle(Theme.tTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-            providerSettingsField(
-                label: "API Key",
-                placeholder: openCodeGoKeyStored ? L("已保存，留空不修改") : L("手动填写（可选）"),
-                text: $openCodeGoKey,
-                secure: true
-            )
-            HStack(spacing: 8) {
-                settingsActionButton(icon: "checkmark.circle", title: L("保存密钥")) {
-                    saveOpenCodeGoKey(openCodeGoKey)
-                }
-                .disabled(openCodeGoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if openCodeGoKeyStored {
-                    settingsActionButton(icon: "trash", title: L("清除密钥")) {
-                        saveOpenCodeGoKey("")
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-        }
-        .onAppear {
-            guard !Shot.isOffline else { return }
-            openCodeGoKeyStored = ProviderCredentialStore.token(for: .openCodeGo) != nil
-        }
-        .onDisappear {
-            openCodeGoKey = ""
-            openCodeGoSettingsResult = ""
-        }
-    }
-
     private func setOpenCodeGoQuotaEnabled(_ enabled: Bool) {
         guard SyncManager.setProviderQuotaEnabled("opencode_go", enabled: enabled) else {
-            openCodeGoSettingsResult = L("保存失败")
+            openCodeGoSettingsError = L("保存失败")
             return
         }
         openCodeGoQuotaEnabled = enabled
-        if !enabled { openCodeGoManualKeyExpanded = false }
-        openCodeGoSettingsResult = ""
-        store.refresh()
-    }
-
-    private func saveOpenCodeGoKey(_ input: String) {
-        let token = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clearing = token.isEmpty
-        if !clearing, ProviderCredentialStore.openCodeGoCredentialPayload(token) == nil {
-            openCodeGoSettingsResult = L("OpenCode Go 密钥过长。")
-            return
-        }
-        guard ProviderCredentialStore.setToken(token, for: .openCodeGo) else {
-            openCodeGoSettingsResult = clearing ? L("清除失败") : L("保存失败")
-            return
-        }
-        openCodeGoKey = ""
-        openCodeGoKeyStored = !clearing
-        openCodeGoSettingsResult = clearing ? L("已清除") : L("已保存")
+        openCodeGoSettingsError = ""
         store.refresh()
     }
 

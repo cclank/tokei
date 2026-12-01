@@ -4,17 +4,11 @@
 /* OpenCode Go quota */
 "OpenCode Go / Go Plus 额度" = "OpenCode Go / Go Plus quota";
 "OpenCode Go / Go Plus 额度查询" = "OpenCode Go / Go Plus quota lookup";
-"开启后默认使用 OpenCode 已配置的 Go 密钥查询官方额度。" = "When enabled, Tokei checks official quotas using your configured OpenCode Go key by default.";
-"手动指定密钥（可选）" = "Specify a key (optional)";
-"手动密钥优先使用，保存在系统凭据库。清除后恢复自动读取。" = "A manual key takes priority and is stored in your system credential store. Clear it to return to automatic lookup.";
-"手动填写（可选）" = "Enter a key (optional)";
-"保存密钥" = "Save key";
-"清除密钥" = "Clear key";
-"未找到 OpenCode Go 密钥。请在 OpenCode 中配置，或在「隐私与额度」中填写。" = "No OpenCode Go key found. Set one in OpenCode or enter it in Privacy & Quota.";
-"OpenCode Go 密钥验证失败。请检查或更换密钥。" = "The OpenCode Go key could not be verified. Check or replace it.";
+"开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。" = "When enabled, Tokei checks quota using your OpenCode session or an existing Go key configured in OpenCode.";
+"请打开已登录的 OpenCode。" = "Open OpenCode and make sure you are signed in.";
+"OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。" = "OpenCode Go key verification failed. Check the Go key configured in OpenCode.";
 "此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "This key cannot query OpenCode Go quota. Check the key permissions and the status of your Go or Go Plus subscription.";
 "暂时无法查询 OpenCode Go 额度。" = "OpenCode Go quota is temporarily unavailable.";
-"OpenCode Go 密钥过长。" = "The OpenCode Go key is too long.";
 "重置于 %@" = "Resets %@";
 
 " · %@ 台设备已合并" = " · %@ devices merged";

@@ -70,20 +70,116 @@ class ProviderQuotaTests(unittest.TestCase):
     def test_opencode_go_credentials_require_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), \
              mock.patch.object(USAGE, "_opencode_go_key") as key, \
+             mock.patch.object(USAGE, "_scan_opencode_go_console_quota", return_value=None) as console, \
              mock.patch.object(USAGE, "_opencode_go_usage_request") as request:
             self.isolate_cache(Path(tmp))
             config = Path(tmp, "config.json")
             config.write_text('{"opencode_go_quota_enabled":"false"}', encoding="utf-8")
             self.assertEqual(USAGE.scan_opencode_go_quota(), {})
             key.assert_not_called()
+            console.assert_not_called()
             config.write_text('{"opencode_go_quota_enabled":true}', encoding="utf-8")
             key.return_value = None
             self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "missing_key")
             key.return_value = "fixture-key\r\nInvalid header"
             self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "invalid_key")
+            console.assert_called_once_with()
             request.assert_not_called()
 
-    def test_opencode_go_uses_only_the_active_local_go_key_or_manual_override(self):
+    def test_opencode_go_reuses_running_service_for_the_active_official_workspace(self):
+        password = "local-service-fixture"
+        workspace = "workspace-fixture"
+        info = {"version": "2.4.3", "pid": 1234}
+        reset = int(datetime.now().timestamp() + 3600)
+        meters = {
+            name: {"percent": used, "resetsAt": reset * 1000}
+            for name, used in (("rolling", 0), ("weekly", 31.5), ("monthly", 100))
+        }
+        requests = []
+        paths = ("/api/info", "/api/experimental/usage/limits")
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("Authorization")))
+                payload = info if self.path == paths[0] else {"data": {
+                    "workspace": {"id": workspace}, "go": meters,
+                    "budgets": [{"name": "budget-fixture"}],
+                }}
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+            def log_message(self, _format, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+                "TOKEI_OPENCODE_GO_QUOTA": "1", "XDG_STATE_HOME": tmp,
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "TOKEI_OPENCODE_GO_API_KEY": "retired-fixture", "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE": "1",
+        }, clear=True), mock.patch.object(USAGE, "_opencode_db_paths", return_value=[str(Path(tmp, "opencode.db"))]), \
+             mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {"TOKEI_OPENCODE_GO_API_KEY": ""}), \
+             mock.patch.object(USAGE, "_opencode_go_usage_request") as key_request:
+            self.isolate_cache(Path(tmp))
+            registration = Path(tmp, "opencode", "service.json")
+            registration.parent.mkdir()
+            service = {**info, "id": "service-fixture", "password": password,
+                       "url": f"http://localhost:{server.server_port}"}
+
+            def write_registration():
+                registration.write_text(json.dumps(service), encoding="utf-8")
+                registration.chmod(0o600)
+
+            credential = {"type": "oauth", "access": "oauth-fixture",
+                          "metadata": {"orgID": workspace, "server": "https://opencode.ai/console"}}
+            with closing(sqlite3.connect(Path(tmp, "opencode.db"))) as db:
+                db.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, value TEXT, "
+                           "active INTEGER, time_created INTEGER, time_updated INTEGER)")
+                db.execute("INSERT INTO credential VALUES (?, 'opencode', ?, 1, 1, 1)",
+                           ("account-fixture", json.dumps(credential)))
+                db.commit()
+                write_registration()
+                quota = USAGE.scan_opencode_go_quota()
+                self.assertTrue(quota["available"])
+                self.assertEqual([w["id"] for w in quota["windows"]], [
+                    "opencode-go-5h", "opencode-go-weekly", "opencode-go-monthly"])
+                self.assertEqual([w["used_pct"] for w in quota["windows"]], [0, 31.5, 100])
+                self.assertEqual([w["reset"] for w in quota["windows"]], [reset] * 3)
+                self.assertEqual(USAGE.scan_opencode_go_quota(), quota)
+                expected_auth = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode()
+                self.assertEqual(requests, [(path, expected_auth) for path in paths])
+                cache = Path(USAGE.PROVIDER_QUOTA_CACHE).read_text(encoding="utf-8")
+                for private in (password, expected_auth, workspace, "oauth-fixture", "budget-fixture"):
+                    self.assertNotIn(private, cache)
+
+                credential["metadata"]["server"] = "https://other.example/console"
+                db.execute("UPDATE credential SET value = ?", (json.dumps(credential),))
+                db.commit()
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "missing_key")
+                self.assertEqual(len(requests), 2)
+
+                credential["metadata"] = {"orgID": "other-workspace", "server": "https://opencode.ai/console"}
+                db.execute("UPDATE credential SET value = ?", (json.dumps(credential),))
+                db.commit()
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+                self.assertEqual(len(requests), 4)
+                service.update(id="stale-service", pid=4321)
+                write_registration()
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
+                self.assertEqual(requests[4:], [(paths[0], expected_auth)])
+
+                service["url"] = "http://other.example:8080"
+                write_registration()
+                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "missing_key")
+                self.assertEqual(len(requests), 5)
+                key_request.assert_not_called()
+
+    def test_opencode_go_uses_the_active_local_go_key_or_opencode_environment(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), \
              mock.patch.object(USAGE, "_opencode_data_dirs", return_value=[tmp]), \
              mock.patch.object(USAGE, "_opencode_db_paths", return_value=[]), \
@@ -109,12 +205,11 @@ class ProviderQuotaTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"OPENCODE_DB": db.name}):
                 self.assertEqual(USAGE._opencode_go_key(), "active-fixture")
                 self.assertEqual(db.read_bytes(), original_db)
-                with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {
-                        "TOKEI_OPENCODE_GO_API_KEY": "manual-fixture"}):
-                    self.assertEqual(USAGE._opencode_go_key(), "manual-fixture")
                 with closing(sqlite3.connect(db)) as connection, connection:
                     connection.execute("DELETE FROM credential WHERE integration_id = 'opencode-go'")
                 self.assertFalse(USAGE._opencode_go_key())
+                with mock.patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "opencode-fixture"}):
+                    self.assertEqual(USAGE._opencode_go_key(), "opencode-fixture")
 
     def test_opencode_go_uses_official_used_percent_and_reset(self):
         payload = {"usage": {
@@ -138,20 +233,6 @@ class ProviderQuotaTests(unittest.TestCase):
         payload["usage"]["weekly"]["resetsAt"] = "not a timestamp"
         self.assertEqual(len(USAGE._normalize_opencode_go_quota(payload, 123)["windows"]), 1)
         self.assertFalse(USAGE._normalize_opencode_go_quota({"usage": []}, 123)["available"])
-
-    def test_opencode_go_unavailable_override_does_not_fall_back(self):
-        name = "TOKEI_OPENCODE_GO_API_KEY"
-        with mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_QUOTA": "1",
-                                        "OPENCODE_API_KEY": "different-fixture"}, clear=True), \
-             mock.patch.object(USAGE, "_opencode_go_local_key") as local_key, \
-             mock.patch.object(USAGE, "_opencode_go_usage_request") as request:
-            with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {name: ""}):
-                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
-            with mock.patch.object(USAGE, "_PIPED_PROVIDER_KEYS", {}), \
-                 mock.patch.dict(os.environ, {"TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE": "1"}):
-                self.assertEqual(USAGE.scan_opencode_go_quota()["status"], "unavailable")
-            local_key.assert_not_called()
-            request.assert_not_called()
 
     def test_opencode_go_locked_database_does_not_read_older_credentials(self):
         with tempfile.TemporaryDirectory() as tmp, \

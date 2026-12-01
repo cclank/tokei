@@ -381,6 +381,51 @@ class LogAndDatabasePerfTests(unittest.TestCase):
         timing = USAGE._opencode_step_timing(connection, {"message", "part"})
         self.assertEqual(timing["m1"], [(4.0, 2.0, 400), (2.0, 2.5, 200)])
 
+    def test_opencode_v2_uses_the_stream_end_without_counting_migrated_steps_twice(self):
+        import sqlite3
+        from contextlib import closing
+
+        start = int(datetime.now().timestamp() * 1000)
+        v2 = {
+            "model": {"id": "gpt-5.5", "providerID": "openai"},
+            "tokens": {"output": 300, "reasoning": 100},
+            "time": {"created": start, "firstToken": start + 1200,
+                     "streamed": start + 5200, "completed": start + 95200},
+        }
+        partial = {**v2, "time": {"created": start, "firstToken": start + 1200}}
+        failed = {**v2, "error": {"type": "provider"}}
+        legacy = {"role": "assistant", "modelID": "gpt-5.5",
+                  "time": {"created": start}, "tokens": {"output": 999}}
+        legacy_parts = [
+            (start, {"type": "step-start"}),
+            (start + 1300, {"type": "text", "time": {"start": start + 1300}}),
+            (start + 3300, {"type": "step-finish", "tokens": {"output": 999}}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "opencode.db")
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.executescript("""
+                    CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+                    CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                    CREATE TABLE part (message_id TEXT, time_created INTEGER, data TEXT);
+                """)
+                connection.executemany(
+                    "INSERT INTO session_message VALUES (?, 's', 'assistant', ?, ?)",
+                    [(name, start, json.dumps(record)) for name, record in
+                     (("m", v2), ("partial", partial), ("failed", failed))])
+                connection.execute("INSERT INTO message VALUES ('m', 's', ?, ?)",
+                                   (start, json.dumps(legacy)))
+                connection.executemany("INSERT INTO part VALUES ('m', ?, ?)",
+                                       [(at, json.dumps(data)) for at, data in legacy_parts])
+            days, ids = USAGE._scan_opencode_database(str(path))
+        self.assertEqual(ids, ["failed", "m", "partial"])
+        day = next(iter(days.values()))
+        self.assertEqual(day["out"], 900)
+        perf = USAGE._perf_summary(day["perf"])
+        self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (1, 400, 4.0, 100.0))
+        self.assertEqual(round(perf["ttft"], 1), 1.2)
+        self.assertEqual(next(iter(perf["models"].values()))["n"], 1)
+
 
 class PerfStatMergeSwiftTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")

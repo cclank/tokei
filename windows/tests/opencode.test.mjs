@@ -63,6 +63,16 @@ test("OpenCode shows used percentages and reset times below local usage or on th
   }
 });
 
+test("OpenCode shows each throughput metric once beside quota", () => {
+  const ranges = { today: { ...localRanges.today, perf: { n: 1, tps: 100, ttft: 1.2 } } };
+  const html = render(context({ ranges, quota }));
+  assert.equal(html.match(/>平均输出速度</g)?.length, 1);
+  assert.equal(html.match(/>TTFT 中位数</g)?.length, 1);
+  assert.match(html, /100 tok\/s/);
+  assert.match(html, /1\.2s/);
+  assert.match(html, /OpenCode Go \/ Go Plus 额度/);
+});
+
 test("OpenCode keeps stale readings for current windows and hides pre-reset percentages", () => {
   const windows = [{ ...quota.windows[0], reset: now - 30 }, ...quota.windows.slice(1)];
   for (const stale of [false, true]) {
@@ -76,7 +86,7 @@ test("OpenCode keeps stale readings for current windows and hides pre-reset perc
 
 test("OpenCode quota failures show a status even when there are no local sessions", () => {
   const messages = {
-    missing_key: /未找到 OpenCode Go 密钥/,
+    missing_key: /请打开已登录的 OpenCode/,
     invalid_key: /OpenCode Go 密钥验证失败/,
     no_subscription: /请检查密钥权限和 Go 或 Go Plus 订阅状态/,
     unavailable: /暂时无法查询 OpenCode Go 额度/,

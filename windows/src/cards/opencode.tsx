@@ -28,8 +28,8 @@ function openCodeQuota({ usage, pref }: CardContext): OpenCodeQuota | undefined 
 
 function quotaIssue(status?: QuotaStatus): string {
   switch (status) {
-    case "missing_key": return L("未找到 OpenCode Go 密钥。请在 OpenCode 中配置，或在「隐私与额度」中填写。");
-    case "invalid_key": return L("OpenCode Go 密钥验证失败。请检查或更换密钥。");
+    case "missing_key": return L("请打开已登录的 OpenCode。");
+    case "invalid_key": return L("OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。");
     case "no_subscription": return L("此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。");
     default: return L("暂时无法查询 OpenCode Go 额度。");
   }

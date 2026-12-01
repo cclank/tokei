@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=24
+# TOKEI_COLLECTOR_REVISION=26
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -13,7 +13,7 @@
 # 不读取或解密账号凭据 (config qwenwork_quota_enabled 或 TOKEI_QWENWORK_QUOTA=1)。
 # Cursor / Zed / Sub2API / z.ai 额度默认关闭；开启卡片后才复用本机登录态或 Keychain
 # API Key 查询对应官方/自托管接口。Antigravity 额度只探测已运行的 127.0.0.1 服务。
-# OpenCode Go 额度默认关闭；开启后仅用 Go API Key 查询 OpenCode 官方额度接口。
+# OpenCode Go 额度默认关闭；开启后复用本机 OpenCode 服务或 Go API Key 查询官方额度。
 # 价格目录与 OpenAI 官方公开价格默认在后台每天核对；不上传本地模型、日志或凭据。
 #   Claude Code: ~/.claude/projects/<proj>/<session>.jsonl  (assistant 行 message.usage,增量)
 #   Codex:       ~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst] (token_count 事件,含额度;
@@ -75,14 +75,12 @@ def _linux_xdg_path(env_name, *parts):
 
 
 _PIPED_PROVIDER_KEYS = {}
-_PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY",
-                       "TOKEI_OPENCODE_GO_API_KEY")
+_PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY")
 
 
 def _read_provider_keys_from_stdin():
     host = os.environ.get("TOKEI_HOST")
-    supported_host = ((_IS_LINUX or _IS_WINDOWS) and host == "tauri") or (
-        sys.platform == "darwin" and host == "macos")
+    supported_host = _IS_LINUX and host == "tauri"
     if not supported_host or os.environ.pop("TOKEI_PROVIDER_KEYS_STDIN", None) != "1":
         return {}
     try:
@@ -10417,6 +10415,7 @@ def scan_minimax_quota():
 
 _OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 _OPENCODE_GO_MAX_RESPONSE_BYTES = 64 * 1024
+_OPENCODE_GO_CONSOLE_SERVERS = {"https://opencode.ai/console", "https://console.opencode.ai"}
 _OPENCODE_GO_METERS = (
     ("rolling", "opencode-go-5h", "5 小时", 5 * 60),
     ("weekly", "opencode-go-weekly", "周", 7 * 24 * 60),
@@ -10431,16 +10430,21 @@ def _opencode_go_account_key(value, key_type):
     return key.strip() if isinstance(key, str) and key.strip() else None
 
 
-def _opencode_go_local_key():
-    """Return None for a missing Go entry and an empty string for an unreadable one."""
-    data_dirs = _opencode_data_dirs()
+def _opencode_go_auth_db_path(data_dirs):
     db_override = os.environ.get("OPENCODE_DB")
     if db_override == ":memory:":
         return None
     if db_override:
-        db_path = _first_existing_file([os.path.join(data_dirs[0], db_override)])
-    else:
-        db_path = next(iter(_opencode_db_paths()), None)
+        return _first_existing_file([os.path.join(data_dirs[0], db_override)])
+    return next(iter(_opencode_db_paths()), None)
+
+
+def _opencode_go_local_key():
+    """Return None for a missing Go entry and an empty string for an unreadable one."""
+    data_dirs = _opencode_data_dirs()
+    if os.environ.get("OPENCODE_DB") == ":memory:":
+        return None
+    db_path = _opencode_go_auth_db_path(data_dirs)
     if db_path:
         from contextlib import closing
 
@@ -10475,19 +10479,144 @@ def _opencode_go_local_key():
 
 
 def _opencode_go_key():
-    name = "TOKEI_OPENCODE_GO_API_KEY"
-    if name in _PIPED_PROVIDER_KEYS or os.environ.get("TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE") == "1":
-        # An unreadable override or a failed pipe must not switch the account.
-        return _PIPED_PROVIDER_KEYS.get(name, "").strip()
-    override = os.environ.get(name, "").strip()
-    if override:
-        return override
     local_key = _opencode_go_local_key()
     if local_key is not None:
         return local_key
     # OpenCode's provider catalog also uses OPENCODE_API_KEY for opencode-go.
     return (os.environ.get("OPENCODE_GO_API_KEY", "").strip()
             or os.environ.get("OPENCODE_API_KEY", "").strip() or None)
+
+
+def _opencode_go_console_account():
+    """Read only account-selection metadata. OpenCode handles OAuth itself."""
+    from contextlib import closing
+
+    db = _opencode_go_auth_db_path(_opencode_data_dirs())
+    if not db:
+        return None
+    try:
+        with closing(sqlite3.connect(_sqlite_ro_uri(db), uri=True, timeout=0.1)) as connection:
+            row = connection.execute(
+                "SELECT id, json_extract(value, '$.type'),"
+                " json_extract(value, '$.metadata.server'), json_extract(value, '$.metadata.orgID')"
+                " FROM credential WHERE integration_id = 'opencode' AND active = 1"
+                " ORDER BY time_updated DESC, id DESC LIMIT 1"
+            ).fetchone()
+    except (OSError, sqlite3.Error):
+        return None
+    if row is None:
+        return None
+    account, kind, server, workspace = row
+    if not isinstance(account, str) or not account or kind not in ("oauth", "key") \
+            or not isinstance(workspace, str) or not workspace:
+        return None
+    if server is not None and (not isinstance(server, str)
+                               or server.rstrip("/") not in _OPENCODE_GO_CONSOLE_SERVERS):
+        return None
+    return account, workspace
+
+
+def _opencode_go_service():
+    """Read OpenCode's registration for an existing private loopback service."""
+    import stat
+    from urllib.parse import urlsplit
+
+    state_dir = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(state_dir):
+        state_dir = os.path.join(HOME, ".local", "state")
+    path = os.path.join(state_dir, "opencode", "service.json")
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                return None
+            data = file.read(16 * 1024 + 1)
+        if len(data) > 16 * 1024:
+            return None
+        service = json.loads(data)
+        if not isinstance(service, dict) or not isinstance(service.get("url"), str):
+            return None
+        address = urlsplit(service["url"])
+        port = address.port
+    except (OSError, ValueError, RecursionError):
+        return None
+    if address.scheme != "http" or address.hostname not in ("127.0.0.1", "::1", "localhost") \
+            or not port or address.path not in ("", "/") or address.username is not None \
+            or address.query or address.fragment:
+        return None
+    if type(service.get("pid")) is not int or service["pid"] <= 0:
+        return None
+    if not all(isinstance(service.get(name), str) and service[name]
+               for name in ("id", "version", "password")):
+        return None
+    host = "[::1]" if address.hostname == "::1" else "127.0.0.1"
+    service["url"] = f"http://{host}:{port}"
+    return service
+
+
+def _opencode_go_console_windows(payload, workspace):
+    data = payload.get("data") if isinstance(payload, dict) else None
+    active_workspace = data.get("workspace") if isinstance(data, dict) else None
+    if not isinstance(active_workspace, dict) or active_workspace.get("id") != workspace:
+        return []
+    meters = data.get("go")
+    windows = []
+    if isinstance(meters, dict):
+        for name, window_id, title, window_minutes in _OPENCODE_GO_METERS:
+            meter = meters.get(name)
+            if not isinstance(meter, dict):
+                continue
+            percent = meter.get("percent")
+            reset = meter.get("resetsAt")
+            if type(percent) in (int, float) and 0 <= percent <= 100 \
+                    and type(reset) in (int, float) and 1e12 <= reset < 253_402_300_800_000:
+                windows.append(_provider_window(window_id, title, percent, reset, window_minutes))
+    return windows
+
+
+def _scan_opencode_go_console_quota():
+    """Query the supported local API without launching OpenCode or reading its OAuth token."""
+    import base64
+
+    service = _opencode_go_service()
+    if service is None:
+        return None
+    account = _opencode_go_console_account()
+    if account is None:
+        return None
+    account_id, workspace = account
+    provider = "opencode_go"
+    now = int(datetime.now().timestamp())
+    marker = _provider_credential_marker(provider, "console", service["id"], account_id, workspace)
+    cached = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now)
+    if cached and all(window["reset"] > now for window in cached.get("windows", [])):
+        return cached
+
+    if not _provider_quota_recent_attempt_result(provider, marker, _PROVIDER_QUOTA_TTL, now_epoch=now):
+        url = service["url"]
+        # Match the already-running service before requesting account data.
+        try:
+            auth = base64.b64encode(f"opencode:{service['password']}".encode("utf-8")).decode("ascii")
+            headers = {"Authorization": "Basic " + auth}
+            info = _provider_json_request(url + "/api/info", headers=headers, timeout=0.5, max_bytes=16 * 1024)
+            if isinstance(info, dict) and info.get("pid") == service["pid"] and info.get("version") == service["version"]:
+                payload = _provider_json_request(
+                    url + "/api/experimental/usage/limits", headers=headers, timeout=4,
+                    max_bytes=_OPENCODE_GO_MAX_RESPONSE_BYTES)
+                windows = _opencode_go_console_windows(payload, workspace)
+                if windows:
+                    quota = {"available": True, "windows": windows, "source": provider, "updated": now}
+                    _save_provider_quota_cache(provider, marker, quota, fetched_at=now)
+                    return quota
+        except Exception:
+            pass
+        _save_provider_quota_attempt(provider, marker, attempted_at=now)
+
+    fallback = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_FALLBACK_TTL, now_epoch=now, stale=True)
+    return fallback or {"available": False, "status": "unavailable"}
 
 
 def _opencode_go_usage_request(key):
@@ -10557,7 +10686,7 @@ def scan_opencode_go_quota():
         return {}
     key = _opencode_go_key()
     if key is None:
-        return {"available": False, "status": "missing_key"}
+        return _scan_opencode_go_console_quota() or {"available": False, "status": "missing_key"}
     if key == "":
         return {"available": False, "status": "unavailable"}
     if not re.fullmatch(r"[\x21-\x7e]+", key):
@@ -14393,6 +14522,7 @@ def scan_deepseek_harness(bounds, cache):
 # 4：数据库里的每一步附上计时（首字延迟、生成时间）。
 # 6：TTFT 改存细分桶直方图，取中位数。
 _OPENCODE_COST_CACHE_VERSION = 6
+_OPENCODE_PERF_CACHE_VERSION = 1
 
 
 def _opencode_data_dirs():
@@ -14551,6 +14681,17 @@ def _opencode_step_timing(connection, tables):
     return timing
 
 
+def _opencode_stream_timing(message, generated_tokens):
+    """Use V2's provider stream timestamps, which end before tool settlement."""
+    clock = message.get("time")
+    if not isinstance(clock, dict) or message.get("error"):
+        return None
+    start, first, end = (clock.get(name) for name in ("created", "firstToken", "streamed"))
+    if all(type(value) in (int, float) for value in (start, first, end)) and 0 < start <= first < end:
+        return (end - first) / 1000, (first - start) / 1000, generated_tokens
+    return None
+
+
 def _scan_opencode_database(path, estimate_missing_cost=False):
     import sqlite3
 
@@ -14592,10 +14733,10 @@ def _scan_opencode_database(path, estimate_missing_cost=False):
                 message_ids.add(str(message_id))
             day_key = day.pop("date")
             target = days.setdefault(day_key, _empty_token_day())
-            for gen, ttft, tokens in step_timing.get(message_id, ()):
-                _perf_add(target.setdefault("perf", {}),
-                          message.get("modelID") or (message.get("model") or {}).get("id"),
-                          tokens, gen, ttft)
+            sample = _opencode_stream_timing(message, day["out"] + day["reason"])
+            samples = (sample,) if sample is not None else step_timing.get(message_id, ())
+            for gen, ttft, tokens in samples:
+                _perf_add(target.setdefault("perf", {}), message.get("modelID"), tokens, gen, ttft)
             _add_token_usage(target, day["in"], day["out"], day["cr"], day["cw"],
                              day["reason"], day["cost"], cost_cny=day.get("cost_cny", 0))
             for model, usage in day["models"].items():
@@ -14651,7 +14792,8 @@ def scan_opencode(bounds, cache):
         signature = _sqlite_signature(db_path)
         entry = fc.get(cache_key)
         if (not entry or entry.get("sig") != signature
-                or entry.get("cost_version") != _OPENCODE_COST_CACHE_VERSION):
+                or entry.get("cost_version") != _OPENCODE_COST_CACHE_VERSION
+                or entry.get("perf_version") != _OPENCODE_PERF_CACHE_VERSION):
             try:
                 days, message_ids = _scan_opencode_database(
                     db_path, estimate_missing_cost=True)
@@ -14663,6 +14805,7 @@ def scan_opencode(bounds, cache):
                 "message_ids": message_ids,
                 "source": "sqlite",
                 "cost_version": _OPENCODE_COST_CACHE_VERSION,
+                "perf_version": _OPENCODE_PERF_CACHE_VERSION,
             }
             fc[cache_key] = entry
             changed = True

@@ -46,7 +46,7 @@ def sessions(home, now, events):
             path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
 
 
-def prepare(directory, ref, now, events, gemini_events=0):
+def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=None):
     home = directory / "user"
     directory.mkdir()
     source = "Tokei/Sources/Tokei/DataLoader.swift"
@@ -96,7 +96,15 @@ def prepare(directory, ref, now, events, gemini_events=0):
             return elapsed, json.loads((sync / "fixture.json").read_bytes())["_dashboard"]
         return elapsed, json.loads(output)
 
-    _, usage = run(["--json", "--no-sync-snapshot", "--local-only"])
+    local = ["--json", "--no-sync-snapshot", "--local-only"]
+    if seed_cache_from is not None:
+        current = {name: (directory / name).read_bytes() for name in files}
+        for name in files:
+            (directory / name).write_bytes(subprocess.check_output(["git", "show", f"{seed_cache_from}:{name}"], cwd=ROOT))
+        run(local)
+        for name, data in current.items():
+            (directory / name).write_bytes(data)
+    _, usage = run(local)
     for tool in ("claude", "codex"):
         assert usage[tool]["ranges"]["all"]["sessions"] == 64, tool
     if gemini_events:
@@ -108,12 +116,29 @@ def prepare(directory, ref, now, events, gemini_events=0):
     return run, state
 
 
+def append_claude_request(state, now, index):
+    path = state.parent / ".claude/projects/-fixture-project-0/s0.jsonl"
+    request = {
+        "type": "assistant", "timestamp": (now + timedelta(seconds=index)).isoformat(),
+        "cwd": "/fixture/project-0", "uuid": f"append-{index}", "requestId": f"append-{index}",
+        "message": {"id": f"append-{index}", "model": "claude-opus-4-5",
+                    "usage": {"input_tokens": 800, "output_tokens": 200}},
+    }
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(request) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default="f5caf18")
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--events-per-session", type=int, default=128)
     parser.add_argument("--gemini-events-per-session", type=int, default=0)
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--refresh-workload", action="store_true",
+                        help="measure local collection with unchanged logs and with one Claude append per refresh")
+    workload.add_argument("--upgrade-quota", action="store_true",
+                          help="measure subscription detail after upgrading the baseline scan cache in place")
     options = parser.parse_args()
     if options.samples < 1:
         parser.error("samples must be positive")
@@ -129,10 +154,18 @@ def main():
         ("subscription detail", ["--quota-detail"]),
         ("device sync snapshot", ["--write-sync"]),
     ]
+    if options.upgrade_quota:
+        scenarios = [("subscription detail", ["--quota-detail"])]
+    elif options.refresh_workload:
+        local = ["--json", "--no-sync-snapshot", "--local-only"]
+        scenarios = [("unchanged local refresh", local), ("active local refresh", local)]
     with tempfile.TemporaryDirectory() as tmp:
         now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
-        builds = [prepare(Path(tmp) / version, ref, now, options.events_per_session, options.gemini_events_per_session) for version, ref in
-                  [("baseline", options.baseline), ("current", None)]]
+        builds = [
+            prepare(Path(tmp) / version, ref, now, options.events_per_session, options.gemini_events_per_session,
+                    seed_cache_from=options.baseline if ref is None and options.upgrade_quota else None)
+            for version, ref in [("baseline", options.baseline), ("current", None)]
+        ]
         for name, args in scenarios:
             times = [[], []]
             for i in range(options.samples + 2):
@@ -144,7 +177,13 @@ def main():
                         os.utime(state / "cache/scan_cache.d/manifest.json", (stamp, stamp))
                     if name == "subscription detail":
                         os.utime(state / "last_usage.json")
+                    if name == "active local refresh":
+                        append_claude_request(state, now, i)
                     elapsed, value = run(args)
+                    if options.refresh_workload:
+                        value = {tool: value[tool]["ranges"] for tool in ("claude", "codex", "gemini") if tool in value}
+                        expected = 64 * options.events_per_session + (i + 1 if name == "active local refresh" else 0)
+                        assert value["claude"]["all"]["in"] == expected * 800
                     if name == "subscription detail":
                         value.pop("now")
                         assert len(value["cycles"]) == 104

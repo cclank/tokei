@@ -264,3 +264,35 @@ macOS 仪表盘按主刷新和所选时间范围复用请求。预热后切回�
 python scripts/benchmark_collector_pages.py --baseline 83df1bb --samples 40 --events-per-session 256 --gemini-events-per-session 512
 python scripts/benchmark_gemini_tabs.py . --project-search 4096 --cpu-rate 4 --samples 50
 ```
+
+### 订阅历史的周期边界和后台采集
+
+与上一轮 `b75b432` 比较。Linux、Python 3.12、64 个项目，Claude 和 Codex 各 16,384 条事件，Gemini 有 32,768 条事件。双账户 Antigravity 快照随本地数据一起加载。Claude 和 Codex 各有 52 个订阅周期，部分会话跨过重置时刻。每个场景使用桌面应用的采集器启动脚本，两个版本各预热两次，再交替测量 40 次。表内单位均为毫秒。
+
+| 场景 | 基线 P50 | 本轮 P50 | 基线 P95 | 本轮 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 订阅历史，两个版本各自建立扫描缓存 | 158.17 | 76.27 | 205.09 | 92.83 |
+| 订阅历史，从上一版原地升级缓存 | 155.73 | 86.59 | 184.62 | 112.07 |
+| 项目页命中近期清单 | 52.48 | 54.19 | 64.52 | 65.10 |
+| 项目页手动刷新 | 174.29 | 111.63 | 217.41 | 131.34 |
+| 项目页清单过期 | 177.36 | 112.96 | 204.92 | 132.99 |
+| 全时间范围仪表盘 | 43.63 | 43.23 | 54.31 | 47.15 |
+| 多设备本机快照 | 246.33 | 178.89 | 304.33 | 225.44 |
+| 本地采集，日志无变化 | 153.24 | 92.52 | 177.68 | 132.90 |
+| 本地采集，每轮向同一 Claude 会话追加一次请求 | 193.79 | 184.58 | 215.36 | 215.19 |
+
+订阅详情逐轮比较除生成时间以外的完整 JSON。项目、仪表盘和同步快照沿用上一轮的校验。采集场景核对 Claude、Codex 和 Gemini 的各时间范围用量，并断言每次追加的 800 个输入 token 都计入 Claude 总量。
+
+Claude 在扫描时完成跨会话去重和侧调用计费，把事件时间、token 和成本按本地日期写入可选分片。订阅详情从这个分片读取周期边界的用量。升级前的清单、损坏的分片、变更的时区均可回读原始事件。普通扫描仍检查文件变更、更新滚动时间范围和核对持久账本。文件、定价或时区发生变化时会重新计算。样本中的额度分片合计 640,171 字节，追加一条记录后新写入的额度分片为 10,074 字节。
+
+Codex 在写入事件文件时记录覆盖日期。订阅历史只需精确读取周期首尾的非完整自然日。文件只含其他日期且文件标识与索引吻合时，可跳过逐行解析。旧事件文件会沿用原有读取路径，重建文件时生成索引。额度百分比、账户和其他设备的数据仍在每次构建详情时计算。
+
+复测分别使用下列命令。升级场景先用基线版本生成事件文件，再在同一数据目录运行新版采集器一次。
+
+```sh
+python scripts/benchmark_collector_pages.py --baseline b75b432 --samples 40 --events-per-session 256 --gemini-events-per-session 512
+python scripts/benchmark_collector_pages.py --baseline b75b432 --samples 40 --events-per-session 256 --gemini-events-per-session 512 --refresh-workload
+python scripts/benchmark_collector_pages.py --baseline b75b432 --samples 40 --events-per-session 256 --gemini-events-per-session 512 --upgrade-quota
+```
+
+这些计时覆盖 macOS 原生端也会调用的采集器。真实 Mac 的滚动帧耗时和 Gemini 在线刷新成功率需要分别在对应环境测量。

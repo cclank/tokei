@@ -25,7 +25,7 @@ class QuotaDetailCacheTests(unittest.TestCase):
 
         self.assertEqual(actual, payload)
         self.assertIs(actual_cache, cache)
-        load.assert_called_once_with(('claude', 'codex', 'gemini'))
+        load.assert_called_once_with(('claude', 'codex', 'gemini'), quota_events=True)
         collect.assert_not_called()
 
     def test_multi_account_detail_does_not_load_unattributable_gemini_events(self):
@@ -33,7 +33,7 @@ class QuotaDetailCacheTests(unittest.TestCase):
         with mock.patch.object(USAGE, "_recent_quota_detail_payload", return_value=payload), \
              mock.patch.object(USAGE, "_read_scan_view", return_value={}) as read:
             self.assertEqual(USAGE._quota_detail_inputs(), (payload, {}))
-        read.assert_called_once_with(("claude", "codex"))
+        read.assert_called_once_with(("claude", "codex"), quota_events=True)
 
     def test_missing_stale_future_corrupt_and_invalid_snapshots_collect(self):
         valid = json.dumps({tool: {} for tool, _ in USAGE._QUOTA_TOOLS})
@@ -111,6 +111,102 @@ class QuotaDetailCacheTests(unittest.TestCase):
             self.assertEqual([e[2] for e in expected_codex], [105])
             rows.assert_called_once_with('canonical', start_index=1)
             load.assert_not_called()
+
+    def test_claude_quota_view_tracks_scans_and_falls_back_to_raw_events(self):
+        from test_claude_dedup import assistant
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(USAGE, "CLAUDE_DIR", tmp), \
+             mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp, "cache.json"))):
+            path = Path(tmp, "s.jsonl")
+            replay = Path(tmp, "replay.jsonl")
+            stamp = USAGE.datetime.fromisoformat("2026-07-10T10:00:00+00:00")
+            def write(path, amount, side=False):
+                path.write_text(json.dumps(assistant("same", amount, sidechain=side, timestamp=stamp)) + "\n")
+            def scan_and_publish(cache):
+                USAGE.scan_claude(USAGE.range_bounds(), cache)
+                USAGE._save_scan_cache(cache)
+            def check(amount, compact=True):
+                view = USAGE._read_scan_view(("claude",), quota_events=True)
+                self.assertEqual("_claude_quota_view" in view, compact)
+                raw = USAGE._read_scan_view(("claude",))
+                actual = USAGE._quota_claude_events(view)
+                self.assertEqual(actual, USAGE._quota_claude_events(raw))
+                self.assertEqual([row[2] for row in actual], [amount])
+
+            write(path, 100)
+            write(replay, 350, side=True)
+            scan_and_publish({"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT})
+            check(100)
+            cache = USAGE._load_scan_cache()
+            with mock.patch.object(USAGE, "_aggregate_claude_events", side_effect=AssertionError("unchanged logs")):
+                cache["_dirty"] = True  # A different tool publishes a new manifest.
+                scan_and_publish(cache)
+            check(100)
+            cache = USAGE._load_scan_cache()
+            cache["_pricing_changed"] = True
+            with mock.patch.object(USAGE, "_aggregate_claude_events", wraps=USAGE._aggregate_claude_events) as rebuild:
+                USAGE.scan_claude(USAGE.range_bounds(), cache)
+                rebuild.assert_called_once()
+            with mock.patch.object(USAGE, "_claude_view_zone", return_value=["different zone"]):
+                check(100, compact=False)
+            path.unlink()
+            scan_and_publish(USAGE._load_scan_cache())
+            check(350)
+            directory = Path(USAGE._scan_shard_dir())
+            manifest = json.loads((directory / USAGE._SCAN_SHARD_MANIFEST).read_bytes())
+            (directory / manifest[USAGE._CLAUDE_QUOTA_VIEW]["files"]).write_text("{}")
+            check(350, compact=False)
+            del manifest[USAGE._CLAUDE_QUOTA_VIEW]
+            (directory / USAGE._SCAN_SHARD_MANIFEST).write_text(json.dumps(manifest))
+            check(350, compact=False)
+            write(path, 130)
+            scan_and_publish(USAGE._load_scan_cache())
+            check(130)
+            cache = USAGE._load_scan_cache()
+            cache["claude"][str(path)]["events"][0]["in"] = 180
+            cache["_dirty"] = True
+            USAGE._save_scan_cache(cache)
+            check(180, compact=False)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires a process local time zone")
+    def test_compact_claude_days_match_event_timestamps_across_dst(self):
+        stamps = ["2026-03-08T02:15:00", "2026-03-08T07:15:00Z", "2026-11-01T01:30:00-04:00",
+                  "2026-11-01T01:30:00-05:00", "2026-11-02T02:30:00Z"]
+        events = [{"timestamp": ts, "in": 1, "out": 0, "cr": 0, "cw": 0, "cost": 1} for ts in stamps]
+        self.addCleanup(time.tzset)
+        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+            time.tzset()
+            files = {"s": {"events": events}}
+            raw = USAGE._quota_claude_events({"claude": files})
+            view = USAGE._aggregate_claude_events(files)
+            self.assertEqual(USAGE._quota_claude_events({"_claude_quota_view": view}), raw)
+            self.assertEqual([row[1] for row in raw][-3:], ["2026-11-01"] * 3)
+            self.assertEqual(raw[3][0] - raw[2][0], 3600)
+
+    def test_codex_day_index_requires_matching_event_file_and_survives_appends(self):
+        def row(day):
+            return [day + "T12:00:00Z", day, 100, 80, 5, 0, 100, 80, 5, 0, 0.5, "gpt-5"]
+        first, second = "2026-07-10", "2026-07-11"
+        entry = {"canonical": True, "event_count": 1}
+        cache = {"codex": {"session": entry}}
+        def events(day):
+            return USAGE._quota_codex_events([(0, 2000000000)], cache, days={day})
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp, "cache.json"))):
+            size = USAGE._codex_write_event_cache("session", iter([row(first)]), index_entry=entry)
+            with mock.patch.object(USAGE, "_iter_codex_cached_events", side_effect=AssertionError("interior day")):
+                self.assertEqual(events(second), [])
+            self.assertEqual(events(first)[0][2], 105)
+            size = USAGE._codex_append_event_cache("session", iter([row(second)]), size, index_entry=entry)
+            self.assertEqual(entry["quota_index"]["days"], [first, second])
+            self.assertEqual(events(second)[0][2], 105)
+            third = "2026-07-12"
+            # Same byte length, different inode. A reader may still hold the older manifest.
+            self.assertEqual(USAGE._codex_write_event_cache("session", [row(first), row(third)]), size)
+            self.assertEqual(events(third)[0][2], 105)
+            USAGE._codex_append_event_cache("session", iter([row(second)]), size, index_entry=entry)
+            self.assertNotIn("quota_index", entry)
+            self.assertEqual(events(third)[0][2], 105)
 
     def test_detail_loads_event_cache_once_for_both_providers(self):
         now = int(time.time())

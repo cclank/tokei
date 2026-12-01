@@ -175,3 +175,35 @@ swiftc -O "$src/QuotaHistoryPoint.swift" "$src/QuotaHistoryProjection.swift" scr
 "$out/previous" 80 --week
 "$out/current" 80 --week
 ```
+
+## macOS 项目足迹、仪表盘与设置
+
+用 1,024 个合成项目、90 个不同的活跃日期比较 b5a8c7d 和本轮的数据准备。项目首屏组每次重建索引并查询，搜索组循环使用四个不同关键词。年热力图组模拟反复选择日期时重取同一网格的日期标签。模型名组在英文界面翻译 64 个不同的 ASCII 模型名。Linux x86-64、Swift 6.0.3、`-O`、纽约时区，两版使用同一个 CPU 核。每版跑三轮，每轮预热 5 次、采样 40 次，下表为各轮 P95 的中位数。
+
+| 数据准备 | b5a8c7d | 本轮 |
+| --- | ---: | ---: |
+| 项目首屏分组与最早日期，含新建索引 | 80.38 ms | 6.19 ms |
+| 已加载项目后的搜索与分组 | 72.18 ms | 0.83 ms |
+| 年热力图取 371 天的日期标签 | 1.168 ms | 0.0055 ms |
+| 英文界面处理 64 个模型名 | 3.241 ms | 0.0180 ms |
+
+基准保留了上一版项目排序、日期解析和热力图生成算法，翻译使用两个版本各自的生产源码与词表。四组新旧校验和一致。计时覆盖 Swift 数据处理。打开窗口、等待采集器、SwiftUI 布局及滚动绘制的耗时尚需 Mac 实测。
+
+项目列表在后台解码后按活跃日期排序，并预存搜索用的小写名称和路径。视图按不同日期计算相距天数，同一日期的项目复用结果。置顶、搜索、跨午夜或更换时区会更新受影响的分组。重新进入正在加载的项目页会复用同一次采集。macOS 和 Linux 采集器把监听进程匹配到项目时，从工作目录往上查找最近的项目。没有候选项目时跳过两次 `lsof` 调用。
+
+仪表盘按当前周期计算一次多设备日期过滤边界，复用模型统计生成条形图和汇总。选择热力图方格时可以直接查按日索引，复用已有的模型前八名和日历网格。模型名翻译仍优先精确查词，可能含有中文模板的文本才进入模板匹配。中文界面本来就会直接返回原文。
+
+设置页打开时异步查询登录项状态。用户刚切换开关时，较早开始的查询无法覆盖新状态。弹窗测量跳过设置初始化和项目、仪表盘采集。后续值得用 Instruments 分别计时的是设置页打开时读取同步配置，以及项目页第一次运行 `--projects` 时的全量采集。Windows 项目页已有请求合并和缓存，查询变化时仍会过滤、排序并重新分组。上表只测 Swift 路径。
+
+复测命令在仓库根目录执行。历史词表和源码一起解出，以便独立编译的旧版翻译器找到资源。
+
+```sh
+out=$(mktemp -d)
+src="$PWD/Tokei/Sources/Tokei"
+git archive b5a8c7d Tokei/Sources/Tokei/L10n.swift Tokei/Localization | tar -xf - -C "$out"
+bench=scripts/benchmark_swift_native_pages.swift
+swiftc -O -D BASELINE "$out/Tokei/Sources/Tokei/L10n.swift" "$src/TrailProjectIndex.swift" "$src/DashboardHeatmapDates.swift" "$bench" -o "$out/previous"
+swiftc -O "$src/L10n.swift" "$src/TrailProjectIndex.swift" "$src/DashboardHeatmapDates.swift" "$bench" -o "$out/current"
+TZ=America/New_York "$out/previous" 40
+TZ=America/New_York "$out/current" 40
+```

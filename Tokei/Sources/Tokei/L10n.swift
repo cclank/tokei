@@ -71,7 +71,10 @@ enum L10n {
     /// 按当前语言取译文：当前语言 → 英文 → 中文原文。
     /// 法、日、韩的词表允许缺词，缺了先给英文；英文由测试保证齐全。
     static func lookup(_ key: String) -> String {
-        let language = AppLanguage.current
+        lookup(key, language: AppLanguage.current)
+    }
+
+    private static func lookup(_ key: String, language: AppLanguage) -> String {
         if language == .zh { return key }
         if let value = table(language)[key] { return value }
         if language != .en, let value = table(.en)[key] { return value }
@@ -119,18 +122,23 @@ enum L10n {
     /// 用词表里带 `%@` 的模板去套，例如「连续 120 天」套上「连续 %@ 天」。
     /// 只用固定部分里有中文的模板，免得「%@：%@」这种把什么都吞下去。
     static func data(_ text: String) -> String {
-        let language = AppLanguage.current
+        data(text, language: AppLanguage.current)
+    }
+
+    private static func data(_ text: String, language: AppLanguage) -> String {
         guard language != .zh, !text.isEmpty else { return text }
-        let exact = lookup(text)
+        let exact = lookup(text, language: language)
         if exact != text { return exact }
+        // Every pattern has at least one literal CJK scalar in this range.
+        guard text.unicodeScalars.contains(where: { (0x4e00...0x9fff).contains($0.value) }) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
         for (template, pattern) in dataPatterns() {
-            let range = NSRange(text.startIndex..., in: text)
             guard let match = pattern.firstMatch(in: text, range: range) else { continue }
             // 参数本身也可能是采集器的中文（「今日请求」里的「今日」），一并翻译。
             let args: [Any] = (1..<match.numberOfRanges).compactMap {
-                Range(match.range(at: $0), in: text).map { data(String(text[$0])) }
+                Range(match.range(at: $0), in: text).map { data(String(text[$0]), language: language) }
             }
-            let translated = lookup(template)
+            let translated = lookup(template, language: language)
             return translated == template ? text : format(translated, args)
         }
         return text

@@ -22008,7 +22008,7 @@ def projects():
         proj_map[proj_path]["sessions"] += len(session_ids)
 
     # 检测本地 LISTEN 端口,匹配项目 cwd
-    port_map = _detect_local_servers(set(proj_map.keys()))
+    port_map = _detect_local_servers(proj_map.keys())
 
     result = []
     for path, info in proj_map.items():
@@ -22036,6 +22036,11 @@ def _detect_local_servers(project_paths):
     import subprocess
     if _IS_WINDOWS:
         return {}  # Windows 读不到其他进程的工作目录，无法对应到项目
+    home = os.path.expanduser("~")
+    projects = set(project_paths)
+    projects.discard(home)
+    if not projects:
+        return {}
     try:
         # 1) pid → ports (LISTEN)
         out1 = subprocess.check_output(
@@ -22072,19 +22077,17 @@ def _detect_local_servers(project_paths):
 
         # 3) 交叉匹配: 进程 cwd 是项目路径或其子目录
         #    匹配最深(最长)的项目路径，避免 home 目录吃掉所有端口
-        home = os.path.expanduser("~")
-        sorted_projs = sorted(project_paths, key=len, reverse=True)
         result = {}
         for pid, ports in pid_ports.items():
             cwd = pid_cwd.get(pid, "")
-            if not cwd or cwd == home:
+            if cwd == home:
                 continue
-            for proj in sorted_projs:
-                if proj == home:
-                    continue
-                if cwd == proj or cwd.startswith(proj + "/"):
-                    result.setdefault(proj, set()).update(ports)
+            candidate = cwd
+            while candidate:
+                if candidate in projects:
+                    result.setdefault(candidate, set()).update(ports)
                     break
+                candidate = candidate.rpartition("/")[0]
         return result
     except Exception:
         return {}

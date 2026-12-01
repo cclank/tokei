@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from test_codex_limits import USAGE
 
@@ -9,6 +10,22 @@ class ProjectSourceRegistryTests(unittest.TestCase):
     项目足迹页与 Wrapped 的每日项目必须来自同一个流——历史上两边各写各的，
     结果 pi 只出现在项目足迹、WorkBuddy 的回顾页项目名还是会话时间戳目录。
     """
+
+    def test_local_ports_match_the_deepest_project_at_a_directory_boundary(self):
+        projects = {"/home", "/home/me", "/home/me/web", "/home/me/web/app", "/home/me/we"}
+        ports = "p1\nn*:8000\np2\nn*:8001\np3\nn*:8000\np4\nn*:8002\np5\nn*:9000"
+        paths = ("p1\nn/home/me/web/app/src\np2\nn/home/me/web\np3\nn/home/me/web/app"
+                 "\np4\nn/home/me/web-other\np5\nn/home/me")
+        with mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+             mock.patch.object(USAGE.os.path, "expanduser", return_value="/home/me"), \
+             mock.patch("subprocess.check_output", side_effect=[ports, paths]) as lsof:
+            self.assertEqual(USAGE._detect_local_servers(projects), {
+                "/home/me/web/app": {8000}, "/home/me/web": {8001}, "/home": {8002},
+            })
+            self.assertEqual(lsof.call_count, 2)
+            self.assertEqual(USAGE._detect_local_servers({"/home/me"}), {})
+            self.assertEqual(USAGE._detect_local_servers(set()), {})
+            self.assertEqual(lsof.call_count, 2)
 
     def test_both_dimensions_read_the_same_source(self):
         source = USAGE.projects.__doc__ or ""

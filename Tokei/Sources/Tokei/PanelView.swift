@@ -43,7 +43,7 @@ struct PanelView: View {
     /// 离屏截图（--expand-models）时把按模型列表全部展开，方便检查明细行。
     static var expandModelsForShot = false
     @State private var mode: PanelMode
-    @State private var trailProjects: [TrailProject]?
+    @StateObject private var projectTrail = ProjectTrailStore()
     enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
 
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
@@ -186,7 +186,7 @@ struct PanelView: View {
     }
 
     private var projectPanelHeight: CGFloat {
-        let visibleRows = min(trailProjects?.count ?? 5, 7)
+        let visibleRows = min(projectTrail.index?.count ?? 5, 7)
         return min(maxPanelHeight, min(720, max(360, 150 + CGFloat(visibleRows) * 84)))
     }
 
@@ -271,7 +271,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 13) {
             header
             ScrollView(.vertical, showsIndicators: true) {
-                ProjectTrailView(cached: $trailProjects)
+                ProjectTrailView(store: projectTrail, measuring: measuring)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             footer
@@ -285,9 +285,9 @@ struct PanelView: View {
             if mode == .quotaHistory {
                 QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail, measuring: measuring)
             } else if mode == .dashboard {
-                DashboardView(store: store)
+                DashboardView(store: store, measuring: measuring)
             } else if mode == .projects {
-                ProjectTrailView(cached: $trailProjects)
+                ProjectTrailView(store: projectTrail, measuring: measuring)
             } else if mode == .settings {
                 settingsContent
             } else if let u = store.usage {
@@ -3153,8 +3153,8 @@ struct PanelView: View {
 
         }
         .onAppear {
-            guard !Shot.isOffline else { return }
-            loginItem.refresh()
+            guard !measuring, !Shot.isOffline else { return }
+            Task { await loginItem.refreshInBackground() }
             loadProviderSettings(inBackground: true)
             if let cfg = SyncManager.loadConfig() {
                 if let persistedID = Self.validSyncDeviceID(cfg.device_id) {

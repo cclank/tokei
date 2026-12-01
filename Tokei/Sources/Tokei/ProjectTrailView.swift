@@ -2,27 +2,30 @@ import SwiftUI
 import AppKit
 import TokeiUpdateSecurity
 
-struct TrailProject: Codable, Identifiable {
-    var path: String
-    var name: String
-    var last_active: String
-    var sessions: Int
-    var tokens: Int
-    var cost_cny: Double? = nil
-    var cost: Double
-    var top_model: String
-    var tools: [String]
-    var ports: [Int]?
-    var id: String { path }
+final class ProjectTrailStore: ObservableObject {
+    @Published private(set) var index: TrailProjectIndex?
+    @Published private(set) var loading = false
+
+    func load() {
+        guard !loading else { return }
+        loading = true
+        DispatchQueue.global(qos: .utility).async {
+            let data = DashboardView.runScript(["--projects"])
+            let projects = (try? JSONDecoder().decode([TrailProject].self, from: data)) ?? []
+            let index = TrailProjectIndex(projects)
+            DispatchQueue.main.async {
+                self.index = index
+                self.loading = false
+            }
+        }
+    }
 }
 
 struct ProjectTrailView: View {
-    @Binding var cached: [TrailProject]?
-    @State private var loading = false
+    @ObservedObject var store: ProjectTrailStore
+    var measuring = false
     @State private var query = ""
     @AppStorage("pinnedProjects") private var pinnedRaw = ""
-
-    private var projects: [TrailProject] { cached ?? [] }
 
     private var pinned: Set<String> {
         Set(pinnedRaw.split(separator: "\n").map(String.init))
@@ -34,32 +37,7 @@ struct ProjectTrailView: View {
         pinnedRaw = s.sorted().joined(separator: "\n")
     }
 
-    private func filtered(pinned: Set<String>) -> [TrailProject] {
-        let q = query.lowercased()
-        let list = q.isEmpty ? projects : projects.filter {
-            $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q)
-        }
-        return list.sorted { a, b in
-            let ap = pinned.contains(a.path), bp = pinned.contains(b.path)
-            if ap != bp { return ap }
-            return a.last_active > b.last_active
-        }
-    }
-
-    private enum Group: String, CaseIterable { case pinned, today, week, earlier, dormant }
-
-    private func group(for p: TrailProject, pinned: Set<String>, today: Date) -> Group {
-        if pinned.contains(p.path) { return .pinned }
-        let cal = Calendar.current
-        guard let d = Self.parseDate(p.last_active) else { return .dormant }
-        let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: today).day ?? 999
-        if days == 0 { return .today }
-        if days <= 7 { return .week }
-        if days > 14 { return .dormant }
-        return .earlier
-    }
-
-    private func groupLabel(_ g: Group) -> String {
+    private func groupLabel(_ g: TrailProjectIndex.Group) -> String {
         switch g {
         case .pinned: return L("置顶")
         case .today: return L("今天")
@@ -71,12 +49,10 @@ struct ProjectTrailView: View {
 
     var body: some View {
         let pins = pinned
-        let matches = filtered(pinned: pins)
-        let today = Calendar.current.startOfDay(for: Date())
         LazyVStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 searchBar
-                Button { loadData() } label: {
+                Button { store.load() } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: Theme.fontSize(10), weight: .medium))
                         .foregroundStyle(Theme.tTertiary)
@@ -87,26 +63,27 @@ struct ProjectTrailView: View {
                 .buttonStyle(.plain)
                 .tip(L("刷新"))
             }
-            if loading || cached == nil {
+            if store.loading || store.index == nil {
                 HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
                     .frame(height: 120)
-            } else if matches.isEmpty {
-                HStack { Spacer(); Text(L("无匹配项目")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary); Spacer() }
-                    .frame(height: 80)
-            } else {
-                let grouped = Dictionary(grouping: matches, by: { group(for: $0, pinned: pins, today: today) })
-                ForEach(Group.allCases, id: \.self) { g in
-                    if let items = grouped[g], !items.isEmpty {
+            } else if let index = store.index {
+                let display = index.display(query: query, pins: pins)
+                if display.groups.isEmpty {
+                    HStack { Spacer(); Text(L("无匹配项目")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary); Spacer() }
+                        .frame(height: 80)
+                }
+                ForEach(TrailProjectIndex.Group.allCases, id: \.self) { g in
+                    if let items = display.groups[g], !items.isEmpty {
                         sectionHeader(groupLabel(g), dormant: g == .dormant)
                         ForEach(items) { p in
-                            projectRow(p, isPinned: pins.contains(p.path))
+                            projectRow(p, isPinned: g == .pinned, daysAgo: display.ages[p.last_active])
                         }
                     }
                 }
-                footer
+                if !display.groups.isEmpty { footer(count: index.count, earliest: display.earliest) }
             }
         }
-        .onAppear { if cached == nil { loadData() } }
+        .onAppear { if !measuring && store.index == nil { store.load() } }
     }
 
     var searchBar: some View {
@@ -143,7 +120,7 @@ struct ProjectTrailView: View {
         .padding(.top, 4)
     }
 
-    func projectRow(_ p: TrailProject, isPinned: Bool) -> some View {
+    func projectRow(_ p: TrailProject, isPinned: Bool, daysAgo: Int?) -> some View {
         HStack(spacing: 9) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -164,7 +141,7 @@ struct ProjectTrailView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 HStack(spacing: 6) {
-                    Text(Fmt.relativeDate(p.last_active))
+                    Text(Fmt.relativeDate(p.last_active, days: daysAgo))
                         .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary)
                     Text("·").foregroundStyle(Theme.tTertiary).font(.system(size: Theme.fontSize(9)))
                     Text("\(p.sessions) sessions")
@@ -235,10 +212,8 @@ struct ProjectTrailView: View {
         }
     }
 
-    var footer: some View {
-        let earliest = projects.compactMap({ Self.parseDate($0.last_active) }).min()
-        let earliestStr = earliest.map { Self.dayFormatter.string(from: $0) } ?? "?"
-        return Text(L("共 %@ 个项目 · 最远 %@", projects.count, earliestStr))
+    func footer(count: Int, earliest: String) -> some View {
+        Text(L("共 %@ 个项目 · 最远 %@", count, earliest))
             .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary)
             .frame(maxWidth: .infinity)
             .padding(.top, 4)
@@ -330,29 +305,5 @@ struct ProjectTrailView: View {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         proc.arguments = ["code", path]
         try? proc.run()
-    }
-
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = .autoupdatingCurrent
-        formatter.timeZone = .autoupdatingCurrent
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
-
-    static func parseDate(_ s: String) -> Date? {
-        dayFormatter.date(from: s)
-    }
-
-    func loadData() {
-        loading = true
-        DispatchQueue.global(qos: .utility).async {
-            let data = DashboardView.runScript(["--projects"])
-            let list = (try? JSONDecoder().decode([TrailProject].self, from: data)) ?? []
-            DispatchQueue.main.async {
-                cached = list
-                loading = false
-            }
-        }
     }
 }

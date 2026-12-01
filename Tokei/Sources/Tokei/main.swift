@@ -742,8 +742,8 @@ enum Shot {
     }
 
     @MainActor static let offlineLoginItem = LoginItemManager(
-        service: OfflineLoginItemService(),
-        defaults: UserDefaults(suiteName: "com.tokei.offline-shot.\(UUID().uuidString)")!
+        defaults: UserDefaults(suiteName: "com.tokei.offline-shot.\(UUID().uuidString)")!,
+        makeService: { OfflineLoginItemService() }
     )
 
     static func loadUsage() -> Usage? {

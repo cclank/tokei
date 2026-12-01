@@ -1610,11 +1610,8 @@ enum Fmt {
         return Array(sundayFirst[1...]) + [sundayFirst[0]]
     }
 
-    static func relativeDate(_ iso: String) -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        guard let d = f.date(from: iso) else { return iso }
-        let days = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: d),
-                                                    to: Calendar.current.startOfDay(for: Date())).day ?? 0
+    static func relativeDate(_ iso: String, days: Int?) -> String {
+        guard let days else { return iso }
         if days == 0 { return L("今天") }
         if days == 1 { return L("昨天") }
         if days <= 7 { return L("%@天前", days) }

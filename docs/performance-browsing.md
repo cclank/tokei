@@ -383,3 +383,26 @@ python scripts/benchmark_collector_pages.py --baseline 138c291 --samples 45 --ev
 python scripts/benchmark_collector_pages.py --baseline 138c291 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --project-preview
 python scripts/benchmark_collector_pages.py --baseline 138c291 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --quota-history
 ```
+
+## 多账户刷新、跨日订阅取数和原生设置页
+
+相对上一版 `8516f13`，在 Linux 上交替运行新旧两版。时间均为毫秒。双账户和跨日场景各测 35 轮，短会话升级场景测 30 轮，均另做两轮预热。
+
+| 场景 | P50 上一版 → 本版 | P95 上一版 → 本版 | P95 加速 |
+| --- | ---: | ---: | ---: |
+| 双账户首个可用读数 | 293.51 → 62.21 | 320.78 → 72.92 | 4.40× |
+| 双账户完整响应 | 303.37 → 302.68 | 337.30 → 318.56 | 1.06× |
+| 跨 14 个自然日的 Codex 会话，订阅详情 | 121.44 → 85.15 | 138.70 → 112.04 | 1.24× |
+| 普通短会话，升级后的订阅详情 | 101.75 → 103.72 | 128.28 → 122.52 | 1.05× |
+
+双账户测试运行真实的采集器账户汇总和进程管道，用模拟实例控制响应时序。先提交的实例等待 250 ms 后超时，另一实例在 20 ms 后提供有效读数。计时从启动 Python 到管道首行可读，另测子进程退出。每轮核对相同的最终账户、额度和更新时间。macOS 主面板可在完整快照前显示新读数，也会显示有缓存的慢账户及其过期状态。中途的读数仅显示在用量卡片中，历史、设备同步和磁盘用量快照继续使用完整结果。旧采集器的单个 JSON 输出仍可读取。
+
+订阅详情测试使用应用的 Python 启动器，包含 Claude 和 Codex 各 64 个会话，每个 512 条请求，另有 64 个 Gemini 会话，各 128 条消息。每轮逐项核对 104 个订阅周期及其余 JSON 字段，生成时间除外。另在 30 天、每天 128 条记录的会话里只取两个边界日，实际 JSON 解码行数从 3,840 降到 256。日期跳读使用同一个已打开文件的身份、字节偏移和物理行号，兼容重放前缀、时钟回拨造成的日期交错与追加。旧跨日索引每次常规采集迁移一个文件中的约 1 MiB，保留完整行，完成前继续使用旧读法。
+
+macOS 设置页将打开时两次主线程供应商配置读取合并为一次后台读取。配置返回即可填写，钥匙串仍可继续加载。Swift 测试分别阻塞这两步，验证设置页打开可以先返回、用户已编辑的字段得以保留、较早的后台结果无法覆盖随后保存的设置。另用实际 Swift 管道读取器验证拆包、连续账户更新和大于 100 KB 的完整快照。macOS 应用通过 arm64 类型检查。这里的耗时不包含 Mac 真机 SwiftUI 布局、滚动帧和真实账号网络延迟。
+
+```sh
+python scripts/benchmark_antigravity_accounts.py --baseline 8516f13 --samples 35
+python scripts/benchmark_collector_pages.py --baseline 8516f13 --samples 35 --events-per-session 512 --gemini-events-per-session 128 --codex-multiday
+python scripts/benchmark_collector_pages.py --baseline 8516f13 --samples 30 --events-per-session 512 --gemini-events-per-session 128 --upgrade-quota
+```

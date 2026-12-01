@@ -287,13 +287,17 @@ final class SyncManager {
         return setConfigValue(enabled, forKey: "\(provider)_quota_enabled")
     }
 
-    static func providerSetting(_ key: String) -> String? {
-        guard providerSettingKeys.contains(key),
-              let data = try? Data(contentsOf: configPath),
-              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let value = dictionary[key] as? String else { return nil }
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+    static func providerSettings() -> [String: String] {
+        guard let data = try? Data(contentsOf: configPath),
+              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var settings: [String: String] = [:]
+        for key in providerSettingKeys {
+            if let value = dictionary[key] as? String {
+                let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { settings[key] = cleaned }
+            }
+        }
+        return settings
     }
 
     @discardableResult

@@ -34,7 +34,36 @@ struct NativeBrowsingCheck {
         }
     }
 
+    static func checkAccountUpdates() {
+        let pipe = Pipe()
+        let received = DispatchSemaphore(value: 0)
+        let update = Data("{\"account\":\"测试\"}".utf8)
+        let final = Data(("{\"payload\":\"" + String(repeating: "x", count: 100_000) + "\"}\n").utf8)
+        DispatchQueue.global().async {
+            let writer = pipe.fileHandleForWriting
+            writer.write(Data("antig".utf8))
+            writer.write(Data("ravity\t".utf8) + update + Data("\n".utf8))
+            precondition(received.wait(timeout: .now() + 10) == .success)
+            writer.write(Data("antigravity\t{}\n".utf8) + final)
+            writer.closeFile()
+        }
+        var updates = [Data]()
+        let result = UsageRefreshOutput.read(from: pipe.fileHandleForReading) { quota in
+            updates.append(quota)
+            received.signal()
+        }
+        precondition(updates == [update, Data("{}".utf8)] && result == final)
+        let legacy = Pipe()
+        legacy.fileHandleForWriting.write(Data("{}".utf8))
+        legacy.fileHandleForWriting.closeFile()
+        let snapshot = UsageRefreshOutput.read(from: legacy.fileHandleForReading) { _ in
+            preconditionFailure("Legacy collector has no preview")
+        }
+        precondition(snapshot == Data("{}".utf8))
+    }
+
     static func main() {
+        checkAccountUpdates()
         checkProjectStream()
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/New_York")!

@@ -17,7 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def sessions(home, now, events, cost_state_interval=0):
+def sessions(home, now, events, cost_state_interval=0, codex_multiday=False):
     for i in range(64):
         project = f"/fixture/project-{i}"
         start = now - timedelta(days=7 * (i % 52) + (5 if i % 2 else 1), minutes=events // 2)
@@ -26,10 +26,11 @@ def sessions(home, now, events, cost_state_interval=0):
         for path in (claude, codex):
             path.parent.mkdir(parents=True, exist_ok=True)
         claude_rows = []
+        codex_start = start - timedelta(days=13) if codex_multiday else start
         codex_rows = [
-            {"type": "session_meta", "timestamp": start.isoformat(),
+            {"type": "session_meta", "timestamp": codex_start.isoformat(),
              "payload": {"id": f"session-{i}", "cwd": project, "originator": "codex_cli_rs"}},
-            {"type": "turn_context", "timestamp": start.isoformat(),
+            {"type": "turn_context", "timestamp": codex_start.isoformat(),
              "payload": {"model": "gpt-5.4", "cwd": project}},
         ]
         for j in range(events):
@@ -46,13 +47,14 @@ def sessions(home, now, events, cost_state_interval=0):
                                                                       "outputTokens": (j + 1) * 200},
                                                    "claude-haiku-4-5": {"outputTokens": j + 1}}})
             usage = {"input_tokens": 500 + i, "cached_input_tokens": 200, "output_tokens": 80, "reasoning_output_tokens": 20}
-            codex_rows.append({"type": "event_msg", "timestamp": stamp, "payload": {"type": "token_count",
+            codex_stamp = (codex_start + timedelta(days=13 * j / max(1, events - 1))).isoformat() if codex_multiday else stamp
+            codex_rows.append({"type": "event_msg", "timestamp": codex_stamp, "payload": {"type": "token_count",
                 "info": {"total_token_usage": {k: v * (j + 1) for k, v in usage.items()}, "last_token_usage": usage}}})
         for path, rows in [(claude, claude_rows), (codex, codex_rows)]:
             path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
 
 
-def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=None, cost_state_interval=0):
+def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=None, cost_state_interval=0, codex_multiday=False):
     home = directory / "user"
     directory.mkdir()
     source = "Tokei/Sources/Tokei/DataLoader.swift"
@@ -69,7 +71,7 @@ def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=Non
             shutil.copyfile(ROOT / name, directory / name)
         else:
             (directory / name).write_bytes(subprocess.check_output(["git", "show", f"{ref}:{name}"], cwd=ROOT))
-    sessions(home, now, events, cost_state_interval)
+    sessions(home, now, events, cost_state_interval, codex_multiday)
     if gemini_events:
         for i in range(64):
             chats = home / ".gemini/tmp" / f"fixture-{i}" / "chats"
@@ -167,6 +169,8 @@ def main():
                           help="measure time until project rows arrive and until current ports arrive")
     workload.add_argument("--quota-history", action="store_true",
                           help="measure first and repeat reads with a week of minute samples and 104 cycles")
+    workload.add_argument("--codex-multiday", action="store_true",
+                          help="measure subscription detail with each Codex session spread over 14 calendar days")
     options = parser.parse_args()
     if options.samples < 1:
         parser.error("samples must be positive")
@@ -188,7 +192,7 @@ def main():
         scenarios = [("project list", ["--projects", "--prefer-cache", "--stream-ports"])]
     elif options.quota_history:
         scenarios = [(name, ["--quota-detail"]) for name in ("first subscription detail", "repeat subscription detail")]
-    elif options.upgrade_quota:
+    elif options.upgrade_quota or options.codex_multiday:
         scenarios = [("subscription detail", ["--quota-detail"])]
     elif options.refresh_workload:
         local = ["--json", "--no-sync-snapshot", "--local-only"]
@@ -197,7 +201,7 @@ def main():
         now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
         builds = [
             prepare(Path(tmp) / version, ref, now, options.events_per_session, options.gemini_events_per_session,
-                    cost_state_interval=options.cost_state_interval,
+                    cost_state_interval=options.cost_state_interval, codex_multiday=options.codex_multiday,
                     seed_cache_from=options.baseline if ref is None and options.upgrade_quota else None)
             for version, ref in [("baseline", options.baseline), ("current", None)]
         ]

@@ -47,7 +47,7 @@ import os
 import sys
 import glob
 from functools import lru_cache
-from itertools import chain, groupby
+from itertools import chain, groupby, islice
 from bisect import bisect_left, bisect_right
 import hashlib
 import json
@@ -4219,6 +4219,46 @@ def _codex_sidecar_id(st):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
+def _codex_index_day(bounds, day, number, offset):
+    if day in bounds:
+        bounds[day][2] = number + 1
+    else:
+        bounds[day] = [number, offset, number + 1]
+
+
+def _codex_write_event_rows(handle, events, index_entry, prior):
+    # Legacy indexes still track days after append. A normal scan upgrades cross-day files.
+    days = set(prior.get("days", ())) if prior is not None else None
+    bounds = prior.get("bounds") if prior is not None else None
+    if bounds is not None:
+        bounds = {day: list(span) for day, span in bounds.items()}
+    number = prior.get("count", 0) if prior is not None else 0
+    offset = handle.tell()
+    for event in events:
+        payload = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        handle.write(payload)
+        if days is not None and len(event) > 1:
+            day = str(event[1])
+            days.add(day)
+            if bounds is not None:
+                _codex_index_day(bounds, day, number, offset)
+        number += 1
+        offset += len(payload)
+    if index_entry is not None:
+        if days is None:
+            index_entry.pop("quota_index", None)
+        else:
+            handle.flush()
+            index = {"file": _codex_sidecar_id(os.fstat(handle.fileno())), "days": sorted(days)}
+            if bounds is not None:
+                index.update(bounds=bounds, count=number)
+            elif "building" in prior:
+                # A verified append leaves the already indexed prefix unchanged.
+                index["building"] = prior["building"]
+            index_entry["quota_index"] = index
+    return offset
+
+
 def _codex_write_event_cache(file_path, events, *, index_entry=None):
     directory = _codex_event_cache_dir()
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -4228,20 +4268,17 @@ def _codex_write_event_cache(file_path, events, *, index_entry=None):
         pass
     destination = _codex_event_cache_path(file_path)
     fd, tmp = _tempfile.mkstemp(prefix=".codex-events-", suffix=".jsonl", dir=directory)
-    days = set() if index_entry is not None else None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            for event in events:
-                handle.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
-                handle.write("\n")
-                if days is not None and len(event) > 1:
-                    days.add(str(event[1]))
+        staged = {} if index_entry is not None else None
+        with os.fdopen(fd, "wb") as handle:
+            size = _codex_write_event_rows(handle, events, staged, {"bounds": {}} if staged is not None else None)
         os.chmod(tmp, 0o600)
-        stat = os.stat(tmp)
+        if staged is not None:
+            staged["quota_index"]["file"] = _codex_sidecar_id(os.stat(tmp))
         os.replace(tmp, destination)
-        if index_entry is not None:
-            index_entry["quota_index"] = {"file": _codex_sidecar_id(stat), "days": sorted(days)}
-        return stat.st_size
+        if staged is not None:
+            index_entry.update(staged)
+        return size
     except Exception:
         try:
             os.unlink(tmp)
@@ -4257,24 +4294,47 @@ def _codex_append_event_cache(file_path, events, expected_size, *, index_entry=N
         if previous.st_size < expected_size:
             raise OSError("Codex event cache is shorter than its committed size")
         prior = index_entry.get("quota_index") if index_entry is not None else None
-        days = None
-        if (isinstance(prior, dict) and prior.get("file") == _codex_sidecar_id(previous)
+        if not (isinstance(prior, dict) and prior.get("file") == _codex_sidecar_id(previous)
                 and previous.st_size == expected_size and isinstance(prior.get("days"), list)):
-            days = set(prior["days"])
+            prior = None
         handle.truncate(expected_size)
         handle.seek(expected_size)
-        for event in events:
-            payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-            handle.write(payload.encode("utf-8"))
-            handle.write(b"\n")
-            if days is not None and len(event) > 1:
-                days.add(str(event[1]))
-        if days is not None:
-            handle.flush()
-            index_entry["quota_index"] = {"file": _codex_sidecar_id(os.fstat(handle.fileno())), "days": sorted(days)}
-        elif index_entry is not None:
-            index_entry.pop("quota_index", None)
-        return handle.tell()
+        return _codex_write_event_rows(handle, events, index_entry, prior)
+
+
+def _codex_upgrade_day_bounds(path, index, byte_budget=1024 * 1024):
+    """Resume a bounded migration. Readers use the previous day list until the new index is complete."""
+    try:
+        with open(_codex_event_cache_path(path), "rb") as handle:
+            stat = os.fstat(handle.fileno())
+            if index.get("file") != _codex_sidecar_id(stat):
+                return False
+            pending = index.get("building") or {}
+            bounds = pending.get("bounds", {})
+            offset, count = pending.get("offset", 0), pending.get("count", 0)
+            if not isinstance(bounds, dict) or not 0 <= offset <= stat.st_size or count < 0:
+                return False
+            handle.seek(offset)
+            limit = min(offset + byte_budget, stat.st_size)
+            while offset < limit:
+                line = handle.readline()
+                row = json.loads(line)
+                if not isinstance(row, list):
+                    return False
+                if len(row) > 1:
+                    _codex_index_day(bounds, str(row[1]), count, offset)
+                offset += len(line)
+                count += 1
+            if offset < stat.st_size:
+                index["building"] = {"bounds": bounds, "offset": offset, "count": count}
+            else:
+                if offset != stat.st_size or set(bounds) != set(index["days"]):
+                    return False
+                index.pop("building", None)
+                index.update(bounds=bounds, count=count)
+            return True
+    except (AttributeError, OSError, TypeError, ValueError, IndexError):
+        return False
 
 
 def _codex_remove_event_cache(file_path):
@@ -4291,21 +4351,53 @@ def _codex_clear_event_cache(file_cache):
 
 
 def _iter_codex_cached_events(file_path, start_index=0, limit=None):
-    emitted = 0
     with open(_codex_event_cache_path(file_path), "r", encoding="utf-8") as handle:
-        for index, line in enumerate(handle):
-            if index < start_index:
-                continue
-            if limit is not None and emitted >= limit:
-                break
-            try:
-                event = json.loads(line)
-            except (TypeError, ValueError):
-                raise OSError("Codex event cache contains invalid JSON")
-            if not isinstance(event, list):
-                raise OSError("Codex event cache contains an invalid event")
-            emitted += 1
-            yield event
+        yield from _codex_read_rows(handle, start_index, limit)
+
+
+def _codex_read_rows(handle, start, limit):
+    start = min(sys.maxsize, max(0, start))
+    stop = None if limit is None else min(sys.maxsize, start + max(0, limit))
+    for line in islice(handle, start, stop):
+        try:
+            event = json.loads(line)
+        except (TypeError, ValueError):
+            raise OSError("Codex event cache contains invalid JSON")
+        if not isinstance(event, list):
+            raise OSError("Codex event cache contains an invalid event")
+        yield event
+
+
+def _codex_quota_rows(path, entry, days):
+    drop = max(0, int(entry.get("drop_count", 0) or 0))
+    index = entry.get("quota_index")
+    if days is None or not isinstance(index, dict) or not isinstance(index.get("days"), list):
+        yield from _iter_codex_cached_events(path, start_index=drop)
+        return
+    with open(_codex_event_cache_path(path), encoding="utf-8") as handle:
+        stat = os.fstat(handle.fileno())
+        if index.get("file") != _codex_sidecar_id(stat):
+            yield from _codex_read_rows(handle, drop, None)
+            return
+        wanted = days.intersection(index["days"])
+        if not wanted:
+            return
+        bounds = index.get("bounds")
+        count = index.get("count")
+        if isinstance(bounds, dict) and type(count) is int and len(wanted) < len(index["days"]):
+            spans = [bounds.get(day) for day in wanted]
+            if all(isinstance(span, list) and len(span) == 3 and all(type(n) is int for n in span)
+                   and 0 <= span[0] < span[2] <= count and 0 <= span[1] < stat.st_size for span in spans):
+                # Out-of-order local dates can overlap. Decode each physical row at most once.
+                covered = drop
+                for first, offset, end in sorted(spans):
+                    start = max(first, covered)
+                    if start < end:
+                        handle.seek(offset)
+                        yield from _codex_read_rows(handle, start - first, end - start)
+                        covered = end
+                return
+        yield from _codex_read_rows(handle, drop, None)
 
 
 def _codex_event_metadata(events):
@@ -5862,6 +5954,14 @@ def scan_codex(bounds, cache, local_only=False):
     # A session can briefly exist in active and archived directories together.
     # Select the more complete copy before applying fork/replay deduplication.
     canonical_fc = _codex_canonical_file_cache(fc)
+    # Upgrade at most one historical multi-day sidecar per collection, under the writer lock.
+    for path, entry in canonical_fc.items():
+        index = entry.get("quota_index")
+        if isinstance(index, dict) and "bounds" not in index and len(index.get("days") or ()) > 1:
+            if not _codex_upgrade_day_bounds(path, index):
+                entry.pop("quota_index", None)  # Stale or damaged index. Read these events sequentially.
+            cache["_dirty"] = True
+            break
     for f, entry in fc.items():
         is_canonical = f in canonical_fc
         if is_canonical and not entry.get("canonical"):
@@ -10537,8 +10637,25 @@ def _antigravity_quota_rank(quota):
     return quota["available"], not quota.get("stale"), quota.get("updated", 0)
 
 
-def fetch_antigravity_quota():
-    from concurrent.futures import ThreadPoolExecutor
+def _antigravity_account_list(completed, saved):
+    accounts = {}
+    for quota in completed:
+        key = quota["account_id"]
+        if key not in accounts or _antigravity_quota_rank(quota) > _antigravity_quota_rank(accounts[key]):
+            accounts[key] = quota
+    for item in saved:
+        quota = item["quota"]
+        if quota.get("account"):
+            fallback = dict(quota, source="cache", stale=True)
+            key = quota["account_id"]
+            if key not in accounts or _antigravity_quota_rank(fallback) > _antigravity_quota_rank(accounts[key]):
+                accounts[key] = fallback
+    return sorted(accounts.values(), key=lambda q: (not q["available"], bool(q.get("stale")),
+                                                     (q.get("account") or "").casefold(), q["account_id"]))
+
+
+def fetch_antigravity_quota(on_update=None):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     now = int(_time.time())
     bundle = _cached_provider_quota("antigravity", _ANTIGRAVITY_ACCOUNT_CACHE,
@@ -10558,12 +10675,15 @@ def fetch_antigravity_quota():
     processes = _antigravity_running_processes()
     previous_retries = bundle.get("retries") or {}
     retries = {}
-    accounts = {}
+    completed = [None] * len(processes)
     errors = []
     if processes:
         with ThreadPoolExecutor(max_workers=min(4, len(processes))) as pool:
-            futures = {pool.submit(_antigravity_instance_quota, proc, by_marker, previous_retries, now): proc for proc in processes}
-            for future, process in futures.items():
+            futures = {pool.submit(_antigravity_instance_quota, proc, by_marker, previous_retries, now): i
+                       for i, proc in enumerate(processes)}
+            for future in as_completed(futures):
+                position = futures[future]
+                process = processes[position]
                 try:
                     item, error = future.result()
                 except Exception as exc:
@@ -10579,25 +10699,18 @@ def fetch_antigravity_quota():
                         _antigravity_drop_credentials(process.get("pid"))
                 if quota["available"] and not quota.get("stale"):
                     saved[item["marker"], key] = item
-                current = accounts.get(key)
-                if current is None or _antigravity_quota_rank(quota) > _antigravity_quota_rank(current):
-                    accounts[key] = quota
+                completed[position] = quota
+                if on_update and len(processes) > 1 and quota["available"] and not quota.get("stale"):
+                    rows = _antigravity_account_list(filter(None, completed), (saved[k] for k in sorted(saved)))
+                    on_update(dict(rows[0], accounts=rows))
 
     entries = [saved[key] for key in sorted(saved)]
     if entries != bundle.get("entries", []) or retries != previous_retries:
         _save_provider_quota_cache("antigravity", _ANTIGRAVITY_ACCOUNT_CACHE,
                                    {"available": True, "entries": entries, "retries": retries})
-    for item in entries:
-        quota = item["quota"]
-        if quota.get("account"):
-            fallback = dict(quota, source="cache", stale=True)
-            key = quota["account_id"]
-            if key not in accounts or _antigravity_quota_rank(fallback) > _antigravity_quota_rank(accounts[key]):
-                accounts[key] = fallback
-    if errors and not any(quota.get("available") for quota in accounts.values()):
+    accounts = _antigravity_account_list(filter(None, completed), entries)
+    if errors and not any(quota.get("available") for quota in accounts):
         raise max(errors, key=_antigravity_error_priority)
-    accounts = sorted(accounts.values(), key=lambda q: (not q["available"], bool(q.get("stale")),
-                                                         (q.get("account") or "").casefold(), q["account_id"]))
     if not accounts:
         return {}
     # Older clients still read the top-level quota. Never add percentages across accounts.
@@ -10605,7 +10718,13 @@ def fetch_antigravity_quota():
 
 
 def scan_antigravity_quota():
-    return fetch_antigravity_quota() if _provider_quota_enabled("antigravity") else {}
+    if not _provider_quota_enabled("antigravity"):
+        return {}
+    if "--json" in sys.argv and "--stream-antigravity" in sys.argv:
+        def publish(quota):
+            print("antigravity\t" + json.dumps(quota, ensure_ascii=False), flush=True)
+        return fetch_antigravity_quota(on_update=publish)
+    return fetch_antigravity_quota()
 
 
 # ---------- Devin（桌面端保存的套餐）----------
@@ -21695,15 +21814,7 @@ def _quota_codex_events(spans, cache=None, days=None):
         if last is not None and last < lo_min:
             continue
         try:
-            # The index covers original rows, including replay prefixes. A writer
-            # can append before its manifest commits, in which case read the sidecar.
-            index = entry.get("quota_index")
-            if (days is not None and isinstance(index, dict) and isinstance(index.get("days"), list)
-                    and days.isdisjoint(index["days"])
-                    and index.get("file") == _codex_sidecar_id(os.stat(_codex_event_cache_path(path)))):
-                continue
-            for row in _iter_codex_cached_events(
-                    path, start_index=int(entry.get("drop_count", 0) or 0)):
+            for row in _codex_quota_rows(path, entry, days):
                 if len(row) < 9 or (days is not None and str(row[1]) not in days):
                     continue
                 dt = parse_ts(row[0])

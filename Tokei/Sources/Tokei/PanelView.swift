@@ -2,6 +2,28 @@ import SwiftUI
 import AppKit
 import TokeiUpdateSecurity
 
+final class AntigravityRefreshState: ObservableObject {
+    @Published var quota: ProviderQuotaStat?
+
+    func markStale() {
+        guard var last = quota, !last.stale else { return }
+        last.stale = true
+        last.accounts = last.accounts?.map { account in
+            var cached = account
+            cached.stale = true
+            return cached
+        }
+        quota = last
+    }
+}
+
+private struct AntigravityRefreshView<Content: View>: View {
+    @ObservedObject var state: AntigravityRefreshState
+    @ViewBuilder var content: (ProviderQuotaStat?) -> Content
+
+    var body: some View { content(state.quota) }
+}
+
 struct PanelView: View {
     @ObservedObject var store: Store
     @ObservedObject var layout: PanelLayoutContext
@@ -290,26 +312,10 @@ struct PanelView: View {
                 ProjectTrailView(store: projectTrail, measuring: measuring)
             } else if mode == .settings {
                 settingsContent
-            } else if let u = store.usage {
-                let cards = toolCards(for: u)
-                SegmentedTabs(sel: $sel)
-                toolCardsLayout(cards.filter { $0.visible && $0.active }, usage: u)
-                inactiveToolsLine(cards)
             } else {
-                HStack(spacing: 8) {
-                    Spacer()
-                    if let error = store.loadError {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(Theme.claude)
-                        Text(error)
-                            .font(.system(size: Theme.fontSize(12), weight: .medium))
-                            .foregroundStyle(Theme.tSecondary)
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                    Spacer()
+                AntigravityRefreshView(state: store.antigravityUpdates) { quota in
+                    usageCards(preview: quota)
                 }
-                .frame(height: 90)
             }
             // 内容比面板短时由上面撑满画布，空出来的高度都给这个 Spacer，页脚贴到底边；
             // 内容长时它高度为 0，页脚照旧跟在内容末尾。量尺寸时不撑，不影响自然高度。
@@ -440,6 +446,45 @@ struct PanelView: View {
         .controlSize(.mini)
         .onChange(of: store.showAllDevices) { _ in store.applyDisplayMode() }
         .tip(L("数据范围"))
+    }
+
+    private func displayUsage(with preview: ProviderQuotaStat?) -> Usage? {
+        guard let preview, var snapshot = store.usage else { return store.usage }
+        snapshot.antigravity = preview
+        return snapshot
+    }
+
+    @ViewBuilder
+    private func usageCards(preview quota: ProviderQuotaStat?) -> some View {
+        if let u = displayUsage(with: quota) {
+            let cards = toolCards(for: u)
+            SegmentedTabs(sel: $sel)
+            toolCardsLayout(cards.filter { $0.visible && $0.active }, usage: u)
+            inactiveToolsLine(cards)
+        } else {
+            if showGemini, let quota {
+                Card(tint: Theme.gemini, liftsOnHover: false) {
+                    VStack(alignment: .leading, spacing: 11) {
+                        cardHead("Gemini / Antigravity", tint: Theme.gemini, toolID: "gemini")
+                        geminiQuotaAccounts(quota)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                if let error = store.loadError {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.claude)
+                    Text(error)
+                        .font(.system(size: Theme.fontSize(12), weight: .medium))
+                        .foregroundStyle(Theme.tSecondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Spacer()
+            }
+            .frame(height: 90)
+        }
     }
 
     private func toolCards(for u: Usage) -> [ToolCardItem] {
@@ -1007,13 +1052,17 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(10)))
                 }
             }
-            ForEach(quota.accounts ?? [quota], id: \.account_id) { account in
-                if account.available {
-                    thinDivider
-                    providerQuotaContent(account, tint: Theme.gemini)
-                } else if account.status == "unavailable" {
-                    Text(L("暂时无法读取")).foregroundStyle(Theme.tTertiary)
-                }
+            geminiQuotaAccounts(quota)
+        }
+    }
+
+    private func geminiQuotaAccounts(_ quota: ProviderQuotaStat) -> some View {
+        ForEach(quota.accounts ?? [quota], id: \.account_id) { account in
+            if account.available {
+                thinDivider
+                providerQuotaContent(account, tint: Theme.gemini)
+            } else if account.status == "unavailable" {
+                Text(L("暂时无法读取")).foregroundStyle(Theme.tTertiary)
             }
         }
     }
@@ -3101,6 +3150,7 @@ struct PanelView: View {
     @State private var providerSettingsResult = ""
     @State private var providerReadID = UUID()
     @State private var providerReadPending = false
+    @State private var providerConfigPending = false
     @State private var openCodeGoSettingsError = ""
     @State private var grokBotAuthorizing = false
     @State private var grokBotAuthorizationResult = ""
@@ -3186,16 +3236,17 @@ struct PanelView: View {
               original == (deviceName, syncDir, autoSync, syncInterval, store.syncEnabled),
               originalConfig == store.syncManager.config else { return }
         if let persistedID = Self.validSyncDeviceID(cfg.device_id) {
-            configuredDeviceID = persistedID
-            deviceName = persistedID
-            store.syncManager.config = cfg
+            if configuredDeviceID != persistedID { configuredDeviceID = persistedID }
+            if deviceName != persistedID { deviceName = persistedID }
+            if store.syncManager.config != cfg { store.syncManager.config = cfg }
         }
         if let directory {
             if syncDir.isEmpty { syncDir = directory }
             if UserDefaults.standard.object(forKey: "syncEnabled") == nil { store.syncEnabled = true }
         }
-        if let auto = cfg.auto_sync { autoSync = auto }
-        syncInterval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
+        if let auto = cfg.auto_sync, autoSync != auto { autoSync = auto }
+        let interval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
+        if syncInterval != interval { syncInterval = interval }
         if store.syncEnabled && autoSync { store.startAutoSync(minutes: syncInterval) }
     }
 
@@ -3677,6 +3728,7 @@ struct PanelView: View {
                 settingsActionButton(icon: "checkmark.circle", title: L("保存 Provider 设置")) {
                     saveProviderSettings()
                 }
+                .disabled(providerConfigPending)
                 Spacer()
                 if !providerSettingsResult.isEmpty {
                     Text(providerSettingsResult)
@@ -3718,11 +3770,18 @@ struct PanelView: View {
     }
 
     private func loadProviderSettings(inBackground: Bool = false) {
-        sub2APIBaseURL = SyncManager.providerSetting("sub2api_base_url") ?? ""
-        zaiRegion = SyncManager.providerSetting("zai_region") ?? "global"
         let id = UUID()
         providerReadID = id
         providerReadPending = inBackground
+        providerConfigPending = inBackground
+        let originalURL = sub2APIBaseURL
+        let originalRegion = zaiRegion
+        let applySettings: ([String: String]) -> Void = { settings in
+            guard providerReadID == id else { return }
+            if sub2APIBaseURL == originalURL { sub2APIBaseURL = settings["sub2api_base_url"] ?? "" }
+            if zaiRegion == originalRegion { zaiRegion = settings["zai_region"] ?? "global" }
+            providerConfigPending = false
+        }
         let read = {
             (ProviderCredentialStore.token(for: .sub2api) != nil,
              ProviderCredentialStore.token(for: .zai) != nil,
@@ -3735,10 +3794,13 @@ struct PanelView: View {
         }
         if inBackground {
             DispatchQueue.global(qos: .utility).async {
+                let settings = SyncManager.providerSettings()
+                DispatchQueue.main.async { applySettings(settings) }
                 let flags = read()
                 DispatchQueue.main.async { apply(flags) }
             }
         } else {
+            applySettings(SyncManager.providerSettings())
             apply(read())
         }
     }

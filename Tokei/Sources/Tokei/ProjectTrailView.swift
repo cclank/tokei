@@ -22,13 +22,15 @@ final class ProjectTrailStore: ObservableObject {
             var args = ["--projects", "--stream-ports"]
             if preferCache { args.append("--prefer-cache") }
             var receivedRows = false
-            let result = DataLoader.runScriptRaw(args: args, timeout: 90) { data in
-                guard let rows = try? JSONDecoder().decode([TrailProject].self, from: data) else { return }
-                let index = TrailProjectIndex(rows)
-                receivedRows = true
-                DispatchQueue.main.async {
-                    if !self.ports.isEmpty { self.ports = [:] }
-                    self.index = index
+            let result = DataLoader.runScriptRaw(args: args, timeout: 90) { pipe in
+                ProjectTrailOutput.readPorts(from: pipe) { data in
+                    guard let rows = try? JSONDecoder().decode([TrailProject].self, from: data) else { return }
+                    let index = TrailProjectIndex(rows)
+                    receivedRows = true
+                    DispatchQueue.main.async {
+                        if !self.ports.isEmpty { self.ports = [:] }
+                        self.index = index
+                    }
                 }
             }
             let ports = result.stdout.isEmpty ? [:] : try? JSONDecoder().decode([String: [Int]].self, from: Data(result.stdout.utf8))

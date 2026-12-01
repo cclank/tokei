@@ -49,6 +49,44 @@ class ProviderQuotaTests(unittest.TestCase):
         USAGE.ANTIGRAVITY_SCAN_CACHE = str(root / "antigravity_scan_cache.json")
         USAGE.ANTIGRAVITY_CREDENTIALS_CACHE = str(root / "antigravity_credentials.json")
 
+    def test_streamed_account_arrives_while_first_instance_is_pending(self):
+        import threading
+        slow_released = threading.Event()
+        slow_finished = threading.Event()
+        cached = {"account": "Slow", "account_id": "slow", "available": True, "updated": int(USAGE._time.time())}
+        fresh = dict(cached, account="Fast", account_id="fast")
+        saved = {"quota": cached, "marker": "s", "endpoint": 0}
+        def fetch(process, saved_by_marker, retries, now):
+            if process["pid"] == 1:
+                released = slow_released.wait(2)
+                slow_finished.set()
+                if not released:
+                    raise AssertionError("the first account blocked the second account's update")
+                return {"quota": dict(cached, stale=True), "marker": "s"}, RuntimeError("timeout")
+            return {"quota": fresh, "marker": "f", "endpoint": 0}, None
+        received = []
+        def preview(line, *, flush):
+            self.assertTrue(flush)
+            self.assertFalse(slow_finished.is_set())
+            prefix, payload = line.split("\t", 1)
+            self.assertEqual(prefix, "antigravity")
+            received.append(json.loads(payload))
+            slow_released.set()
+        with mock.patch.object(USAGE, "_provider_quota_enabled", return_value=True), \
+             mock.patch.object(USAGE, "_antigravity_running_processes", return_value=[{"pid": 1}, {"pid": 2}]), \
+             mock.patch.object(USAGE, "_cached_provider_quota", return_value={"entries": [saved]}), \
+             mock.patch.object(USAGE, "_save_provider_quota_cache"), \
+             mock.patch.object(USAGE, "_antigravity_instance_quota", side_effect=fetch), \
+             mock.patch.object(USAGE.sys, "argv", ["usage", "--json", "--stream-antigravity"]), \
+             mock.patch("builtins.print", side_effect=preview):
+            final = USAGE.scan_antigravity_quota()
+        self.assertEqual(len(received), 1)
+        self.assertTrue(slow_released.is_set())
+        self.assertEqual([(q["account_id"], q.get("stale", False)) for q in received[0]["accounts"]],
+                         [("fast", False), ("slow", True)])
+        self.assertEqual(final["account_id"], "fast")
+        self.assertEqual([q["updated"] for q in final["accounts"]], [fresh["updated"], cached["updated"]])
+
     def test_provider_queries_are_opt_in_except_local_antigravity(self):
         with tempfile.TemporaryDirectory() as tmp:
             USAGE._USER_DIR = tmp

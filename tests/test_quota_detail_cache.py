@@ -209,6 +209,75 @@ class QuotaDetailCacheTests(unittest.TestCase):
         check(updated, [1, 2, 3])
         self.assertEqual(sum(day["in"] for day in files["independent"]["days"].values()), 3)
 
+    def test_codex_seeks_boundary_days_with_replays_and_interleaved_dates(self):
+        def row(n, day):
+            return [f"2026-07-{day:02d}T12:00:00Z", f"2026-07-{day:02d}", 0, 0, 0, 0, n, 0, 0, 0, 0.1, "模型"]
+        records = [row(1, 1), row(2, 2), row(3, 3), row(4, 4), row(5, 2), row(6, 5), row(7, 6)]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp, "c.json"))):
+            entry = {"drop_count": 2, "canonical": True, "event_count": len(records)}
+            cache = {"codex": {"s": entry}}
+            size = USAGE._codex_write_event_cache("s", records[:4], index_entry=entry)
+            USAGE._codex_append_event_cache("s", records[4:], size, index_entry=entry)
+            spans = [(0, 2000000000)]
+            for days in ({"2026-07-02", "2026-07-03"}, {"2026-07-05"}, set()):
+                expected = [r for r in USAGE._quota_codex_events(spans, cache) if r[1] in days]
+                with mock.patch.object(USAGE.json, "loads", wraps=json.loads) as decode:
+                    actual = USAGE._quota_codex_events(spans, cache, days=days)
+                self.assertEqual(actual, expected)
+                if days == {"2026-07-05"}:
+                    self.assertEqual(decode.call_count, 1)
+            index = entry["quota_index"]
+            bounds = index.pop("bounds")
+            index.pop("count")
+            self.assertTrue(USAGE._codex_upgrade_day_bounds("s", index))
+            self.assertEqual(index["bounds"], bounds)
+            path = Path(USAGE._codex_event_cache_path("s"))
+            with path.open("r+b") as handle:
+                handle.truncate(size)
+            self.assertFalse(USAGE._codex_upgrade_day_bounds("s", index))
+            self.assertEqual(list(USAGE._codex_quota_rows("s", entry, {"2026-07-05"})), records[2:4])
+            # A stale index cannot skip rewrites, even when the replacement has different dates.
+            USAGE._codex_write_event_cache("s", [row(9, 6)] * 3)
+            self.assertEqual([r[2] for r in USAGE._quota_codex_events(spans, cache, days={"2026-07-06"})], [9])
+
+    def test_month_long_session_only_decodes_the_two_requested_boundary_days(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp, "c.json"))):
+            entry = {}
+            rows = [[f"2026-03-{day:02d}T12:00:00Z", f"2026-03-{day:02d}", event]
+                    for day in range(1, 31) for event in range(128)]
+            USAGE._codex_write_event_cache("session", rows, index_entry=entry)
+            days = {"2026-03-08", "2026-03-15"}
+            def read(current):
+                with mock.patch.object(USAGE.json, "loads", wraps=json.loads) as decode:
+                    result = [r for r in USAGE._codex_quota_rows("session", current, days) if r[1] in days]
+                    return result, decode.call_count
+            index = entry["quota_index"]
+            legacy = {"quota_index": {"days": index["days"], "file": index["file"]}}
+            expected, before = read(legacy)
+            actual, after = read(entry)
+            self.assertEqual(actual, expected)
+            self.assertEqual((before, after), (3840, 256))
+
+    def test_legacy_day_bounds_resume_across_refreshes_and_a_verified_append(self):
+        rows = [[f"2026-01-0{n}T12:00:00Z", f"2026-01-0{n}", n] for n in range(1, 5)]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp, "c.json"))):
+            entry = {}
+            size = USAGE._codex_write_event_cache("s", rows[:3], index_entry=entry)
+            index = entry["quota_index"]
+            index.pop("bounds")
+            index.pop("count")
+            self.assertTrue(USAGE._codex_upgrade_day_bounds("s", index, byte_budget=1))
+            self.assertEqual(index["building"]["count"], 1)
+            self.assertNotIn("bounds", index)
+            USAGE._codex_append_event_cache("s", rows[3:], size, index_entry=entry)
+            index = entry["quota_index"]
+            self.assertEqual(index["building"]["count"], 1)
+            for _ in range(3):
+                self.assertTrue(USAGE._codex_upgrade_day_bounds("s", index, byte_budget=1))
+            self.assertNotIn("building", index)
+            self.assertEqual(index["count"], 4)
+            self.assertEqual(list(USAGE._codex_quota_rows("s", entry, {rows[-1][1]})), rows[-1:])
+
     def test_codex_day_index_requires_matching_event_file_and_survives_appends(self):
         def row(day):
             return [day + "T12:00:00Z", day, 100, 80, 5, 0, 100, 80, 5, 0, 0.5, "gpt-5"]

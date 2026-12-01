@@ -548,16 +548,23 @@ final class DataLoader {
         return nil
     }
 
-    static func load(_ completion: @escaping (Usage?) -> Void) {
+    static func load(onAntigravity: @escaping (ProviderQuotaStat) -> Void, _ completion: @escaping (Usage?) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            let usage = runScript()
+            let usage = runScript(args: ["--json", "--no-sync-snapshot", "--stream-antigravity"]) { pipe in
+                UsageRefreshOutput.read(from: pipe) { data in
+                    guard let quota = try? JSONDecoder().decode(ProviderQuotaStat.self, from: data),
+                          quota.available, quota.accounts?.isEmpty == false else { return }
+                    DispatchQueue.main.async { onAntigravity(quota) }
+                }
+            }
             DispatchQueue.main.async { completion(usage) }
         }
     }
 
-    static func runScript(args: [String] = ["--json", "--no-sync-snapshot"]) -> Usage? {
+    static func runScript(args: [String] = ["--json", "--no-sync-snapshot"],
+                          readOutput: ((FileHandle) -> Data)? = nil) -> Usage? {
         // Large first-time indexes may need several minutes; cached UI remains available.
-        let result = runScriptRaw(args: args, timeout: 600)
+        let result = runScriptRaw(args: args, timeout: 600, readOutput: readOutput)
         guard !result.timedOut, result.exitCode == 0 else {
             fputs("Tokei script failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n\(result.stderr)\n", stderr)
             return nil
@@ -755,7 +762,7 @@ final class DataLoader {
     }
 
     static func runScriptRaw(args: [String] = ["--json", "--no-sync-snapshot"], timeout: TimeInterval = 8,
-                             projectRows: ((Data) -> Void)? = nil) -> ScriptResult {
+                             readOutput: ((FileHandle) -> Data)? = nil) -> ScriptResult {
         let deepSeekSessions = prepareDeepSeekHarnessSessions()
         let proc = Process()
         if pythonPath == "/usr/bin/env" {
@@ -779,7 +786,7 @@ final class DataLoader {
         }
         let localOnly = args.contains("--local-only")
         let openCodeGoLookup = args.contains("--json") &&
-            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" }
+            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity" }
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_QUOTA")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE")
@@ -815,7 +822,7 @@ final class DataLoader {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
 
         let output = outPipe.fileHandleForReading
-        let outData = projectRows.map { ProjectTrailOutput.readPorts(from: output, receiveRows: $0) }
+        let outData = readOutput?(output)
             ?? output.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()

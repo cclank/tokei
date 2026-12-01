@@ -7,6 +7,7 @@ import ServiceManagement
 final class Store: ObservableObject {
     private(set) var usageRevision: UInt64 = 0
     @Published var usage: Usage? { didSet { usageRevision &+= 1 } }
+    let antigravityUpdates = AntigravityRefreshState()
     @Published var localUsage: Usage?
     @Published var allDevicesUsage: Usage?
     @Published var lastUpdated: String = L("加载中…")
@@ -127,9 +128,12 @@ final class Store: ObservableObject {
     private func performRefresh() {
         lastRefreshStartedAt = Date()
         let startedAt = lastRefreshStartedAt
-        DataLoader.load { [weak self] u in
+        DataLoader.load(onAntigravity: { [weak self] quota in
+            self?.antigravityUpdates.quota = quota
+        }) { [weak self] u in
             guard let self = self else { return }
             guard let local = u else {
+                self.antigravityUpdates.markStale()
                 let hadPendingRefresh = self.refreshPending
                 let willRetry = self.usage == nil && self.retryCount < 3
                 if willRetry {
@@ -185,6 +189,7 @@ final class Store: ObservableObject {
         lastRefreshDuration = Date().timeIntervalSince(startedAt)
         retryCount = 0
         loadError = nil
+        if antigravityUpdates.quota != nil { antigravityUpdates.quota = nil }
         localUsage = local
         peers = report.peers
         peerLoadIssues = report.issues

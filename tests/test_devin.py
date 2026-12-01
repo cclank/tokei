@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -396,7 +397,7 @@ class DevinCLIUsageTests(unittest.TestCase):
             b = self.assistant(None, {"input_tokens": 20}, created)
             self.create_db(db, [("a", a, epoch), ("b", b, epoch)],
                            sessions=[("a", "gemini-4-argon"), ("b", "claude-opus-5-5")])
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("ALTER TABLE sessions ADD COLUMN last_activity_at INTEGER")
                 conn.execute("CREATE INDEX idx_message_nodes_session ON message_nodes(session_id)")
@@ -409,7 +410,7 @@ class DevinCLIUsageTests(unittest.TestCase):
             self.assertEqual(set(entry["partitions"]), {"a", "b"})
 
             appended = self.assistant(None, {"input_tokens": 30}, created)
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("INSERT INTO message_nodes VALUES (NULL, 'b', 3, NULL, ?, ?)",
                              (json.dumps(appended), epoch))
             with mock.patch.object(USAGE, "_devin_days_from_rows", wraps=USAGE._devin_days_from_rows) as parse:
@@ -420,7 +421,7 @@ class DevinCLIUsageTests(unittest.TestCase):
             self.assertEqual(latest["days"], USAGE._scan_devin_cli_database(str(db)))
 
             amended = self.assistant(None, {"input_tokens": 40}, created)
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("UPDATE message_nodes SET chat_message = ? WHERE session_id = 'a'",
                              (json.dumps(amended),))
             USAGE.scan_devin(bounds, cache)

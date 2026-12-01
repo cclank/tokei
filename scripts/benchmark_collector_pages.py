@@ -171,6 +171,8 @@ def main():
                           help="measure first and repeat reads with a week of minute samples and 104 cycles")
     workload.add_argument("--codex-multiday", action="store_true",
                           help="measure subscription detail with each Codex session spread over 14 calendar days")
+    workload.add_argument("--multiday-dashboard", action="store_true",
+                          help="measure local refreshes and opening dashboard periods with 14-day Codex sessions")
     options = parser.parse_args()
     if options.samples < 1:
         parser.error("samples must be positive")
@@ -194,14 +196,17 @@ def main():
         scenarios = [(name, ["--quota-detail"]) for name in ("first subscription detail", "repeat subscription detail")]
     elif options.upgrade_quota or options.codex_multiday:
         scenarios = [("subscription detail", ["--quota-detail"])]
-    elif options.refresh_workload:
+    elif options.refresh_workload or options.multiday_dashboard:
         local = ["--json", "--no-sync-snapshot", "--local-only"]
         scenarios = [("unchanged local refresh", local), ("active local refresh", local)]
+    if options.multiday_dashboard:
+        scenarios.extend((f"dashboard {period}", ["--dashboard", "--period", period])
+                         for period in ("1d", "7d", "all"))
     with tempfile.TemporaryDirectory() as tmp:
         now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
         builds = [
             prepare(Path(tmp) / version, ref, now, options.events_per_session, options.gemini_events_per_session,
-                    cost_state_interval=options.cost_state_interval, codex_multiday=options.codex_multiday,
+                    cost_state_interval=options.cost_state_interval, codex_multiday=options.codex_multiday or options.multiday_dashboard,
                     seed_cache_from=options.baseline if ref is None and options.upgrade_quota else None)
             for version, ref in [("baseline", options.baseline), ("current", None)]
         ]
@@ -234,13 +239,15 @@ def main():
                         elapsed, total_ms = elapsed
                         if i >= 2:
                             port_times[k].append(total_ms)
-                    if options.refresh_workload:
-                        value = {tool: value[tool]["ranges"] for tool in ("claude", "codex", "gemini") if tool in value}
+                    if name.endswith("local refresh"):
+                        ranges = {tool: value[tool]["ranges"] for tool in ("claude", "codex", "gemini") if tool in value}
                         expected = 64 * options.events_per_session + (i + 1 if name == "active local refresh" else 0)
-                        assert value["claude"]["all"]["in"] == expected * 800
+                        assert ranges["claude"]["all"]["in"] == expected * 800
                         interval = options.cost_state_interval
                         side_tokens = 64 * (options.events_per_session // interval) * interval if interval else 0
-                        assert value["claude"]["all"]["out"] == expected * 200 + side_tokens
+                        assert ranges["claude"]["all"]["out"] == expected * 200 + side_tokens
+                        if not options.multiday_dashboard:
+                            value = ranges
                     if name.endswith("subscription detail"):
                         value.pop("now")
                         assert len(value["cycles"]) == 104

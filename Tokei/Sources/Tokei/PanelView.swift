@@ -2837,46 +2837,23 @@ struct PanelView: View {
 
     struct FlowLayout: Layout {
         var spacing: CGFloat = 4
-        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            let rows = computeRows(proposal: proposal, subviews: subviews)
-            let height = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
-                let rowHeight = pair.element.map { $0.size.height }.max() ?? 0
-                return acc + rowHeight + (pair.offset > 0 ? spacing : 0)
-            }
-            return CGSize(width: proposal.width ?? 0, height: height)
+        func makeCache(subviews: Subviews) -> ChipFlowLayoutCache {
+            ChipFlowLayoutCache(sizes: subviews.map { $0.sizeThatFits(.unspecified) })
         }
-        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-            let rows = computeRows(proposal: proposal, subviews: subviews)
-            var y = bounds.minY
-            for row in rows {
-                let rowHeight = row.map { $0.size.height }.max() ?? 0
-                var x = bounds.minX
-                for item in row {
-                    item.subview.place(at: CGPoint(x: x, y: y + (rowHeight - item.size.height) / 2),
-                                       proposal: ProposedViewSize(item.size))
-                    x += item.size.width + spacing
-                }
-                y += rowHeight + spacing
-            }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ChipFlowLayoutCache) -> CGSize {
+            cache.arrange(width: proposal.width, spacing: spacing)
+            return CGSize(width: proposal.width ?? 0, height: cache.height)
         }
-        private struct RowItem {
-            let subview: LayoutSubview
-            let size: CGSize
-        }
-        private func computeRows(proposal: ProposedViewSize, subviews: Subviews) -> [[RowItem]] {
-            let maxW = proposal.width ?? .infinity
-            var rows: [[RowItem]] = [[]]
-            var x: CGFloat = 0
-            for sv in subviews {
-                let size = sv.sizeThatFits(.unspecified)
-                if !rows[rows.count - 1].isEmpty && x + size.width > maxW {
-                    rows.append([])
-                    x = 0
-                }
-                rows[rows.count - 1].append(RowItem(subview: sv, size: size))
-                x += size.width + spacing
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews,
+                           cache: inout ChipFlowLayoutCache) {
+            cache.arrange(width: proposal.width, spacing: spacing)
+            for index in subviews.indices {
+                let origin = cache.origins[index]
+                subviews[index].place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
+                                      proposal: ProposedViewSize(cache.sizes[index]))
             }
-            return rows
         }
     }
 

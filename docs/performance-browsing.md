@@ -406,3 +406,47 @@ python scripts/benchmark_antigravity_accounts.py --baseline 8516f13 --samples 35
 python scripts/benchmark_collector_pages.py --baseline 8516f13 --samples 35 --events-per-session 512 --gemini-events-per-session 128 --codex-multiday
 python scripts/benchmark_collector_pages.py --baseline 8516f13 --samples 30 --events-per-session 512 --gemini-events-per-session 128 --upgrade-quota
 ```
+
+### 跨日采集、仪表盘重开与热力图切换
+
+基线为 `b4b0abe`。Linux x86_64、Python 3.12.14，Claude 和 Codex 各有 64 个会话、每个 512 条请求，Gemini 有 64 个会话、每个 256 条消息。每个 Codex 会话横跨 14 天，每 8 条 Claude 请求有一条累计费用记录。使用 macOS 客户端的 Python 启动器，每个版本预热两次，再交替运行 60 次。时间包含启动子进程与生成 JSON，每轮比较完整返回值。活跃采集场景每轮向一个 Claude 会话追加一条请求。
+
+| 操作 | 旧 P50（ms） | 新 P50（ms） | 旧 P95（ms） | 新 P95（ms） |
+|---|---:|---:|---:|---:|
+| 日志未变，本地采集 | 114.44 | 81.28 | 187.53 | 94.39 |
+| 追加一条请求，本地采集 | 253.23 | 215.33 | 301.98 | 259.58 |
+| 打开今日仪表盘 | 56.89 | 46.99 | 77.99 | 58.89 |
+| 打开本周仪表盘 | 56.28 | 46.63 | 67.90 | 53.52 |
+| 打开全部历史仪表盘 | 73.36 | 67.31 | 90.66 | 84.71 |
+
+同一数据集另测了 32 轮订阅详情，核对 104 个周期以及除生成时间以外的完整返回值。P50 为 88.07 → 92.51 ms，P95 为 122.22 → 116.84 ms，两项指标方向不同。单独剖析追加一条 Claude 请求时的采集，读取扫描分片累计耗时约 170 ms，其中大部分花在 JSON 解码；这条路径还会读取其他会话的事件。
+
+在相同的跨日样本上单独采集函数调用计数。日志未变时，`_ledger_values` 从 20,760 次降至 3,096 次，`_ledger_merge_sources` 从 375 次降至 45 次。Codex 普通和 Reserve 各自按来源对账。超过来源保留期的日期只有在所有保留字段完全匹配时才复用结果。切换到短周期时，仪表盘先按日期排除范围外的会话和账本记录。
+
+原生仪表盘在后台解码时建立日期索引和本机模型排名。日期索引引用原始数组中的行号，各时间范围保留自己的快照。切换到多设备时仍然合并当前设备数据。周、月、年热力图共用日期缓存，换日、日历、语言区域或时区变化都会使缓存失效。月图、年图在内容完成布局后滚到最新日期，去掉了原来的 300 ms 定时等待。首页工具标签的测量与摆放共用尺寸和坐标。
+
+使用 Swift 6.0.3 的优化构建，连续生成一次月图和一次年图的日期标签，每批预热后测 200 组，旧版和新版交替先运行，共五批，取各批分位数的中位数。已逐项核对新旧版日期和周首留白。此项计时覆盖 Foundation 的日期处理。SwiftUI 首帧、设置页切换和滚动帧时间仍需 Mac 真机测量。
+
+| 月图加年图 | 旧 P50（ms） | 新 P50（ms） | 旧 P95（ms） | 新 P95（ms） |
+|---|---:|---:|---:|---:|
+| 每组新建缓存 | 1.172 | 1.183 | 1.486 | 1.361 |
+| 已经打开过两种范围 | 1.176 | 0.009 | 1.361 | 0.009 |
+
+复现命令在仓库根目录执行。
+
+```sh
+python scripts/benchmark_collector_pages.py --baseline b4b0abe --samples 60 \
+  --events-per-session 512 --gemini-events-per-session 256 --cost-state-interval 8 --multiday-dashboard
+
+bench_dir=$(mktemp -d)
+src=Tokei/Sources/Tokei/DashboardHeatmapDates.swift
+git show "b4b0abe:$src" > "$bench_dir/previous.swift"
+swiftc -O "$bench_dir/previous.swift" scripts/benchmark_heatmap_switch.swift -o "$bench_dir/old"
+swiftc -O "$src" scripts/benchmark_heatmap_switch.swift -o "$bench_dir/new"
+"$bench_dir/old" --dates > "$bench_dir/old.json"
+"$bench_dir/new" --dates > "$bench_dir/new.json"
+cmp "$bench_dir/old.json" "$bench_dir/new.json"
+for pair in 'old new' 'new old' 'old new' 'new old' 'old new'; do
+  for version in $pair; do "$bench_dir/$version"; done
+done
+```

@@ -10,6 +10,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class NativeBrowsingTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
+    def test_dashboard_payload_rankings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp, "dashboard-payload-check")
+            subprocess.run(["swiftc", "-module-cache-path", str(Path(tmp, "modules")),
+                            str(ROOT / "Tokei/Sources/Tokei/DashboardPayload.swift"),
+                            str(ROOT / "tests/swift/DashboardPayloadCheck.swift"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
     def test_project_search_and_dashboard_calendar(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "native-browsing-check"
@@ -17,7 +26,7 @@ class NativeBrowsingTests(unittest.TestCase):
             subprocess.run([
                 "swiftc", "-module-cache-path", str(Path(tmp) / "modules"),
                 str(src / "UsageRefreshOutput.swift"), str(src / "ProjectTrailOutput.swift"), str(src / "TrailProjectIndex.swift"),
-                str(src / "DashboardHeatmapDates.swift"), str(src / "DashboardStreak.swift"),
+                str(src / "ChipFlowLayoutCache.swift"), str(src / "DashboardHeatmapDates.swift"), str(src / "DashboardStreak.swift"),
                 str(ROOT / "tests/swift/NativeBrowsingCheck.swift"), "-o", str(binary),
             ], check=True)
             subprocess.run([str(binary)], check=True)

@@ -976,7 +976,12 @@ TOKEN_FIELDS = ("in", "out", "cr", "cw", "reason")
 
 def nice_model(m: str) -> str:
     """claude-opus-4-7 → Opus 4.7;<synthetic> → 合成;其它去前缀/-free 后美化。"""
-    if not m or m == "<synthetic>":
+    return _nice_model_label(m or "<synthetic>")
+
+
+@lru_cache(maxsize=512)
+def _nice_model_label(m):
+    if m == "<synthetic>":
         return "合成"
     if m == "unknown":
         return "未知"
@@ -2022,7 +2027,7 @@ def _ledger_same(left, right, skip=()):
     return left == right
 
 
-def ledger_reconcile(tool, live_days, source_days=None):
+def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=False):
     """对账:live_days={day: day_dict}(现存日志实时聚合,任意字段结构)。
 
     返回 {day: day_data} 的完整视图:
@@ -2046,7 +2051,7 @@ def ledger_reconcile(tool, live_days, source_days=None):
         for source, days in source_days.items():
             source_id = hashlib.sha256(str(source).encode()).hexdigest()
             for dk, day in days.items():
-                by_day.setdefault(dk, {})[source_id] = _ledger_values({}, day)
+                by_day.setdefault(dk, {})[source_id] = day if normalized_totals else _ledger_values({}, day)
         for dk in stored.keys() | live_days.keys() | by_day.keys():
             kept = stored.get(dk)
             current = by_day.get(dk, {})
@@ -2062,6 +2067,17 @@ def ledger_reconcile(tool, live_days, source_days=None):
                 merged[dk] = value
                 continue
             kept_sources = kept.get("_sources") if isinstance(kept, dict) else None
+            if (normalized_totals and kept and dk < source_cutoff and "_sources" not in kept
+                    and (tool != "codex" or ("cached" in kept and "reason" in kept))):
+                # Codex only consumes the counters. If every retained field is exactly accounted
+                # for, reconstructing a zero legacy remainder and its temporary sources adds nothing.
+                snapshots = iter(current.values())
+                live = next(snapshots)
+                for snapshot in snapshots:
+                    live = _ledger_values(live, snapshot)
+                if live == kept:
+                    merged[dk] = kept
+                    continue
             if isinstance(kept_sources, dict) and all(
                     kept_sources.get(source_id) == snapshot
                     for source_id, snapshot in current.items()):
@@ -4743,8 +4759,15 @@ def _codex_split_day(day):
     return main, reserve
 
 
+def _codex_merge_split_day(previous, row):
+    # A freshly split single-model row already owns its counters and 24 hourly bins.
+    # Historical rows and performance histograms still need ledger normalization.
+    if previous is None and len(row["models"]) == 1 and "perf" not in row:
+        return row
+    return _ledger_values(previous or {}, row)
+
+
 def _codex_split_sources(file_cache):
-    main_days, reserve_days = {}, {}
     main_sources, reserve_sources = {}, {}
     main_sessions, reserve_sessions = {}, {}
     for path, entry in file_cache.items():
@@ -4753,29 +4776,23 @@ def _codex_split_sources(file_cache):
         identity = str(entry.get("session_id") or path)
         for dk, day in (entry.get("days") or {}).items():
             main, reserve = _codex_split_day(day)
-            has_main = _codex_day_has_usage(main)
-            has_reserve = _codex_day_has_usage(reserve)
-            if has_main:
-                main_days[dk] = _ledger_values(main_days.get(dk, {}), main)
-                main_sessions.setdefault(dk, set()).add(identity)
-            if has_reserve:
-                reserve_days[dk] = _ledger_values(reserve_days.get(dk, {}), reserve)
-                reserve_sessions.setdefault(dk, set()).add(identity)
-            if has_main:
-                source_days = main_sources.setdefault(identity, {})
-                source_days[dk] = _ledger_values(source_days.get(dk, {}), main)
-                source_days[dk]["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
-                source_days[dk]["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
-            if has_reserve:
-                source_days = reserve_sources.setdefault(identity, {})
-                source_days[dk] = _ledger_values(source_days.get(dk, {}), reserve)
-                source_days[dk]["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
-                source_days[dk]["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
-    return main_days, reserve_days, main_sources, reserve_sources, main_sessions, reserve_sessions
+            for row, sources, sessions in ((main, main_sources, main_sessions),
+                                           (reserve, reserve_sources, reserve_sessions)):
+                if not _codex_day_has_usage(row):
+                    continue
+                sessions.setdefault(dk, set()).add(identity)
+                source_days = sources.setdefault(identity, {})
+                snapshot = _codex_merge_split_day(source_days.get(dk), row)
+                snapshot["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
+                snapshot["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
+                source_days[dk] = snapshot
+    return main_sources, reserve_sources, main_sessions, reserve_sessions
 
 
 def _codex_migrate_mixed_ledger(main_sources, reserve_sources):
     """Replace pre-split Codex source snapshots using the reconstructed v7 split."""
+    if not reserve_sources:
+        return
     stored = _load_ledger().setdefault("tools", {}).setdefault("codex", {})
     main_by_day, reserve_by_day = {}, {}
     for target, sources in ((main_by_day, main_sources), (reserve_by_day, reserve_sources)):
@@ -4825,20 +4842,24 @@ def _codex_migrate_mixed_ledger(main_sources, reserve_sources):
         _ledger_mark_dirty()
 
 
-def _codex_accounted_day_pools(cache):
+def _codex_accounted_day_pools(cache, cutoff=None):
     """Split each cached session day once and reconcile each pool with its own retained ledger."""
     main, reserve = {}, {}
     for entry in cache.get("codex", {}).values():
         if not isinstance(entry, dict):
             continue
         for dk, day in (entry.get("days") or {}).items():
+            if cutoff and dk < cutoff:
+                continue
             main_day, reserve_day = _codex_split_day(day)
             for live, selected in ((main, main_day), (reserve, reserve_day)):
                 if _codex_day_has_usage(selected):
-                    live[dk] = _ledger_values(live.get(dk, {}), selected)
+                    live[dk] = _codex_merge_split_day(live.get(dk), selected)
     ledger = _load_ledger().get("tools", {})
     for live, tool in ((main, "codex"), (reserve, "codex_reserve")):
         for dk, kept in ledger.get(tool, {}).items():
+            if cutoff and dk < cutoff:
+                continue
             if dk not in live or _ledger_day_total(kept) >= _ledger_day_total(live[dk]):
                 live[dk] = kept
     return main, reserve
@@ -6028,13 +6049,14 @@ def scan_codex(bounds, cache, local_only=False):
         if d >= year_d: ks.append("year")
         return ks
 
-    (live_days, live_reserve_days, main_sources, reserve_sources,
-     main_sessions, reserve_sessions) = _codex_split_sources(canonical_fc)
+    main_sources, reserve_sources, main_sessions, reserve_sessions = _codex_split_sources(canonical_fc)
     _codex_migrate_mixed_ledger(main_sources, reserve_sources)
 
-    merged_days = ledger_reconcile("codex", live_days, main_sources)
+    # Preserve scanner day order for floating-point sums. All counters are already in the sources.
+    merged_days = ledger_reconcile("codex", dict.fromkeys(main_sessions, {}), main_sources,
+                                   normalized_totals=True)
     merged_reserve_days = ledger_reconcile(
-        "codex_reserve", live_reserve_days, reserve_sources)
+        "codex_reserve", dict.fromkeys(reserve_sessions, {}), reserve_sources, normalized_totals=True)
 
     def _assemble_codex_ranges(target, days, sessions):
         for dk, day in days.items():
@@ -20341,7 +20363,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                 m["in"] += mv.get("in", 0); m["out"] += mv.get("out", 0)
                 m["cr"] += mv.get("cr", 0); m["cw"] += mv.get("cw", 0)
 
-    main_days, reserve_days = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache)
+    main_days, reserve_days = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache, cutoff)
     for dk, day in main_days.items():
         if cutoff and dk < cutoff:
             continue
@@ -20934,7 +20956,7 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
                 model_tok[nm] = model_tok.get(nm, 0) + token_total(mv)
 
     # --- Codex + Luna Reserve (in includes cached; out includes reasoning) ---
-    pools = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache)
+    pools = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache, cutoff)
     for days, suffix in zip(pools, ("Codex", "Codex Reserve")):
         for dk, day in days.items():
             if cutoff and dk < cutoff:
@@ -22363,7 +22385,7 @@ def quota_detail():
 
 def build_dashboard(period="all"):
     cache = _load_dashboard_cache()
-    codex_days = _codex_accounted_day_pools(cache)
+    codex_days = _codex_accounted_day_pools(cache, _period_cutoff(period))
     result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days)
     result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days)
     return result

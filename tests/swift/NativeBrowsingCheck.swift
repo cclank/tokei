@@ -104,11 +104,32 @@ struct NativeBrowsingCheck {
         precondition(search().ages["2026-11-01"] == 1)
         precondition(TrailProjectIndex([]).display(query: "", pins: []).earliest == "?")
 
+        var chips = ChipFlowLayoutCache(sizes: [CGSize(width: 7, height: 2), CGSize(width: 3, height: 4),
+                                               CGSize(width: 15, height: 3)])
+        for _ in 0..<2 {
+            chips.arrange(width: 12, spacing: 2)
+            precondition(chips.height == 9 && chips.origins == [CGPoint(x: 0, y: 1),
+                                                                 CGPoint(x: 9, y: 0), CGPoint(x: 0, y: 6)])
+        }
+        chips.arrange(width: nil, spacing: 2)
+        precondition(chips.height == 4 && chips.origins.last == CGPoint(x: 14, y: 0.5))
+        chips.arrange(width: 12, spacing: 3)
+        precondition(chips.height == 15 && chips.origins.last == CGPoint(x: 0, y: 12))
+        chips.arrange(width: 0, spacing: 0)
+        precondition(chips.height == 9)
+        var empty = ChipFlowLayoutCache(sizes: [])
+        empty.arrange(width: nil, spacing: 4)
+        precondition(empty.origins.isEmpty && empty.height == 0)
+
         let grid = DashboardHeatmapDates()
         calendar.timeZone = TimeZone(identifier: "America/New_York")!
         let year = grid.columns(days: 371, now: now, calendar: calendar, locale: locale)
         let dates = year.compactMap { $0 }
         precondition(dates.count == 371 && Set(dates).count == 371 && dates.last == "2026-11-01")
+        precondition(Array(grid.columns(days: 7, now: now, calendar: calendar, locale: locale).suffix(7))
+                     == Array(year.suffix(7)))
+        _ = grid.columns(days: 35, now: now, calendar: calendar, locale: locale)
+        precondition(grid.columns(days: 371, now: now, calendar: calendar, locale: locale) == year)
         precondition(year.count.isMultiple(of: 7), "Sunday ends a Monday-first column")
         precondition(grid.columns(days: 371, now: later, calendar: calendar, locale: locale).last! == "2026-11-02")
         precondition(grid.columns(days: 35, now: now, calendar: calendar, locale: locale).compactMap { $0 }.count == 35)

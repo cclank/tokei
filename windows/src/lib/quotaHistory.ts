@@ -484,7 +484,7 @@ export function quotaHistoryPoints(): QuotaHistoryPoint[] {
   return published;
 }
 
-function firstAtOrAfter(points: QuotaHistoryPoint[], since: number): number {
+export function firstAtOrAfter(points: QuotaHistoryPoint[], since: number): number {
   let low = 0;
   let high = points.length;
   while (low < high) {

@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { L } from "../lib/i18n";
 import { usePrefsVersion } from "../lib/prefs";
-import { quotaHistoryPointsSince, useQuotaHistory } from "../lib/quotaHistory";
+import { useQuotaHistory } from "../lib/quotaHistory";
 import { useUsageStore } from "../lib/store";
 import { Card, HStack, VStack } from "../ui/kit";
 import { fs, T } from "../ui/theme";
@@ -20,7 +20,7 @@ import {
   toolTint,
 } from "./quotaHistory/curveSections";
 import { loadQuotaDetail, useQuotaDetail, type QuotaDailyPoint } from "./quotaHistory/detail";
-import { ANTIGRAVITY_WINDOWS, dailyConsumption, projectQuotaHistory, QUOTA_HISTORY_TOOLS, type QuotaHistoryTool } from "./quotaHistory/projection";
+import { ANTIGRAVITY_WINDOWS, dailyConsumption, recentQuotaProjection, QUOTA_HISTORY_TOOLS, type QuotaHistoryTool } from "./quotaHistory/projection";
 import { QuotaHistoryChart } from "./quotaHistory/QuotaChart";
 
 /** 跨度（小时）。 */
@@ -106,10 +106,7 @@ function QuotaCurveSection({ tool, span }: { tool: QuotaHistoryTool; span: Quota
   const start = now - span * 3600;
   // 点都在整分钟上，按「起点向上取整到分钟」缓存，过滤结果与按精确起点过滤一致
   const startMinute = Math.ceil(start / 60) * 60;
-  const projection = useMemo(
-    () => projectQuotaHistory(quotaHistoryPointsSince(points, startMinute), tool, selectedWindow),
-    [points, tool, startMinute, selectedWindow],
-  );
+  const projection = recentQuotaProjection(points, startMinute, tool, selectedWindow);
   // 每天用了多少额度取本机留着的全部快照（最多 7 天），不跟着跨度走，否则选 24h 时只剩今天和半个昨天
   const daily = useMemo(() => dailyConsumption(points, tool), [points, tool]);
   const colors = Object.fromEntries(projection.windowNames.map((window) => [window, seriesColor(tool, window)]));

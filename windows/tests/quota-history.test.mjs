@@ -155,3 +155,20 @@ test("cached hours survive retention, clock rollback, queued merges and a failed
   assert.equal(JSON.parse(content).points[25].codexWeekRemaining, 50);
   assert.equal(store.quotaHistoryPoints(), updated);
 });
+
+test("reopening a quota curve reuses only the same visible samples and window", () => {
+  const points = [60, 180, 240].map(timestamp => ({
+    timestamp, antigravityRemaining: { [gemini]: 50, [argon]: 10 },
+    codexWeekRemaining: 25, claudeActivity: [], codexActivity: [],
+  }));
+  const curve = (snapshot, start, tool = "Antigravity", window = "Gemini 周") =>
+    projection.recentQuotaProjection(snapshot, start, tool, window);
+  const first = curve(points, 61);
+  assert.equal(curve(points, 180), first);
+  assert.deepEqual(first, projection.projectQuotaHistory(points.slice(1), "Antigravity", "Gemini 周"));
+  assert.deepEqual(curve(points, 181).points.map(p => p.timestamp), [240]);
+  assert.equal(curve(points, 181, "Antigravity", "Gemini 4 Argon 周").latestValues.get("Gemini 4 Argon 周"), 10);
+  assert.equal(curve(points, 181, "Codex", "周").latestValues.get("周"), 25);
+  const changed = [...points.slice(0, -1), { ...points.at(-1), codexWeekRemaining: 17 }];
+  assert.equal(curve(changed, 181, "Codex", "周").latestValues.get("周"), 17);
+});

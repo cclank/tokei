@@ -43,13 +43,52 @@ struct QuotaHistorySnapshotCheck {
             let summary = snapshot.fullSummary(tool: .antigravity, window: window.title)
             let curve = snapshot.projection(since: .distantPast, tool: .antigravity, window: window.title)
             precondition(curve.points.count == 2 && curve.hoverSamples.count == 2)
-            precondition(curve.markerData.allSatisfy { $0.window == window.title })
+            precondition(curve.chartSeries.map(\.window) == [window.title])
             precondition(curve.latestValues[window.title] == (window == gemini ? 90 : 5))
             precondition(summary.latestRecovery?.remaining == (window == gemini ? 90 : nil))
         }
         let codex = snapshot.projection(since: .distantPast, tool: .codex, window: nil)
         precondition(codex.latestValues == ["周": 60])
         precondition(codex.largestDrop?.id == codex.dropEvents.max(by: { $0.drop < $1.drop })?.id)
+        // A recovery that also has new model activity and is the latest minute gets one diamond.
+        let overlapping = QuotaHistoryProjection(points: [
+            .init(timestamp: 0, claudeFiveHourRemaining: 2, claudeWeekRemaining: 50),
+            .init(timestamp: 60, claudeFiveHourRemaining: 100, claudeWeekRemaining: 49,
+                  claudeActivity: [.init(model: "Claude", tokenDelta: 1)])
+        ], tool: .claude)
+        precondition(overlapping.chartSeries.map(\.window) == Array(QuotaHistoryTool.claude.windowNames.prefix(2)))
+        precondition(overlapping.chartSeries.map { $0.markers.map(\.kind) } == [[.recovery], [.latest]])
+        precondition(overlapping.chartSeries.allSatisfy { $0.markers[0].data.count == 1 })
+        precondition(overlapping.hoverSamples.last?.rows.map(\.remaining) == [100, 49])
+
+        let names = [[" A ", "b"], ["B", "a"], ["  "], ["A", "b"], ["A"], [" a "], []]
+        let activity = names.enumerated().map { i, names in
+            QuotaHistoryPoint(timestamp: i * 60, codexWeekRemaining: 75,
+                              codexActivity: names.map { .init(model: $0, tokenDelta: 1) })
+        }
+        let modelSeries = QuotaHistoryProjection(points: activity, tool: .codex).chartSeries[0]
+        precondition(modelSeries.markers.first?.kind == .activity)
+        precondition(modelSeries.markers.first?.data.map { Int($0.timestamp.timeIntervalSince1970) } == [0, 180, 240])
+
+        let minutes = 7 * 24 * 60
+        let week = (0..<minutes).map { i in
+            QuotaHistoryPoint(timestamp: i * 60, codexWeekRemaining: Double(1000 - i % 1000) / 10,
+                              codexActivity: [.init(model: "Codex \(i % 3)", tokenDelta: 10)],
+                              antigravityRemaining: [gemini.rawValue: Double(100 - i % 101)])
+        }
+        let dense = QuotaHistoryProjection(points: week, tool: .codex)
+        let series = dense.chartSeries[0]
+        precondition(series.line.count == minutes && dense.hoverSamples.count == minutes)
+        precondition(series.markers.map(\.kind) == [.activity, .latest, .recovery])
+        precondition(series.markers.map { $0.data.count } == [minutes - 11, 1, 10])
+        let markers = series.markers.flatMap(\.data).sorted { $0.timestamp < $1.timestamp }
+        precondition(markers.map(\.timestamp) == series.line.map(\.timestamp))
+        precondition(markers.map(\.remaining) == week.map { $0.codexWeekRemaining! })
+        let geminiWeek = QuotaHistoryProjection(points: week, tool: .antigravity, selectedWindow: gemini.title)
+        let geminiSeries = geminiWeek.chartSeries[0]
+        precondition(geminiSeries.line.count == minutes && geminiWeek.hoverSamples.count == minutes)
+        precondition(geminiSeries.markers.map(\.kind) == [.latest, .recovery])
+        precondition(geminiSeries.markers.map { $0.data.count } == [1, 99])
         print("quota history snapshot checks passed")
     }
 }

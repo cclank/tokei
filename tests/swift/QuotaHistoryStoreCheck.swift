@@ -195,9 +195,10 @@ struct QuotaHistoryStoreCheck {
                    "recovery must preserve zero and the full-quota reading")
         try expect(projection.changeEvents.count == 4 && projection.dropEvents.count == 3,
                    "recent changes must include the recovery and subsequent usage")
-        try expect(projection.markerData.contains { $0.id == recovery.id && $0.activity.isEmpty },
+        try expect(projection.chartSeries.flatMap(\.markers).filter { $0.kind == .recovery }.flatMap(\.data)
+            .contains { $0.id == recovery.id && $0.activity.isEmpty },
                    "a recovery needs a chart marker even without token activity")
-        try expect(projection.lineData.contains { $0.remaining == 100 },
+        try expect(projection.chartSeries.flatMap(\.line).contains { $0.remaining == 100 },
                    "line compaction must retain the recovery to 100")
 
         let now = Date(timeIntervalSince1970: TimeInterval(base + 26 * 3600))
@@ -270,9 +271,11 @@ struct QuotaHistoryStoreCheck {
         let projection = QuotaHistoryProjection(points: points, tool: .claude)
 
         try expect(projection.latestValues["5 小时"] == 79, "projection should keep the latest value")
-        try expect(projection.latestDatumIDs.count == 3, "each series should have one latest marker")
-        try expect(projection.lineData.count == 12, "flat plateaus should compact to transition edges")
-        try expect(projection.markerData.count == 6, "activity and latest markers should be preserved")
+        let groups = projection.chartSeries.flatMap(\.markers)
+        let markers = groups.flatMap(\.data)
+        try expect(groups.filter { $0.kind == .latest }.flatMap(\.data).count == 3, "each series should have one latest marker")
+        try expect(projection.chartSeries.flatMap(\.line).count == 12, "flat plateaus should compact to transition edges")
+        try expect(markers.count == 6, "activity and latest markers should be preserved")
         try expect(projection.dropEvents.count == 3, "drops should be detected for every Claude window")
         try expect(projection.activityEvents.count == 2, "detailed model activity should remain visible")
         try expect(projection.hoverSamples.count == 6, "every sampled minute should remain hoverable")
@@ -286,7 +289,7 @@ struct QuotaHistoryStoreCheck {
         try expect(nearest?.activity.map(\.model) == ["Claude Fable", "Claude Opus"],
                    "hover should retain activity for the selected minute")
 
-        let fableMarker = projection.markerData.first {
+        let fableMarker = markers.first {
             $0.window == "周 · Fable" && !$0.activity.isEmpty
         }
         try expect(

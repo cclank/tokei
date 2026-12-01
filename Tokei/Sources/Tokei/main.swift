@@ -623,7 +623,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    @objc func handleStatusItemClick(_ sender: NSStatusBarButton) {
+    @MainActor @objc func handleStatusItemClick(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp,
            let event = NSApp.currentEvent {
             if popover.isShown { popover.performClose(nil) }
@@ -638,13 +638,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.terminate(nil)
     }
 
-    @objc func togglePopover() {
+    @MainActor @objc func togglePopover() {
         guard let b = statusItem.button else { return }
         popoverAnchorButton = b
         togglePopover(anchorButton: b)
     }
 
-    private func togglePopover(anchorButton b: NSStatusBarButton) {
+    @MainActor private func togglePopover(anchorButton b: NSStatusBarButton) {
         if popover.isShown {
             popover.performClose(nil)
         } else {
@@ -663,7 +663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     ///
     /// 只有 PanelLayoutContext 判断宽度真的变了才会走到这里；切页签、刷新数据、宽版用户
     /// 换页都不经过这里，画布照旧固定，不会重新挑选屏幕和锚点（issue #97）。
-    private func refitPanelForPage() {
+    @MainActor private func refitPanelForPage() {
         guard popover.isShown, let button = popoverAnchorButton ?? statusItem.button,
               let anchorView = popoverAnchor.view else { return }
         updatePanelLayout(for: button)
@@ -672,7 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         followAnchorWindow(of: button)
     }
 
-    private func updatePanelLayout(for button: NSStatusBarButton) {
+    @MainActor private func updatePanelLayout(for button: NSStatusBarButton) {
         let ceiling = PanelPlacement.maximumHeight(
             anchorVisibleFrame: button.window?.screen?.visibleFrame,
             fallbackVisibleFrame: NSScreen.screens.first?.visibleFrame)
@@ -690,36 +690,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 直接问正在显示的 host 是问不出来的：它被固定画布钉死，只会回答画布的尺寸。
     ///
     /// 只在打开之前调用，开着的时候绝不重量——见 `PanelPlacement.contentSize`。
-    private func measuredPanelSize(ceiling: CGFloat) -> CGSize {
+    @MainActor private func measuredPanelSize(ceiling: CGFloat) -> CGSize {
         // 按面板当前停留的页面量：关掉时停在设置页，重开时也得按设置页的宽度来（issue #105）。
         let cacheable = panelLayout.page == PanelView.PanelMode.cards.rawValue && store.usage != nil
-        if cacheable, let saved = cardsMeasurement, saved.ceiling == ceiling,
-           saved.revision == store.usageRevision {
+        if cacheable, let saved = cardsMeasurement, saved.revision == store.usageRevision,
+           saved.size.height < saved.ceiling || saved.size.height >= ceiling {
+            // Either every range was measured, or a known range already fills this screen.
             return saved.size
         }
-        let previous = PanelView.initialMode
-        let previousRange = PanelView.initialRange
-        PanelView.initialMode = PanelView.PanelMode(rawValue: panelLayout.page) ?? .cards
-        defer {
-            PanelView.initialMode = previous
-            PanelView.initialRange = previousRange
-        }
-        // 首页高度随页签变：「今日」卡片少、「本年」卡片多，而面板开着时切页签不改尺寸
-        // （issue #97）。只按「今日」量，切到长的页签就只能在矮面板里滚。所以挨个页签量、
-        // 取最高的；顶到屏幕比例上限就不再量（通常「本年」一次就够）。
-        let ranges: [RangeKey] = PanelView.initialMode == .cards && store.usage != nil
+        let mode = PanelView.PanelMode(rawValue: panelLayout.page) ?? .cards
+        let ranges: [RangeKey] = mode == .cards && store.usage != nil
             ? [.year, .month, .week, .lastWeek, .yesterday, .today] : [.today]
-        var best = CGSize.zero
-        for range in ranges {
-            PanelView.initialRange = range
-            let probe = NSHostingController(
-                rootView: PanelView(store: store, layout: panelLayout, scrollable: false))
-            probe.view.layoutSubtreeIfNeeded()
-            let size = probe.sizeThatFits(in: CGSize(width: CGFloat.greatestFiniteMagnitude,
-                                                     height: CGFloat.greatestFiniteMagnitude))
-            guard size.width > 0 && size.height > 0 else { continue }
-            best = CGSize(width: max(best.width, size.width), height: max(best.height, size.height))
-            if best.height >= ceiling { break }
+        let best = PanelPlacement.measure(ranges, ceiling: ceiling) { range in
+            PanelView(store: store, layout: panelLayout, scrollable: false, measuring: range, mode: mode)
         }
         if cacheable && best != .zero {
             cardsMeasurement = (store.usageRevision, ceiling, best)

@@ -44,6 +44,20 @@ struct QuotaChartDatum: Identifiable {
     var id: String { "\(Int(timestamp.timeIntervalSince1970)):\(window)" }
 }
 
+struct QuotaMarkerGroup: Identifiable {
+    enum Kind { case activity, latest, recovery }
+    let kind: Kind
+    let data: [QuotaChartDatum]
+    var id: Kind { kind }
+}
+
+struct QuotaChartSeries: Identifiable {
+    let window: String
+    let line: [QuotaChartDatum]
+    let markers: [QuotaMarkerGroup]
+    var id: String { window }
+}
+
 struct QuotaChangeEvent: Identifiable {
     var timestamp: Date
     var durationMinutes: Int
@@ -137,14 +151,11 @@ final class QuotaHistorySnapshot {
 struct QuotaHistoryProjection {
     var points: [QuotaHistoryPoint]
     var windowNames: [String]
-    var lineData: [QuotaChartDatum]
-    var markerData: [QuotaChartDatum]
+    let chartSeries: [QuotaChartSeries]
     var latestValues: [String: Double]
-    var latestDatumIDs: Set<String>
     var changeEvents: [QuotaChangeEvent]
     var dropEvents: [QuotaChangeEvent]
     var largestDrop: QuotaChangeEvent?
-    var recoveryIDs: Set<String>
     var recoveryEvents: [QuotaChangeEvent]
     var activityEvents: [QuotaActivityEvent]
     var hoverSamples: [QuotaHoverSample]
@@ -154,14 +165,9 @@ struct QuotaHistoryProjection {
         var pointsWithQuota: [QuotaHistoryPoint] = []
         windowNames = windows
 
-        var seriesByWindow = Dictionary(
-            uniqueKeysWithValues: windows.map { ($0, [QuotaChartDatum]()) }
-        )
+        var seriesByWindow = Array(repeating: [QuotaChartDatum](), count: windows.count)
         var latestValues: [String: Double] = [:]
-        var latestByWindow: [String: QuotaChartDatum] = [:]
         var changes: [QuotaChangeEvent] = []
-        var recoveryMarkers: [String: QuotaChartDatum] = [:]
-        var previousByWindow: [String: (point: QuotaHistoryPoint, remaining: Double)] = [:]
         var activityEvents: [QuotaActivityEvent] = []
         var hoverSamples: [QuotaHoverSample] = []
         hoverSamples.reserveCapacity(points.count)
@@ -175,7 +181,7 @@ struct QuotaHistoryProjection {
             let date = Date(timeIntervalSince1970: TimeInterval(point.timestamp))
             var hoverRows: [QuotaHoverRow] = []
             hoverRows.reserveCapacity(windows.count)
-            for window in windows {
+            for (index, window) in windows.enumerated() {
                 guard let remaining = Self.value(for: window, point: point, tool: tool) else {
                     continue
                 }
@@ -186,27 +192,8 @@ struct QuotaHistoryProjection {
                     window: window,
                     activity: windowActivity
                 )
-                seriesByWindow[window, default: []].append(datum)
-                latestValues[window] = remaining
-                latestByWindow[window] = datum
+                seriesByWindow[index].append(datum)
                 hoverRows.append(.init(window: window, remaining: remaining))
-
-                if let previous = previousByWindow[window] {
-                    let change = remaining - previous.remaining
-                    let isRecovery = Self.isRecovery(from: previous.remaining, to: remaining)
-                    if change <= -0.05 || isRecovery {
-                        changes.append(.init(
-                            timestamp: date,
-                            durationMinutes: max(1, (point.timestamp - previous.point.timestamp) / 60),
-                            window: window,
-                            previousRemaining: previous.remaining,
-                            remaining: remaining,
-                            activity: windowActivity
-                        ))
-                        if isRecovery { recoveryMarkers[datum.id] = datum }
-                    }
-                }
-                previousByWindow[window] = (point, remaining)
             }
             if !hoverRows.isEmpty {
                 if tool == .antigravity { pointsWithQuota.append(point) }
@@ -218,41 +205,52 @@ struct QuotaHistoryProjection {
             }
         }
 
-        let latestDatumIDs = Set(latestByWindow.values.map(\.id))
-        var markerByID = Dictionary(
-            uniqueKeysWithValues: latestByWindow.values.map { ($0.id, $0) }
-        )
-        markerByID.merge(recoveryMarkers) { _, recovery in recovery }
-        var lineData: [QuotaChartDatum] = []
-        for window in windows {
-            let series = seriesByWindow[window] ?? []
-            lineData.append(contentsOf: Self.compactFlatSegments(series))
-
+        var normalizedModels: [String: String] = [:]
+        chartSeries = zip(windows, seriesByWindow).compactMap { window, series in
+            guard let last = series.last else { return nil }
+            latestValues[window] = last.remaining
+            var activities: [QuotaChartDatum] = []
+            var latest: [QuotaChartDatum] = []
+            var recoveries: [QuotaChartDatum] = []
             var previousActivitySignature: String?
-            for datum in series {
-                let signature = Self.activitySignature(datum.activity)
-                if let signature, signature != previousActivitySignature {
-                    markerByID[datum.id] = datum
+            for (i, datum) in series.enumerated() {
+                var recovered = false
+                if i > 0 {
+                    let prior = series[i - 1]
+                    recovered = Self.isRecovery(from: prior.remaining, to: datum.remaining)
+                    if recovered || datum.remaining - prior.remaining <= -0.05 {
+                        changes.append(.init(
+                            timestamp: datum.timestamp,
+                            durationMinutes: max(1, Int(datum.timestamp.timeIntervalSince(prior.timestamp)) / 60),
+                            window: window,
+                            previousRemaining: prior.remaining,
+                            remaining: datum.remaining,
+                            activity: datum.activity
+                        ))
+                    }
+                }
+
+                let signature = Self.activitySignature(datum.activity, normalizedModels: &normalizedModels)
+                if recovered {
+                    recoveries.append(datum)
+                } else if i == series.count - 1 {
+                    latest.append(datum)
+                } else if let signature, signature != previousActivitySignature {
+                    activities.append(datum)
                 }
                 previousActivitySignature = signature
             }
+            let groups = [QuotaMarkerGroup(kind: .activity, data: activities),
+                          QuotaMarkerGroup(kind: .latest, data: latest),
+                          QuotaMarkerGroup(kind: .recovery, data: recoveries)]
+            return QuotaChartSeries(window: window, line: Self.compactFlatSegments(series),
+                                    markers: groups.filter { !$0.data.isEmpty })
         }
-
         self.points = tool == .antigravity ? pointsWithQuota : points
         self.latestValues = latestValues
-        self.latestDatumIDs = latestDatumIDs
-        self.lineData = lineData
-        markerData = markerByID.values.sorted {
-            if $0.timestamp == $1.timestamp {
-                return (windows.firstIndex(of: $0.window) ?? Int.max) <
-                    (windows.firstIndex(of: $1.window) ?? Int.max)
-            }
-            return $0.timestamp < $1.timestamp
-        }
         changeEvents = changes.sorted { $0.timestamp > $1.timestamp }
         dropEvents = changeEvents.filter { !$0.isRecovery }
         largestDrop = dropEvents.max(by: { $0.drop < $1.drop })
-        recoveryIDs = Set(recoveryMarkers.keys)
         recoveryEvents = changeEvents.filter(\.isRecovery)
         self.activityEvents = activityEvents.reversed()
         self.hoverSamples = hoverSamples
@@ -428,15 +426,22 @@ struct QuotaHistoryProjection {
     }
 
     private static func activitySignature(
-        _ activity: [QuotaModelActivity]
+        _ activity: [QuotaModelActivity], normalizedModels: inout [String: String]
     ) -> String? {
-        guard !activity.isEmpty else { return nil }
-        let models = activity
-            .map { $0.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
-            .sorted()
-        guard !models.isEmpty else { return nil }
-        return models.joined(separator: "\u{1F}")
+        guard let first = activity.first else { return nil }
+        // A week of minute samples usually repeats a handful of model names.
+        func normalized(_ model: String) -> String {
+            if let known = normalizedModels[model] { return known }
+            let value = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            normalizedModels[model] = value
+            return value
+        }
+        if activity.count == 1 {
+            let model = normalized(first.model)
+            return model.isEmpty ? nil : model
+        }
+        let models = activity.map { normalized($0.model) }.filter { !$0.isEmpty }.sorted()
+        return models.isEmpty ? nil : models.joined(separator: "\u{1F}")
     }
 
     private static func activity(

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 private enum TestFailure: Error {
     case assertion(String)
@@ -6,7 +7,25 @@ private enum TestFailure: Error {
 
 @main
 struct PopoverPlacementCheck {
-    static func main() throws {
+    private struct RangeContent: View {
+        @State var height: CGFloat
+        var body: some View { Color.clear.frame(width: 322, height: height) }
+    }
+
+    @MainActor static func main() throws {
+        _ = NSApplication.shared
+        var measured: [Int] = []
+        let size = PanelPlacement.measure([360, 420, 440], ceiling: 410) { height in
+            measured.append(height)
+            return RangeContent(height: CGFloat(height))
+        }
+        try expect(size == CGSize(width: 322, height: 420) && measured == [360, 420],
+                   "a reused host must install each range's state and stop at the screen ceiling")
+        let tallest = PanelPlacement.measure([360, 420, 380], ceiling: 500) { height in
+            RangeContent(height: CGFloat(height))
+        }
+        try expect(tallest.height == 420, "short ranges must use the tallest natural height")
+
         // 换页只在宽度真的变了时才请 App 重新摆放弹窗（issue #105），其余一律不动（issue #97）。
         let layout = PanelLayoutContext(contentSize: CGSize(width: 322, height: 600))
         var refits = 0

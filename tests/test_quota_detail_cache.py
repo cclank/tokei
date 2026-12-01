@@ -127,7 +127,7 @@ class QuotaDetailCacheTests(unittest.TestCase):
         self.assertIn('func loadQuotaDetail()', main)
         self.assertIn('QuotaDetailRepository.shared.load(force: true)', main)
         self.assertIn('onLoad: store.loadQuotaDetail', panel)
-        self.assertIn('.onAppear(perform: onLoad)', history)
+        self.assertIn('.onAppear(perform: measuring ? nil : onLoad)', history)
         self.assertNotIn('.onAppear { detail.load() }', history)
         self.assertIn('private var forcedReloadPending = false', repository)
         self.assertIn('forcedReloadPending = forcedReloadPending || force', repository)

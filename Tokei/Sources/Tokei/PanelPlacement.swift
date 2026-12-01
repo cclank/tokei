@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SwiftUI
 
 enum PanelPlacement {
     static let verticalMargin: CGFloat = 40
@@ -27,6 +28,27 @@ enum PanelPlacement {
             ?? fallbackVisibleHeight
         let room = visibleHeight - verticalMargin
         return max(minimumHeight, min(room, visibleHeight * heightRatio))
+    }
+
+    /// Card ranges share a width. Once a range fills the screen the remaining heights cannot affect placement.
+    @MainActor static func measure<Range: Hashable, Content: View>(
+        _ ranges: [Range], ceiling: CGFloat, content: (Range) -> Content
+    ) -> CGSize {
+        guard let first = ranges.first else { return .zero }
+        // A distinct identity installs the selected range's initial @State on the reused host.
+        let host = NSHostingController(rootView: content(first).id(first))
+        host.sizingOptions = []
+        let proposal = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        var best = CGSize.zero
+        for (index, range) in ranges.enumerated() {
+            if index > 0 { host.rootView = content(range).id(range) }
+            host.view.layoutSubtreeIfNeeded()
+            let size = host.sizeThatFits(in: proposal)
+            guard size.width > 0 && size.height > 0 else { continue }
+            best = CGSize(width: max(best.width, size.width), height: max(best.height, size.height))
+            if best.height >= ceiling { break }
+        }
+        return best
     }
 
     /// 面板该有多大：内容要多少给多少，再夹进这块屏幕装得下的范围。

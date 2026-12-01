@@ -61,6 +61,7 @@ struct QuotaHistoryView: View {
 
     @ObservedObject var history: QuotaHistoryStore
     let onLoad: () -> Void
+    var measuring = false
     @ObservedObject private var detail = QuotaDetailRepository.shared
     @State private var tool: QuotaHistoryTool = .claude
     @State private var span: QuotaHistorySpan = .day
@@ -129,7 +130,7 @@ struct QuotaHistoryView: View {
             }
             footnote
         }
-        .onAppear(perform: onLoad)
+        .onAppear(perform: measuring ? nil : onLoad)
     }
 
     @ViewBuilder
@@ -151,8 +152,10 @@ struct QuotaHistoryView: View {
                 if let recovery = frame.latestRecovery {
                     recoveryNotice(recovery, start: frame.start)
                 }
-                if frame.projection.lineData.isEmpty {
+                if frame.projection.chartSeries.isEmpty {
                     emptyState
+                } else if measuring {
+                    Color.clear.frame(height: QuotaHistoryChart.height)
                 } else {
                     quotaChart(frame)
                 }
@@ -1050,29 +1053,72 @@ private struct QuotaHistoryChart: View {
     let span: QuotaHistorySpan
     let colors: [String: Color]
 
+    static let height: CGFloat = 235
+
+    @ChartContentBuilder
+    private func line(_ series: QuotaChartSeries, title: String) -> some ChartContent {
+        let x = L("时间")
+        let y = L("剩余额度")
+        let window = L("额度窗口")
+        #if compiler(>=6.0)
+        if #available(macOS 15, *) {
+            LinePlot(series.line, x: .value(x, \.timestamp), y: .value(y, \.remaining),
+                     series: .value(window, title))
+        } else {
+            individualLines(series, x: x, y: y, window: window, title: title)
+        }
+        #else
+        individualLines(series, x: x, y: y, window: window, title: title)
+        #endif
+    }
+
+    private func individualLines(_ series: QuotaChartSeries, x: String, y: String,
+                                 window: String, title: String) -> some ChartContent {
+        ForEach(series.line) { item in
+            LineMark(x: .value(x, item.timestamp), y: .value(y, item.remaining),
+                     series: .value(window, title))
+        }
+    }
+
+    @ChartContentBuilder
+    private func points(_ group: QuotaMarkerGroup) -> some ChartContent {
+        let x = L("活动时间")
+        let y = L("活动额度")
+        #if compiler(>=6.0)
+        if #available(macOS 15, *) {
+            PointPlot(group.data, x: .value(x, \.timestamp), y: .value(y, \.remaining))
+        } else {
+            individualPoints(group, x: x, y: y)
+        }
+        #else
+        individualPoints(group, x: x, y: y)
+        #endif
+    }
+
+    private func individualPoints(_ group: QuotaMarkerGroup, x: String, y: String) -> some ChartContent {
+        ForEach(group.data) { item in
+            PointMark(x: .value(x, item.timestamp), y: .value(y, item.remaining))
+        }
+    }
+
     var body: some View {
         Chart {
-            ForEach(projection.lineData) { item in
-                LineMark(
-                    x: .value(L("时间"), item.timestamp),
-                    y: .value(L("剩余额度"), item.remaining),
-                    series: .value(L("额度窗口"), L(item.window))
-                )
-                .foregroundStyle(by: .value(L("额度窗口"), L(item.window)))
-                .interpolationMethod(.stepEnd)
-                .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+            ForEach(projection.chartSeries) { series in
+                let title = L(series.window)
+                line(series, title: title)
+                    .foregroundStyle(by: .value(L("额度窗口"), title))
+                    .interpolationMethod(.stepEnd)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
             }
-            ForEach(projection.markerData) { item in
-                let isLatest = projection.latestDatumIDs.contains(item.id)
-                let isRecovery = projection.recoveryIDs.contains(item.id)
-                PointMark(
-                    x: .value(L("活动时间"), item.timestamp),
-                    y: .value(L("活动额度"), item.remaining)
-                )
-                .foregroundStyle(by: .value(L("额度窗口"), L(item.window)))
-                .symbol(isRecovery ? .diamond : .circle)
-                .symbolSize(isRecovery ? 64 : (isLatest ? 16 : 8))
-                .opacity(isRecovery || isLatest ? 1 : 0.62)
+            ForEach(projection.chartSeries) { series in
+                let title = L(series.window)
+                ForEach(series.markers) { group in
+                    points(group)
+                        .foregroundStyle(by: .value(L("额度窗口"), title))
+                        .symbol(group.kind == .recovery ? .diamond : .circle)
+                        .symbolSize(group.kind == .recovery ? 64 : (group.kind == .latest ? 16 : 8))
+                        .opacity(group.kind == .activity ? 0.62 : 1)
+                }
             }
             if let recovery = projection.recoveryEvents.first {
                 RuleMark(x: .value(L("时间"), recovery.timestamp))
@@ -1118,7 +1164,7 @@ private struct QuotaHistoryChart: View {
                 .foregroundStyle(Theme.tTertiary)
             }
         }
-        .frame(height: 235)
+        .frame(height: Self.height)
         .chartOverlay { proxy in
             QuotaHoverOverlay(proxy: proxy, projection: projection, colors: colors)
         }

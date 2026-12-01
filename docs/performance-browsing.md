@@ -141,3 +141,37 @@ swiftc -O "$src/QuotaHistoryPoint.swift" "$src/QuotaHistoryProjection.swift" scr
 "$out/previous" 40
 "$out/current" 40
 ```
+
+## macOS 原生周曲线与菜单栏弹窗
+
+macOS 15 及以上用 Swift Charts 的 `LinePlot` 和 `PointPlot` 按额度窗口批量绘图。每个有数据的窗口提交一条阶梯线，活动、最新值、回升分别提交有数据的点集。同一分钟兼具多种含义时只画一次，回升优先。macOS 13、14 和旧工具链仍用逐点绘图，复用相同的分组与译名。所有版本都保留原始分钟样本供悬停查询。
+
+下表使用一周 10,080 条合成分钟记录，对照上一版应用交给 Charts 的折线和点。两版均另有一条最近回升的注释线，未计入表中。批量绘图仍要处理全部坐标。[对照提交](https://github.com/astkaasa/tokei/commit/57c73376110a7612a641243417b4cff1e3003a3b)
+
+| 周曲线样本 | 旧版逐点标记 | macOS 15+ 批次 | 可悬停分钟 |
+| --- | ---: | ---: | ---: |
+| Codex，活动模型每分钟变化 | 20,160 | 4 | 10,080 |
+| Antigravity 的 Gemini 周额度 | 10,180 | 3 | 10,080 |
+
+打开菜单栏弹窗时，首页最多量六个时间范围。新版只创建一个 `NSHostingController`，给每个范围独立的视图身份，取最大自然高度，碰到屏幕上限即停止。若第一个范围就达到上限，两版都只量一次。换屏时，已量全范围或已知有页签能填满新屏幕，就可复用尺寸。停在额度页重新打开时，尺寸探针用同高的 235 点占位，也会跳过额度详情加载。实际页面和离屏截图继续绘图。
+
+Linux x86-64、Swift 6.0.3、`-O`，同一 CPU 核交替运行新旧版本各五轮。每轮预热 5 次、采样 80 次，每次用全周记录创建新的快照。下表为五轮 P95 的中位数，计时包括曲线、最近回升和自然日汇总。Codex 样本还有一个直接收益，同一组活动模型会反复出现，现在每个原始模型名在一次投影中只需做一次去空白、转小写处理。
+
+| 冷快照数据准备 | 57c7337 | 本版 | 加速比 |
+| --- | ---: | ---: | ---: |
+| Codex 周额度 | 22.70 ms | 6.63 ms | 3.43× |
+| Antigravity 的 Gemini 周额度 | 13.61 ms | 11.43 ms | 1.19× |
+
+两组的新旧校验和分别一致。原生应用全量 Swift 源码和弹窗测量回归用例通过 macOS 15.2 SDK 类型检查，目标为 arm64、最低 macOS 13。当前环境无法运行 AppKit，表中未计入图表绘制、弹窗打开和滚动帧时间。
+
+在仓库根目录可复测同一组冷快照。
+
+```sh
+out=$(mktemp -d)
+src=Tokei/Sources/Tokei
+git show 57c7337:Tokei/Sources/Tokei/QuotaHistoryProjection.swift > "$out/PreviousProjection.swift"
+swiftc -O -D PREVIOUS_SERIES "$src/QuotaHistoryPoint.swift" "$out/PreviousProjection.swift" scripts/benchmark_swift_quota_history.swift -o "$out/previous"
+swiftc -O "$src/QuotaHistoryPoint.swift" "$src/QuotaHistoryProjection.swift" scripts/benchmark_swift_quota_history.swift -o "$out/current"
+"$out/previous" 80 --week
+"$out/current" 80 --week
+```

@@ -4,12 +4,11 @@ import TokeiUpdateSecurity
 
 struct PanelView: View {
     @ObservedObject var store: Store
-    @ObservedObject var layout: PanelLayoutContext = PanelLayoutContext()
+    @ObservedObject var layout: PanelLayoutContext
     @ObservedObject private var cycleDetail = QuotaDetailRepository.shared
-    var scrollable = true
-    /// 一次性量尺寸的 probe 从哪个页签画起；平时的面板总是从「今日」开始。
-    static var initialRange: RangeKey = .today
-    @State private var sel: RangeKey = PanelView.initialRange
+    let scrollable: Bool
+    private let measuring: Bool
+    @State private var sel: RangeKey
     @State private var claudeModelsOpen = false
     @State private var codexModelsOpen = false
     @State private var codexReserveModelsOpen = false
@@ -39,14 +38,24 @@ struct PanelView: View {
     @State private var miniMaxModelsOpen = false
     @State private var openClawModelsOpen = false
     @State private var expandedModels: Set<String> = []
-    /// 新建的面板从哪一页开始。打开前量尺寸时按面板当前停留的页面临时设置（issue #105），
-    /// 离屏截图检查各页面也用它（Tokei --shot out.png --mode settings）；平时恒为卡片页。
+    /// 离屏截图指定的起始页面，平时为卡片页。
     static var initialMode: PanelMode = .cards
     /// 离屏截图（--expand-models）时把按模型列表全部展开，方便检查明细行。
     static var expandModelsForShot = false
-    @State private var mode: PanelMode = PanelView.initialMode
+    @State private var mode: PanelMode
     @State private var trailProjects: [TrailProject]?
     enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
+
+    init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
+         measuring range: RangeKey? = nil, mode: PanelMode? = nil) {
+        self.store = store
+        self.layout = layout
+        self.scrollable = scrollable
+        measuring = range != nil
+        _sel = State(initialValue: range ?? .today)
+        _mode = State(initialValue: mode ?? Self.initialMode)
+    }
+
     private enum ToolCardPresentation: Equatable {
         case standard
         case compactStatus
@@ -248,7 +257,7 @@ struct PanelView: View {
                             Color.black
                         }
                     }
-            } else {
+            } else if !measuring {
                 Theme.bg.background(VisualEffect())
             }
         }
@@ -274,7 +283,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 13) {
             header
             if mode == .quotaHistory {
-                QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail)
+                QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail, measuring: measuring)
             } else if mode == .dashboard {
                 DashboardView(store: store)
             } else if mode == .projects {

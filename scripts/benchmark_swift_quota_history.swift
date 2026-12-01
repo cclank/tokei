@@ -20,14 +20,16 @@ struct QuotaHistoryBenchmark {
         precondition(iterations > 0)
         for tool in [QuotaHistoryTool.codex, .antigravity] {
             let window = tool == .antigravity ? AntigravityHistoryWindow.geminiWeek.title : nil
-            for scenario in ["new snapshot", "range switch", "same inputs"] {
+            let scenarios = CommandLine.arguments.contains("--week")
+                ? ["full week"] : ["new snapshot", "range switch", "same inputs"]
+            for scenario in scenarios {
                 var times: [Double] = []
                 var checksum = 0
                 #if !BASELINE
                 var snapshot = QuotaHistorySnapshot(sortedPoints: points)
                 #endif
                 for i in 0..<(iterations + 5) {
-                    let hours = scenario == "range switch" && i.isMultiple(of: 2) ? 1 : 24
+                    let hours = scenario == "full week" ? 168 : (scenario == "range switch" && i.isMultiple(of: 2) ? 1 : 24)
                     let start = Date(timeIntervalSince1970: Double(end - hours * 3600 + 1))
                     let t0 = DispatchTime.now().uptimeNanoseconds
                     #if BASELINE
@@ -36,7 +38,9 @@ struct QuotaHistoryBenchmark {
                     let recovery = QuotaHistoryProjection.latestRecovery(from: points, tool: tool, selectedWindow: window)
                     let daily = QuotaHistoryProjection.dailyConsumption(from: points, tool: tool, calendar: calendar)
                     #else
-                    if scenario == "new snapshot" { snapshot = QuotaHistorySnapshot(sortedPoints: points) }
+                    if scenario == "new snapshot" || scenario == "full week" {
+                        snapshot = QuotaHistorySnapshot(sortedPoints: points)
+                    }
                     let summary = snapshot.fullSummary(tool: tool, window: window, calendar: calendar)
                     let curve = snapshot.projection(since: start, tool: tool, window: window)
                     let recovery = summary.latestRecovery
@@ -44,7 +48,15 @@ struct QuotaHistoryBenchmark {
                     #endif
                     let elapsed = DispatchTime.now().uptimeNanoseconds - t0
                     if i >= 5 { times.append(Double(elapsed) / 1_000_000) }
-                    checksum += curve.lineData.count + curve.markerData.count + curve.hoverSamples.count
+                    #if BASELINE || PREVIOUS_SERIES
+                    checksum += curve.lineData.count + curve.markerData.count
+                    #else
+                    for series in curve.chartSeries {
+                        checksum += series.line.count
+                        for group in series.markers { checksum += group.data.count }
+                    }
+                    #endif
+                    checksum += curve.hoverSamples.count
                     checksum += Int(recovery?.remaining ?? 0)
                     for day in daily {
                         checksum += Int((day.consumed * 100).rounded()) + day.refills + (day.isComplete ? 1 : 0)

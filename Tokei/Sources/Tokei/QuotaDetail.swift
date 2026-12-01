@@ -218,7 +218,7 @@ final class QuotaDetailRepository: ObservableObject {
 
         DispatchQueue.global(qos: .utility).async {
             let result = DataLoader.runScriptRaw(args: ["--quota-detail"], timeout: 30)
-            let data = Data(result.stdout.utf8)
+            let data = result.stdoutData
             let decoded = result.exitCode == 0 && !result.timedOut
                 ? try? JSONDecoder().decode(QuotaDetailPayload.self, from: data)
                 : nil

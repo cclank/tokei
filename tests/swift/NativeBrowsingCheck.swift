@@ -62,6 +62,28 @@ struct NativeBrowsingCheck {
         precondition(snapshot == Data("{}".utf8))
     }
 
+    static func checkCollectorPipes() {
+        let output = Pipe(), errors = Pipe()
+        let acknowledged = DispatchSemaphore(value: 0)
+        let diagnostic = Data(repeating: 65, count: 1_000_000)
+        let json = Data("{\"token\":\"测试\"}".utf8)
+        DispatchQueue.global().async {
+            errors.fileHandleForWriting.write(diagnostic)
+            output.fileHandleForWriting.write(Data("antigravity\t{}\n".utf8))
+            precondition(acknowledged.wait(timeout: .now() + 5) == .success)
+            output.fileHandleForWriting.write(json)
+            output.fileHandleForWriting.closeFile()
+            errors.fileHandleForWriting.closeFile()
+        }
+        let result = CollectorPipeReader.read(stdout: output.fileHandleForReading, stderr: errors.fileHandleForReading) { pipe in
+            UsageRefreshOutput.read(from: pipe) { data in
+                precondition(data == Data("{}".utf8))
+                acknowledged.signal()
+            }
+        }
+        precondition(result.stdout == json && result.stderr == diagnostic)
+    }
+
     static func checkHeatmapGrid() {
         for count in [35, 371] {
             for leading in 0..<7 {
@@ -98,6 +120,7 @@ struct NativeBrowsingCheck {
     static func main() {
         checkHeatmapGrid()
         checkAccountUpdates()
+        checkCollectorPipes()
         checkProjectStream()
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/New_York")!

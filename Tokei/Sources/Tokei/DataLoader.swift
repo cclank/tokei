@@ -5,7 +5,7 @@ import TokeiUpdateSecurity
 
 final class DataLoader {
     struct ScriptResult {
-        var stdout: String
+        var stdoutData: Data
         var stderr: String
         var exitCode: Int32
         var elapsed: TimeInterval
@@ -569,7 +569,7 @@ final class DataLoader {
             fputs("Tokei script failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n\(result.stderr)\n", stderr)
             return nil
         }
-        let data = Data(result.stdout.utf8)
+        let data = result.stdoutData
         do {
             guard var raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
@@ -761,6 +761,8 @@ final class DataLoader {
         )
     }
 
+    private static let watchdog = DispatchQueue(label: "com.tokei.collector.timeout", qos: .utility)
+
     static func runScriptRaw(args: [String] = ["--json", "--no-sync-snapshot"], timeout: TimeInterval = 8,
                              readOutput: ((FileHandle) -> Data)? = nil) -> ScriptResult {
         let deepSeekSessions = prepareDeepSeekHarnessSessions()
@@ -808,7 +810,7 @@ final class DataLoader {
         do {
             try proc.run()
         } catch {
-            return ScriptResult(stdout: "", stderr: error.localizedDescription, exitCode: -1,
+            return ScriptResult(stdoutData: Data(), stderr: error.localizedDescription, exitCode: -1,
                                 elapsed: Date().timeIntervalSince(started), timedOut: false)
         }
 
@@ -819,19 +821,18 @@ final class DataLoader {
                 proc.terminate()
             }
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
+        watchdog.asyncAfter(deadline: .now() + timeout, execute: killer)
 
-        let output = outPipe.fileHandleForReading
-        let outData = readOutput?(output)
-            ?? output.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let output = CollectorPipeReader.read(stdout: outPipe.fileHandleForReading,
+                                              stderr: errPipe.fileHandleForReading, readOutput: readOutput)
         proc.waitUntilExit()
         killer.cancel()
+        let didTimeOut = watchdog.sync { timedOut }
 
-        return ScriptResult(stdout: String(data: outData, encoding: .utf8) ?? "",
-                            stderr: String(data: errData, encoding: .utf8) ?? "",
+        return ScriptResult(stdoutData: output.stdout,
+                            stderr: String(data: output.stderr, encoding: .utf8) ?? "",
                             exitCode: proc.terminationStatus,
                             elapsed: Date().timeIntervalSince(started),
-                            timedOut: timedOut)
+                            timedOut: didTimeOut)
     }
 }

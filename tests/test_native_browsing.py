@@ -43,7 +43,7 @@ class NativeBrowsingTests(unittest.TestCase):
                 str(src / "HeatmapGridLayout.swift"), str(src / "DashboardStreak.swift"),
                 str(ROOT / "tests/swift/NativeBrowsingCheck.swift"), "-o", str(binary),
             ], check=True)
-            subprocess.run([str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=30)
 
     @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
     def test_settings_open_and_concurrent_edits(self):

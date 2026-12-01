@@ -39,3 +39,20 @@ enum UsageRefreshOutput {
         return result
     }
 }
+
+/// Drain stderr while the caller consumes streaming stdout. Either OS pipe can fill first.
+final class CollectorPipeReader: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.tokei.collector.stderr", qos: .utility)
+    private var bytes = Data()
+
+    private init(stderr handle: FileHandle) {
+        queue.async { self.bytes = handle.readDataToEndOfFile() }
+    }
+
+    static func read(stdout: FileHandle, stderr: FileHandle, readOutput: ((FileHandle) -> Data)? = nil)
+        -> (stdout: Data, stderr: Data) {
+        let errors = CollectorPipeReader(stderr: stderr)
+        let output = readOutput?(stdout) ?? stdout.readDataToEndOfFile()
+        return (output, errors.queue.sync { errors.bytes })
+    }
+}

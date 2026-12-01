@@ -33,7 +33,7 @@ final class ProjectTrailStore: ObservableObject {
                     }
                 }
             }
-            let ports = result.stdout.isEmpty ? [:] : try? JSONDecoder().decode([String: [Int]].self, from: Data(result.stdout.utf8))
+            let ports = result.stdoutData.isEmpty ? [:] : try? JSONDecoder().decode([String: [Int]].self, from: result.stdoutData)
             let success = receivedRows && result.exitCode == 0 && !result.timedOut && ports != nil
             DispatchQueue.main.async {
                 if success, let ports, !ports.isEmpty { self.ports = ports }

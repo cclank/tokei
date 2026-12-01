@@ -1499,6 +1499,54 @@ struct Usage: Codable {
     }
 }
 
+/// Foundation formatters are safe to share on supported macOS versions once configured.
+private final class PanelLabelFormatters {
+    static let shared = PanelLabelFormatters()
+
+    struct Formats {
+        let locale = Locale.current
+        let calendar = Calendar.current
+        let zone = NSTimeZone.default
+        let timestamp = DateFormatter()
+        let day = DateFormatter()
+        let count = NumberFormatter()
+
+        init() {
+            timestamp.timeZone = zone
+            timestamp.dateFormat = "MM-dd HH:mm"
+            day.timeZone = zone
+            day.dateFormat = "MM-dd"
+            count.numberStyle = .decimal
+            count.groupingSeparator = ","
+            count.usesGroupingSeparator = true
+        }
+    }
+
+    private let lock = NSLock()
+    private var formats: Formats?
+
+    private init() {
+        // A change to the user's hour-cycle preference can leave the locale identifier unchanged.
+        _ = NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification,
+                                                   object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.formats = nil
+            self.lock.unlock()
+        }
+    }
+
+    func current() -> Formats {
+        lock.lock()
+        defer { lock.unlock() }
+        if let formats, formats.zone == NSTimeZone.default,
+           formats.locale == .current, formats.calendar == .current { return formats }
+        let current = Formats()
+        formats = current
+        return current
+    }
+}
+
 enum Fmt {
     static func credits(_ n: Double) -> String {
         if abs(n.rounded() - n) < 0.000_001 {
@@ -1524,33 +1572,22 @@ enum Fmt {
 
     /// 千分位精确写法，如 234,567,890。分隔符固定为逗号，不随语言环境变化。
     static func grouped(_ n: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.groupingSeparator = ","
-        formatter.usesGroupingSeparator = true
-        return formatter.string(from: NSNumber(value: n)) ?? String(n)
+        PanelLabelFormatters.shared.current().count.string(from: NSNumber(value: n)) ?? String(n)
     }
 
     static func reset(_ epoch: Int?) -> String {
         guard let e = epoch else { return "?" }
-        let d = Date(timeIntervalSince1970: TimeInterval(e))
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: d)
+        return localTime(e)
     }
 
     static func day(_ epoch: Int?) -> String {
         guard let e = epoch else { return "?" }
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(e)))
+        return PanelLabelFormatters.shared.current().day.string(from: Date(timeIntervalSince1970: TimeInterval(e)))
     }
 
     /// 按系统时区显示时刻（Codex 重置卡到期时间等），和额度行的重置时间一致。
     static func localTime(_ epoch: Int) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+        PanelLabelFormatters.shared.current().timestamp.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
     }
 
     /// 重置卡到期列表上的时区说明，如「本地 · GMT+8」。

@@ -533,3 +533,25 @@ swiftc -O -target "$(uname -m)-apple-macosx13.0" "$src/PanelPlacement.swift" \
 ```
 
 用 Instruments 的 os_signpost 工具录制真实打开和切页操作时，可按子系统 `com.tokei.app` 和类别 `Panel sizing` 筛选。`Measure panel` 记录一次缓存未命中的测量，`Fit candidate` 标出具体页签或设置栏。比较首帧时还需计入实际窗口的布局和显示。
+
+### Gemini 历史累积后的本地刷新与订阅详情
+
+以 `5ff13e3` 为基线，在 Linux 上用两份相同的合成数据分别启动新旧采集器。每种操作预热两次，再各采样 40 次。样例保留 5 万条 Antigravity 事件，包含三个模型系列，机器上已无对应的活动数据库。基准逐次比对 Claude、Codex 和 Gemini 的各时间范围用量，以及订阅详情中除生成时间以外的全部字段。
+
+| 操作 | P50 旧版 → 新版 | P95 旧版 → 新版 |
+| --- | ---: | ---: |
+| 本地用量刷新 | 84.88 → 51.58 ms | 94.59 → 71.99 ms |
+| 打开订阅详情，采集器返回数据 | 232.09 → 126.75 ms | 290.69 → 183.35 ms |
+
+缩小到 500 条事件后，本地刷新的 P50 为 55.33 → 53.84 ms，订阅详情为 47.15 → 47.34 ms。样例中的主要收益随历史规模增长。另有回归测试覆盖活动数据库未变、另一个采集进程更新历史、历史文件损坏或删除，以及写入失败后重试。
+
+原生标签基准对 52 个周期逐行格式化日期、时间、重置时间和精确计数。Swift 在 Linux 上以 `-O` 编译，两种实现交替运行 100 次并核对文本。复用格式化器使这批标签的 P50 从 9.025 ms 降到 0.257 ms，P95 从 11.321 ms 降到 0.354 ms。窗口首帧与滚动帧时间需在运行中的 Mac 应用单独采样。
+
+```sh
+python scripts/benchmark_collector_pages.py --baseline 5ff13e3 --samples 40 \
+  --events-per-session 8 --antigravity-history 50000
+src=Tokei/Sources/Tokei
+out=$(mktemp -d)
+swiftc -O "$src/L10n.swift" "$src/Model.swift" tests/swift/FmtTimeCheck.swift -o "$out/labels"
+"$out/labels" --benchmark
+```

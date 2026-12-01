@@ -4849,11 +4849,10 @@ struct PanelView: View {
             "exists: \(exists) size: \(size)B",
             String(format: "exit: %d timeout: %@ elapsed: %.2fs",
                    result.exitCode, result.timedOut ? "yes" : "no", result.elapsed),
-            "stdout: \(result.stdout.count)B stderr: \(result.stderr.count)B",
+            "stdout: \(result.stdoutData.count)B stderr: \(result.stderr.utf8.count)B",
         ]
 
-        if let data = result.stdout.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let json = try? JSONSerialization.jsonObject(with: result.stdoutData) as? [String: Any] {
             let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed",
                          "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
@@ -4876,9 +4875,10 @@ struct PanelView: View {
             } else {
                 lines.append("errors: none")
             }
-        } else if !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        } else if let output = String(data: result.stdoutData, encoding: .utf8),
+                  !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("json: invalid")
-            lines.append(result.stdout.prefix(600).description)
+            lines.append(String(output.prefix(600)))
         }
 
         if !result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

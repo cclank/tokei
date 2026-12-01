@@ -266,7 +266,7 @@ final class DashboardRepository {
                 timeout: 30
             )
             let payload = result.exitCode == 0 && !result.timedOut
-                ? try? JSONDecoder().decode(DashboardPayload.self, from: Data(result.stdout.utf8))
+                ? try? JSONDecoder().decode(DashboardPayload.self, from: result.stdoutData)
                 : nil
             DispatchQueue.main.async {
                 self.inFlight.removeValue(forKey: key)
@@ -999,7 +999,7 @@ struct DashboardView: View {
 
     static func runScript(_ args: [String]) -> Data {
         let result = DataLoader.runScriptRaw(args: args, timeout: 90)
-        return Data(result.stdout.utf8)
+        return result.stdoutData
     }
 
 }

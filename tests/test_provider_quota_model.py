@@ -1,4 +1,5 @@
 import sys
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -32,7 +33,7 @@ class ProviderQuotaModelTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("provider quota model checks passed", result.stdout)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
     def test_fmt_local_time_and_remaining(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "fmt-time-check"

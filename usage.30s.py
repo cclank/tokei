@@ -6925,7 +6925,7 @@ def scan_gemini(bounds, cache):
         fc[path] = parsed
         cache["_dirty"] = True
 
-    _remember_antigravity_quota_usage(fc)
+    _remember_antigravity_quota_usage(fc, scan_cache=cache)
     for path in stale:
         fc.pop(path, None)
         cache["_dirty"] = True
@@ -21652,7 +21652,15 @@ def _quota_antigravity_readings(payload, now):
     return readings
 
 
-def _remember_antigravity_quota_usage(file_cache, now=None):
+def _antigravity_retention_stamp(path, sources):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"{sources}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
     """Retain metadata-only DB events separately from the combined Gemini ledger.
 
     JSON/JSONL Gemini CLI sessions never enter this store. Stable session/event
@@ -21671,8 +21679,13 @@ def _remember_antigravity_quota_usage(file_cache, now=None):
             selected[sid] = (rank, entry)
     path = _ANTIGRAVITY_QUOTA_USAGE_FILE
     state = {"version": 1, "events": {}, "sources": {}}
-    if not selected and not os.path.isfile(path):
+    if not selected and (scan_cache is not None or not os.path.isfile(path)):
         return {}
+    # Normal collection only retains events. A cycle-detail request needs the rows themselves.
+    sources = None
+    if scan_cache is not None and all(entry.get("sig") for _, entry in selected.values()):
+        versions = sorted((sid, rank, entry["sig"]) for sid, (rank, entry) in selected.items())
+        sources = hashlib.sha256(json.dumps(versions, separators=(",", ":")).encode()).hexdigest()
     import tempfile
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -21680,6 +21693,10 @@ def _remember_antigravity_quota_usage(file_cache, now=None):
             fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 _lock_file(fd)
+                if sources:
+                    stamp = _antigravity_retention_stamp(path, sources)
+                    if stamp and scan_cache.get("_antigravity_retention_stamp") == stamp:
+                        return {}
                 try:
                     with open(path, encoding="utf-8") as handle:
                         loaded = json.load(handle)
@@ -21738,6 +21755,11 @@ def _remember_antigravity_quota_usage(file_cache, now=None):
                     finally:
                         if os.path.exists(temporary):
                             os.unlink(temporary)
+                if sources:
+                    stamp = _antigravity_retention_stamp(path, sources)
+                    if stamp and stamp != scan_cache.get("_antigravity_retention_stamp"):
+                        scan_cache["_antigravity_retention_stamp"] = stamp
+                        scan_cache["_dirty"] = True
             finally:
                 try:
                     _unlock_file(fd)
@@ -21762,6 +21784,18 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
     separate_argon = bool(anchors.get("antigravity-gemini-argon-weekly"))
     pools = {"gemini": [], "3p": [], "argon": []}
     unknown = []
+
+    @lru_cache(maxsize=256)
+    def model_pool(model):
+        family = model.casefold()
+        if "gemini" in family:
+            if separate_argon and "argon" in str(_resolve_id(model) or model).lower():
+                return "argon"
+            return "gemini"
+        if any(name in family for name in ("claude", "gpt", "openai", "opus", "sonnet", "haiku", "fable")):
+            return "3p"
+        return None
+
     price_for = lru_cache(maxsize=None)(gemini_price)
     for row in rows.values():
         if not isinstance(row, list) or len(row) != 6:
@@ -21773,13 +21807,8 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
             continue
         if inp + out + thoughts == 0:
             continue
-        resolved = str(_resolve_id(model) or model).lower()
-        family = model.casefold()
-        if "gemini" in family:
-            pool = "argon" if separate_argon and "argon" in resolved else "gemini"
-        elif any(name in family for name in ("claude", "gpt", "openai", "opus", "sonnet", "haiku", "fable")):
-            pool = "3p"
-        else:
+        pool = model_pool(model)
+        if pool is None:
             unknown.append(stamp)
             continue
         pools[pool].append((stamp, inp + out + thoughts,
@@ -22194,8 +22223,9 @@ def _record_local_quota_readings(payload, now=None):
         reading = _quota_tool_reading(payload, tool)
         if reading:
             dirty |= _record_quota_anchor(anchors, tool, reading[1], reading[0], now, window=reading[3])
+    readings = _quota_antigravity_readings(payload, now)
     for key, _title, window in _antigravity_cycle_windows():
-        reading = _quota_antigravity_readings(payload, now).get(key)
+        reading = readings.get(key)
         if reading:
             dirty |= _record_quota_anchor(anchors, key, reading[1], reading[0], now, window=window)
     if dirty:

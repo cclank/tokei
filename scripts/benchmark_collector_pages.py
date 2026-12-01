@@ -185,6 +185,8 @@ def main():
                           help="measure subscription detail after upgrading the baseline scan cache in place")
     workload.add_argument("--project-preview", action="store_true",
                           help="measure time until project rows arrive and until current ports arrive")
+    workload.add_argument("--antigravity-history", type=int, metavar="EVENTS",
+                          help="benchmark local refresh and subscription detail with retained Antigravity events")
     workload.add_argument("--quota-history", action="store_true",
                           help="measure first and repeat reads with a week of minute samples and 104 cycles")
     workload.add_argument("--codex-multiday", action="store_true",
@@ -194,6 +196,8 @@ def main():
     workload.add_argument("--dashboard-periods", action="store_true",
                           help="time just the dashboard periods and subscription detail on the multiday fixture")
     options = parser.parse_args()
+    if options.antigravity_history is not None and options.antigravity_history < 1:
+        parser.error("antigravity-history must be positive")
     if options.samples < 1:
         parser.error("samples must be positive")
     if options.events_per_session < 1:
@@ -210,7 +214,10 @@ def main():
         ("subscription detail", ["--quota-detail"]),
         ("device sync snapshot", ["--write-sync"]),
     ]
-    if options.project_preview:
+    if options.antigravity_history:
+        scenarios = [("unchanged local refresh", ["--json", "--no-sync-snapshot", "--local-only"]),
+                     ("subscription detail", ["--quota-detail"])]
+    elif options.project_preview:
         scenarios = [("project list", ["--projects", "--prefer-cache", "--stream-ports"])]
     elif options.quota_history:
         scenarios = [(name, ["--quota-detail"]) for name in ("first subscription detail", "repeat subscription detail")]
@@ -234,6 +241,20 @@ def main():
                     seed_cache_from=options.baseline if ref is None and options.upgrade_quota else None)
             for version, ref in [("baseline", options.baseline), ("current", None)]
         ]
+        if options.antigravity_history:
+            stamp = int(now.timestamp()) - 2 * 86400
+            models = ["gemini-flash-worker-agy", "claude-sonnet-4-6", "gemini-pro-orchestrator-g1-pro"]
+            events = {f"{i:032x}": [stamp - i % 86400, models[i % 3], 150, 50, 20, 5]
+                      for i in range(options.antigravity_history)}
+            for _, state in builds:
+                (state / "antigravity_quota_usage.json").write_text(json.dumps(
+                    {"version": 1, "events": events, "sources": {}}, separators=(",", ":")))
+                path = state / "quota_cycles.json"
+                anchors = json.loads(path.read_text())
+                for pool in ("gemini", "3p", "gemini-argon"):
+                    anchors["anchors"][f"antigravity-{pool}-weekly"] = [
+                        {"reset": stamp + 4 * 86400, "max_used": 30}]
+                path.write_text(json.dumps(anchors))
         original_anchors = []
         if options.quota_history:
             start = int(now.timestamp()) - 8 * 86400
@@ -274,7 +295,9 @@ def main():
                             value = ranges
                     if name.endswith("subscription detail"):
                         value.pop("now")
-                        assert len(value["cycles"]) == 104
+                        assert len(value["cycles"]) == (107 if options.antigravity_history else 104)
+                        if options.antigravity_history:
+                            assert sum(c["tokens"] for c in value["cycles"] if c["tool"] == "antigravity") == 205 * options.antigravity_history
                     if name.startswith("project"):
                         assert len(value) == 64
                     values[k] = value

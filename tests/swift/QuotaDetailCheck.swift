@@ -2,9 +2,9 @@ import Foundation
 
 enum DataLoader {
     static var calls = 0
-    static func runScriptRaw(args: [String], timeout: Double) -> (stdout: String, exitCode: Int32, timedOut: Bool) {
+    static func runScriptRaw(args: [String], timeout: Double) -> (stdoutData: Data, exitCode: Int32, timedOut: Bool) {
         calls += 1
-        return ("", 1, false)
+        return (Data(), 1, false)
     }
 }
 

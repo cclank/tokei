@@ -115,9 +115,20 @@ final class QuotaDetailRepository: ObservableObject {
             .appendingPathComponent(".tokei/quota_detail.json"), readOnly: Bool = false) {
         self.fileURL = fileURL
         self.readOnly = readOnly
-        // 脚本要跑 1~3 秒,先把上次的结果摆出来,别让人对着空面板等。
-        payload = (try? Data(contentsOf: fileURL))
-            .flatMap { try? JSONDecoder().decode(QuotaDetailPayload.self, from: $0) }
+        if readOnly {
+            payload = Self.readCached(fileURL)
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let cached = Self.readCached(fileURL) else { return }
+                DispatchQueue.main.async {
+                    if self.payload == nil { self.payload = cached }
+                }
+            }
+        }
+    }
+
+    private static func readCached(_ url: URL) -> QuotaDetailPayload? {
+        (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(QuotaDetailPayload.self, from: $0) }
     }
 
     func load(force: Bool = false) {

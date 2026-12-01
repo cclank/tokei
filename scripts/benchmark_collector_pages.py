@@ -46,7 +46,7 @@ def sessions(home, now, events):
             path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
 
 
-def prepare(directory, ref, now, events):
+def prepare(directory, ref, now, events, gemini_events=0):
     home = directory / "user"
     directory.mkdir()
     source = "Tokei/Sources/Tokei/DataLoader.swift"
@@ -64,6 +64,14 @@ def prepare(directory, ref, now, events):
         else:
             (directory / name).write_bytes(subprocess.check_output(["git", "show", f"{ref}:{name}"], cwd=ROOT))
     sessions(home, now, events)
+    if gemini_events:
+        for i in range(64):
+            chats = home / ".gemini/tmp" / f"fixture-{i}" / "chats"
+            chats.mkdir(parents=True)
+            messages = [{"type": "gemini", "id": f"{i}-{j}", "timestamp": now.isoformat(),
+                         "model": "gemini-3.5-flash", "tokens": {"input": 100, "output": 10, "cached": 5}}
+                        for j in range(gemini_events)]
+            (chats / f"session-{i}.json").write_text(json.dumps({"sessionId": str(i), "messages": messages}))
     state = home / ".tokei"
     state.mkdir()
     sync = state / "sync"
@@ -91,6 +99,9 @@ def prepare(directory, ref, now, events):
     _, usage = run(["--json", "--no-sync-snapshot", "--local-only"])
     for tool in ("claude", "codex"):
         assert usage[tool]["ranges"]["all"]["sessions"] == 64, tool
+    if gemini_events:
+        assert usage["gemini"]["ranges"]["all"]["sessions"] == 64
+        usage["antigravity"] = {"accounts": [{"account_id": "a"}, {"account_id": "b"}]}
     (state / "last_usage.json").write_text(json.dumps(usage), encoding="utf-8")
     anchors = [{"reset": int((now + timedelta(days=2 - 7 * i)).timestamp()), "max_used": 45} for i in range(52)]
     (state / "quota_cycles.json").write_text(json.dumps({"anchors": {"claude": anchors, "codex": anchors}}))
@@ -102,11 +113,14 @@ def main():
     parser.add_argument("--baseline", default="f5caf18")
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--events-per-session", type=int, default=128)
+    parser.add_argument("--gemini-events-per-session", type=int, default=0)
     options = parser.parse_args()
     if options.samples < 1:
         parser.error("samples must be positive")
     if options.events_per_session < 1:
         parser.error("events-per-session must be positive")
+    if options.gemini_events_per_session < 0:
+        parser.error("gemini-events-per-session must be nonnegative")
     scenarios = [
         ("project open", ["--projects", "--prefer-cache"]),
         ("project manual refresh", ["--projects"]),
@@ -117,7 +131,7 @@ def main():
     ]
     with tempfile.TemporaryDirectory() as tmp:
         now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
-        builds = [prepare(Path(tmp) / version, ref, now, options.events_per_session) for version, ref in
+        builds = [prepare(Path(tmp) / version, ref, now, options.events_per_session, options.gemini_events_per_session) for version, ref in
                   [("baseline", options.baseline), ("current", None)]]
         for name, args in scenarios:
             times = [[], []]

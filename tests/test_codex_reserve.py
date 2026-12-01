@@ -423,7 +423,7 @@ class CodexLunaReserveTests(unittest.TestCase):
             periods = ["all", "1d", "7d", "30d", "365d"]
             daily = USAGE.build_daily_costs("all", refresh=False, _cache=cache)["daily"]
             wrapped = {p: USAGE.build_wrapped(p, refresh=False, _cache=cache) for p in periods}
-            with mock.patch.object(USAGE, "_load_scan_cache", return_value=cache), \
+            with mock.patch.object(USAGE, "_read_scan_view", return_value=cache), \
                  mock.patch.object(USAGE, "_load_tokei_config", return_value={"device_id": "fixture", "sync_dir": tmp}), \
                  mock.patch.object(USAGE, "_write_sync_snapshot", return_value=True) as write, \
                  mock.patch.object(USAGE, "_codex_split_day", wraps=USAGE._codex_split_day) as split, \

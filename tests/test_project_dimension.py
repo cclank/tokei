@@ -39,7 +39,7 @@ class ProjectSourceRegistryTests(unittest.TestCase):
                     scan.assert_not_called()
                 if prefer:
                     self.assertIn("deepseek_harness", read.call_args.args[0])
-                    self.assertEqual(read.call_args.kwargs, {"max_age": 60})
+                    self.assertEqual(read.call_args.kwargs, {"max_age": 60, "day_summaries": True})
                 else:
                     read.assert_not_called()
                 output.assert_called_once_with("[]")

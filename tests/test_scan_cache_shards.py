@@ -161,6 +161,53 @@ class ScanCacheShardTests(unittest.TestCase):
         next(self.shard_dir().glob("codex.b*.json")).unlink()
         self.assertIsNone(USAGE._read_scan_view({"codex"}))
 
+    def test_bucketed_day_summary_keeps_order_and_falls_back_as_a_unit(self):
+        data = {path: dict(entry, proj=path, days={}) for path, entry in self.big_tool().items()}
+        with mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1024):
+            self.save({"claude": data, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT})
+        manifest = json.loads((self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST).read_bytes())
+        names = manifest["day_summaries"]["claude"]
+        self.assertIsInstance(names, list)
+        result = USAGE._read_scan_view(day_summaries=True)["claude"]
+        self.assertEqual(list(result), list(data))
+        self.assertEqual(result, {path: {"proj": path, "days": {}} for path in data})
+        (self.shard_dir() / names[0]).unlink()
+        self.assertEqual(USAGE._read_scan_view(day_summaries=True)["claude"], data)
+
+    def test_one_changed_day_only_writes_its_summary_bucket(self):
+        data = {key: {"days": {"2026-01-01": {"in": i}}, "events": "x" * 3000}
+                for i, key in enumerate(self.big_tool())}
+        path = self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST
+        with mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1024):
+            self.save({"claude": data})
+            old = set(json.loads(path.read_bytes())["day_summaries"]["claude"])
+            next(iter(data.values()))["days"]["2026-01-01"]["in"] = 999
+            self.save({"claude": data})
+        new = set(json.loads(path.read_bytes())["day_summaries"]["claude"])
+        self.assertTrue(1 < len(old) <= 16)
+        self.assertEqual(len(new - old), 1)
+
+    def test_summary_write_failure_can_still_commit_canonical_data(self):
+        replace = os.replace
+        def fail_summary(src, dst):
+            if Path(dst).name.startswith("summary-"):
+                raise OSError("out of space")
+            return replace(src, dst)
+        with mock.patch.object(USAGE.os, "replace", side_effect=fail_summary), \
+             mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            self.save({"claude": {"a": {"proj": "/x", "events": [1]}},
+                       "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT})
+        self.assertEqual(USAGE._read_scan_view(day_summaries=True)["claude"]["a"]["proj"], "/x")
+
+    def test_older_single_bucket_reference_still_reads_in_insertion_order(self):
+        directory = self.shard_dir()
+        directory.mkdir()
+        data = json.dumps({"items": [[1, "second", 2], [0, "first", 1]]}).encode()
+        name = USAGE._scan_shard_name("claude.b012", data)
+        (directory / name).write_bytes(data)
+        self.assertEqual(list(USAGE._read_scan_shards(str(directory), "claude", name).items()),
+                         [("first", 1), ("second", 2)])
+
     def test_selected_shards_require_current_schema_pricing_and_freshness(self):
         stamp = 1800000000
         self.save({"codex": {}, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT})
@@ -181,6 +228,28 @@ class ScanCacheShardTests(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         os.utime(self.path, (stamp + 1, stamp + 1))
         self.assertIsNone(USAGE._read_scan_view(["codex"]))
+
+    def test_day_summary_is_atomic_optional_and_separate_from_scanner_events(self):
+        fields = {"proj": "/work", "day_hours": {"2026-03-08": [1]}, "days": {"2026-03-08": {"in": 100}}}
+        full = {"a": dict(fields, events=[1, 2, 3])}
+        cache = {"claude": full, "gemini": {"raw": 1}, "_gemini_dashboard_days": {"2026-03-08": {}},
+                 "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+        with mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            self.save(cache)
+        path = self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST
+        manifest = json.loads(path.read_bytes())
+        view = USAGE._read_scan_view(day_summaries=True)
+        self.assertEqual(view["claude"], {"a": fields})
+        self.assertNotIn("gemini", view)
+        self.assertIn("_gemini_dashboard_days", view)
+        self.assertEqual(USAGE._read_scan_view(("claude", "gemini")), {"claude": full, "gemini": {"raw": 1}})
+        # A damaged summary (including syntactically valid JSON) or an older manifest
+        # must transparently read the original tool shard.
+        (self.shard_dir() / manifest["day_summaries"]["claude"]).write_text("{}")
+        self.assertEqual(USAGE._read_scan_view(day_summaries=True)["claude"], full)
+        del manifest["day_summaries"]
+        path.write_text(json.dumps(manifest))
+        self.assertEqual(USAGE._read_scan_view(day_summaries=True)["claude"], full)
 
     def test_resetting_the_cache_clears_both_formats(self):
         self.save({"claude": {"a": 1}})

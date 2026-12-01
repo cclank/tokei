@@ -16,7 +16,7 @@ class NativeBrowsingTests(unittest.TestCase):
             src = ROOT / "Tokei/Sources/Tokei"
             subprocess.run([
                 "swiftc", "-module-cache-path", str(Path(tmp) / "modules"),
-                str(src / "TrailProjectIndex.swift"), str(src / "DashboardHeatmapDates.swift"),
+                str(src / "TrailProjectIndex.swift"), str(src / "DashboardHeatmapDates.swift"), str(src / "DashboardStreak.swift"),
                 str(ROOT / "tests/swift/NativeBrowsingCheck.swift"), "-o", str(binary),
             ], check=True)
             subprocess.run([str(binary)], check=True)

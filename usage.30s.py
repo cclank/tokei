@@ -1225,25 +1225,65 @@ def _scan_shard_name(key, payload):
     return f"{safe}.{hashlib.sha1(payload).hexdigest()[:16]}.json"
 
 
-def _scan_shard_payloads(key, value):
+def _scan_shard_payloads(key, value, *, summary=False):
     """[(文件名, 内容)]：小的整片一个文件，大的按条目拆桶。"""
     def encode(data):
         return json.dumps(data, separators=(",", ":")).encode("utf-8")
+    # Summary readers open the whole tool at once; bound their file count while
+    # keeping a single active conversation from rewriting every other project's days.
+    bucket_count = 16 if summary else _SCAN_SHARD_BUCKETS
+    threshold = min(16 * 1024, _SCAN_SHARD_BUCKET_BYTES) if summary else _SCAN_SHARD_BUCKET_BYTES
     if isinstance(value, dict) and len(value) > _SCAN_SHARD_BUCKET_MIN_ENTRIES:
         import zlib
         buckets = {}
         for position, (item_key, item) in enumerate(value.items()):
-            index = zlib.crc32(str(item_key).encode("utf-8")) % _SCAN_SHARD_BUCKETS
+            index = zlib.crc32(str(item_key).encode("utf-8")) % bucket_count
             buckets.setdefault(index, []).append([position, item_key, item])
         parts = [(index, encode({"items": bucket})) for index, bucket in sorted(buckets.items())]
-        if sum(len(payload) for _, payload in parts) > _SCAN_SHARD_BUCKET_BYTES:
+        if len(parts) > 1 and sum(len(payload) for _, payload in parts) > threshold:
             return [(_scan_shard_name(f"{key}.b{index:03d}", payload), payload)
                     for index, payload in parts]
     payload = encode(value)
     return [(_scan_shard_name(key, payload), payload)]
 
 
-def _read_scan_cache_file(*, keys=None, max_age=None):
+# The dashboard and project trail share these session fields. Quota history and scanners
+# always read the canonical event shards.
+_DAY_VIEW_FIELDS = {"claude": ("proj", "days", "day_hours"), "codex": ("proj", "days")}
+
+
+def _read_scan_shards(directory, key, names, *, summary=False):
+    def read(name):
+        if not summary:
+            with open(os.path.join(directory, name), encoding="utf-8") as f:
+                return json.load(f)
+        pattern = r"(" + key + r"(?:\.b[0-9]{3})?)\.[0-9a-f]{16}\.json"
+        match = re.fullmatch(pattern, name)
+        if not match:
+            raise ValueError("Invalid summary shard name")
+        with open(os.path.join(directory, name), "rb") as f:
+            data = f.read()
+        if _scan_shard_name(match[1], data) != name:
+            raise ValueError("Incomplete summary shard")
+        return json.loads(data)
+
+    if not isinstance(names, list):
+        if not isinstance(names, str):
+            raise ValueError("Invalid shard reference")
+        # Older manifests encoded a lone nonempty bucket as a scalar filename.
+        if not names.startswith(key + ".b") or not re.fullmatch(re.escape(key) + r"\.b[0-9]{3}\.[0-9a-f]{16}\.json", names):
+            return read(names)
+        names = [names]
+    if not names:
+        raise ValueError("Missing shard names")
+    items = []
+    for name in names:
+        items.extend(read(name)["items"])
+    items.sort(key=lambda item: item[0])
+    return {key: item for _, key, item in items}
+
+
+def _read_scan_cache_file(*, keys=None, max_age=None, day_summaries=False):
     """返回 (缓存, 是否需要重写)。清单与旧版单文件都在时取修改时间更新的那个。"""
     directory = _scan_shard_dir()
     manifest_path = os.path.join(directory, _SCAN_SHARD_MANIFEST)
@@ -1263,41 +1303,41 @@ def _read_scan_cache_file(*, keys=None, max_age=None):
                     return {}, True
             manifest = json.load(f)
         cache = dict(manifest.get("meta") or {})
-        if keys is not None and (manifest.get("format") != 1 or not isinstance(manifest.get("shards"), dict)
+        if (keys is not None or day_summaries) and (manifest.get("format") != 1 or not isinstance(manifest.get("shards"), dict)
                                  or cache.get("v") != _SCAN_CACHE_VERSION
                                  or cache.get("_pricing_fingerprint") != _PRICING_FINGERPRINT):
             return {}, True
         damaged = False
+        summaries = manifest.get("day_summaries") if day_summaries else None
         for key, names in (manifest.get("shards") or {}).items():
             if keys is not None and key not in keys:
                 continue
+            if day_summaries:
+                if key in ("gemini", "_pricing_effective", "_pricing_aliases"):
+                    continue
+                if key in _DAY_VIEW_FIELDS and isinstance(summaries, dict) and key in summaries:
+                    try:
+                        cache[key] = _read_scan_shards(directory, "summary-" + key, summaries[key], summary=True)
+                        continue
+                    except (OSError, ValueError, TypeError, KeyError, IndexError):
+                        pass  # Older scanners and interrupted cleanup may leave only the canonical shards.
             try:
-                if isinstance(names, list):
-                    items = []
-                    for name in names:
-                        with open(os.path.join(directory, name), "r", encoding="utf-8") as f:
-                            items.extend(json.load(f)["items"])
-                    items.sort(key=lambda item: item[0])
-                    value = {item_key: item for _, item_key, item in items}
-                else:
-                    with open(os.path.join(directory, names), "r", encoding="utf-8") as f:
-                        value = json.load(f)
-                cache[key] = value
+                cache[key] = _read_scan_shards(directory, key, names)
             except (OSError, ValueError, TypeError, KeyError, IndexError):
                 damaged = True  # 只丢这一个键（哪怕只坏了一个桶），下一轮重扫补上
         return cache, damaged
-    if keys is not None:
+    if keys is not None or day_summaries:
         return {}, True  # Legacy files need the full reader and migration path.
     with open(_SCAN_CACHE_FILE, "r", encoding="utf-8") as f:
         return json.load(f), True
 
 
-def _read_scan_view(keys, *, max_age=None):
+def _read_scan_view(keys=None, *, max_age=None, day_summaries=False):
     """Read requested tools from one committed manifest without migrating or repairing it."""
     try:
-        cache, damaged = _read_scan_cache_file(keys=keys, max_age=max_age)
+        cache, damaged = _read_scan_cache_file(keys=keys, max_age=max_age, day_summaries=day_summaries)
         if not damaged:
-            return {key: cache[key] for key in keys if key in cache}
+            return cache if keys is None else {key: cache[key] for key in keys if key in cache}
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return None
@@ -1325,26 +1365,39 @@ def _write_sharded_scan_cache(cache):
                 pass
             raise
 
-    shards, meta = {}, {}
+    def store_parts(key, value, *, summary=False):
+        parts = _scan_shard_payloads(key, value, summary=summary)
+        for name, payload in parts:
+            path = os.path.join(directory, name)
+            if not os.path.exists(path):
+                write(path, payload)
+        if len(parts) == 1:
+            name, payload = parts[0]
+            return name, len(payload) > _SCAN_SHARD_BUCKET_BYTES
+        return [name for name, _ in parts], True
+
+    shards, meta, summaries = {}, {}, {}
     for key, value in cache.items():
         if key in _SCAN_CACHE_TRANSIENT_KEYS:
             continue
         if not isinstance(value, (dict, list)):
             meta[key] = value
             continue
-        names = []
-        for name, payload in _scan_shard_payloads(key, value):
-            path = os.path.join(directory, name)
-            if not os.path.exists(path):
-                write(path, payload)
-            names.append(name)
-        shards[key] = names if len(names) > 1 else names[0]
+        shards[key], large = store_parts(key, value)
+        if large and key in _DAY_VIEW_FIELDS and isinstance(value, dict):
+            fields = _DAY_VIEW_FIELDS[key]
+            rows = {path: {f: entry[f] for f in fields if f in entry}
+                    for path, entry in value.items() if isinstance(entry, dict)}
+            try:
+                summaries[key], _ = store_parts("summary-" + key, rows, summary=True)
+            except OSError:
+                pass  # A scan can commit even when its optional summary cannot be written.
     write(os.path.join(directory, _SCAN_SHARD_MANIFEST),
-          json.dumps({"format": 1, "shards": shards, "meta": meta},
+          json.dumps({"format": 1, "shards": shards, "meta": meta, "day_summaries": summaries},
                      separators=(",", ":")).encode("utf-8"))
 
     keep = {_SCAN_SHARD_MANIFEST}
-    for names in shards.values():
+    for names in (*shards.values(), *summaries.values()):
         keep.update(names if isinstance(names, list) else [names])
     horizon = _time.time() - _SCAN_SHARD_GRACE
     for entry in os.scandir(directory):
@@ -18982,7 +19035,9 @@ def _write_configured_sync_snapshot(d):
     snapshot["_device"] = device_id
     snapshot["_ts"] = int(time.time())
     snapshot["_range_bounds"] = range_boundaries()
-    cache = _load_scan_cache()
+    cache = _read_scan_view(day_summaries=True)
+    if cache is None:
+        cache = _load_scan_cache()
     codex_days = _codex_accounted_day_pools(cache)
     project_days = _project_day_names(cache)
     snapshot["_dashboard"] = {
@@ -20965,6 +21020,9 @@ def wrapped():
 
 def _load_dashboard_cache():
     """复用主刷新生成的扫描缓存；首次运行或缓存损坏时才补一次扫描。"""
+    view = _read_scan_view(day_summaries=True)
+    if view is not None:
+        return view
     cache = _load_scan_cache()
     if cache.get("_dirty"):
         compute()
@@ -21115,8 +21173,12 @@ def _remember_antigravity_quota_usage(file_cache, now=None):
     return state["events"]
 
 
+def _quota_has_multiple_antigravity_accounts(payload):
+    return len(((payload or {}).get("antigravity") or {}).get("accounts") or []) > 1
+
+
 def _quota_antigravity_cycles(payload, cache, anchors, now):
-    if len(((payload or {}).get("antigravity") or {}).get("accounts") or []) > 1:
+    if _quota_has_multiple_antigravity_accounts(payload):
         return []  # Local token events have no reliable account binding.
     windows = _antigravity_cycle_windows()
     if not any(anchors.get(key) for key, _title, _window in windows):
@@ -21182,7 +21244,7 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
 
 
 def _quota_local_day_range(day_key):
-    base = datetime.strptime(day_key, "%Y-%m-%d")
+    base = datetime.fromisoformat(day_key)
     start = base.astimezone()
     end = (base + timedelta(days=1)).astimezone()
     return int(start.timestamp()), int(end.timestamp())
@@ -21257,14 +21319,18 @@ def _quota_window_days(start, end):
     """[start, end) 覆盖的本地自然日 → (完整落在窗口内的, 只覆盖一部分的)。"""
     interior, boundary = set(), []
     cursor = datetime.fromtimestamp(start).date()
+    first = cursor
     last = datetime.fromtimestamp(max(end - 1, start)).date()
     while cursor <= last:
         key = cursor.isoformat()
-        day_start, day_end = _quota_local_day_range(key)
-        if day_start >= start and day_end <= end:
-            interior.add(key)
+        if cursor == first or cursor == last:
+            day_start, day_end = _quota_local_day_range(key)
+            if day_start < start or day_end > end:
+                boundary.append(key)
+            else:
+                interior.add(key)
         else:
-            boundary.append(key)
+            interior.add(key)
         cursor += timedelta(days=1)
     return interior, boundary
 
@@ -21772,14 +21838,17 @@ def _quota_detail_payload():
 
 
 def _quota_detail_inputs():
-    keys = ("claude", "codex", "gemini")
+    def event_cache(payload):
+        keys = ("claude", "codex") if _quota_has_multiple_antigravity_accounts(payload) else ("claude", "codex", "gemini")
+        return _read_scan_view(keys)
+
     payload = _recent_quota_detail_payload()
     if payload is not None:
-        cache = _read_scan_view(keys)
+        cache = event_cache(payload)
         if cache is not None:
             return payload, cache
     payload = compute()
-    cache = _read_scan_view(keys)
+    cache = event_cache(payload)
     return payload, cache if cache is not None else _load_scan_cache()
 
 
@@ -22040,7 +22109,7 @@ def projects(prefer_cache=False):
     """
     keys = {row[0] for registry in (_PROJECT_SOURCES, _PROJECT_DAY_SOURCES, _PROJECT_RECORD_SOURCES)
             for row in registry} | {"grok", _GROK_DAYS_CACHE_KEY}
-    cache = _read_scan_view(keys, max_age=60) if prefer_cache else None
+    cache = _read_scan_view(keys, max_age=60, day_summaries=True) if prefer_cache else None
     if cache is None:
         cache = _scan_usage(local_only=True, project_cache_only=True)
 

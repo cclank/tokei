@@ -20,7 +20,7 @@ class DashboardCacheTests(unittest.TestCase):
             source,
             r"if !(?:self\.)?refreshPending && !(?:self\.)?dashboardPrewarmStarted\s*\{\s*"
             r"(?:self\.)?dashboardPrewarmStarted = true\s*"
-            r"DashboardRepository\.shared\.load\(\.all, force: true\)",
+            r"DashboardRepository\.shared\.load\(\.all\)",
         )
 
     def test_dashboard_days_are_cached_only_when_changed(self):
@@ -270,11 +270,11 @@ class DashboardCacheTests(unittest.TestCase):
 
     def test_valid_cache_is_loaded_once_without_rescanning(self):
         cache = {"v": USAGE._SCAN_CACHE_VERSION, "_dirty": False}
-        with mock.patch.object(USAGE, "_load_scan_cache", return_value=cache) as loader, \
+        with mock.patch.object(USAGE, "_read_scan_view", return_value=cache) as loader, \
              mock.patch.object(USAGE, "compute") as compute:
             payload = USAGE.build_dashboard("all")
 
-        loader.assert_called_once()
+        loader.assert_called_once_with(day_summaries=True)
         compute.assert_not_called()
         self.assertEqual(payload["daily"], [])
         self.assertEqual(payload["models"], [])
@@ -283,7 +283,8 @@ class DashboardCacheTests(unittest.TestCase):
     def test_missing_cache_triggers_one_fallback_scan(self):
         missing = {"v": USAGE._SCAN_CACHE_VERSION, "_dirty": True}
         ready = {"v": USAGE._SCAN_CACHE_VERSION, "_dirty": False}
-        with mock.patch.object(USAGE, "_load_scan_cache", side_effect=[missing, ready]) as loader, \
+        with mock.patch.object(USAGE, "_read_scan_view", return_value=None), \
+             mock.patch.object(USAGE, "_load_scan_cache", side_effect=[missing, ready]) as loader, \
              mock.patch.object(USAGE, "compute") as compute:
             payload = USAGE.build_dashboard("30d")
 

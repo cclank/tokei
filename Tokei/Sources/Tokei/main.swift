@@ -189,6 +189,7 @@ final class Store: ObservableObject {
         peers = report.peers
         peerLoadIssues = report.issues
         allDevicesUsage = allDevices
+        DashboardRepository.shared.sourceDidRefresh()
         recordQuotaHistory(local, claudeQuotaSource: allDevices)
         applyDisplayMode(updateStatusTitle: false)
         let formatter = DateFormatter()
@@ -197,7 +198,7 @@ final class Store: ObservableObject {
         (NSApp.delegate as? AppDelegate)?.updateStatusTitle()
         if !refreshPending && !dashboardPrewarmStarted {
             dashboardPrewarmStarted = true
-            DashboardRepository.shared.load(.all, force: true)
+            DashboardRepository.shared.load(.all)
         }
         prewarmQuotaDetailIfReady()
         finishRefresh()

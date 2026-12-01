@@ -241,3 +241,32 @@ async function sampleDailyReadings(rect, [points, n]) {
   }
   return times;
 }
+
+async function sampleProjectSearch(n) {
+  const main = document.querySelector("main");
+  const input = main.querySelector("input");
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  const samples = [];
+  for (let i = 0; i < n + 5; i++) {
+    const label = i % 2 === 0 ? "Alpha" : "Beta";
+    await new Promise(requestAnimationFrame);
+    const ready = new Promise((resolve, reject) => {
+      const observer = new MutationObserver(() => {
+        const pin = main.querySelector('button[title="置顶"]');
+        if (pin?.parentElement?.textContent.includes(label)) {
+          observer.disconnect();
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      const timer = setTimeout(() => { observer.disconnect(); reject(Error("Search results missing")); }, 5000);
+      observer.observe(main, { subtree: true, childList: true, characterData: true });
+    });
+    const start = performance.now();
+    setValue.call(input, label.toUpperCase());
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await ready;
+    if (i >= 5) samples.push(performance.now() - start);
+  }
+  return samples;
+}

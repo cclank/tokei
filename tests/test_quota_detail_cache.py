@@ -28,6 +28,13 @@ class QuotaDetailCacheTests(unittest.TestCase):
         load.assert_called_once_with(('claude', 'codex', 'gemini'))
         collect.assert_not_called()
 
+    def test_multi_account_detail_does_not_load_unattributable_gemini_events(self):
+        payload = {"antigravity": {"accounts": [{"account_id": "a"}, {"account_id": "b"}]}}
+        with mock.patch.object(USAGE, "_recent_quota_detail_payload", return_value=payload), \
+             mock.patch.object(USAGE, "_read_scan_view", return_value={}) as read:
+            self.assertEqual(USAGE._quota_detail_inputs(), (payload, {}))
+        read.assert_called_once_with(("claude", "codex"))
+
     def test_missing_stale_future_corrupt_and_invalid_snapshots_collect(self):
         valid = json.dumps({tool: {} for tool, _ in USAGE._QUOTA_TOOLS})
         cases = [(None, 0), (valid, -61), (valid, 120), ('{', 0), ('[]', 0), ('{}', 0)]

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct DailyCost: Codable, Identifiable {
@@ -233,29 +234,38 @@ struct DashboardPayload: Codable {
     var wrapped: WrappedData
 }
 
-final class DashboardRepository: ObservableObject {
+final class DashboardRepository {
     static let shared = DashboardRepository()
 
-    @Published private(set) var payloads: [String: DashboardPayload] = [:]
+    let updates = PassthroughSubject<(WrappedPeriod, DashboardPayload), Never>()
+    private var payloads: [String: DashboardPayload] = [:]
     private var loadedAt: [String: Date] = [:]
-    private var inFlight: Set<String> = []
-    private var forcedReloadPending: Set<String> = []
+    private var revision: UInt64 = 0
+    private var inFlight: [String: UInt64] = [:]
+    private var reloadPending: Set<String> = []
     private let freshness: TimeInterval = 30
 
     func payload(for period: WrappedPeriod) -> DashboardPayload? {
         payloads[period.rawValue]
     }
 
-    func load(_ period: WrappedPeriod, force: Bool = false) {
+    func sourceDidRefresh() {
+        revision &+= 1
+        loadedAt.removeAll()
+    }
+
+    func load(_ period: WrappedPeriod) {
         let key = period.rawValue
-        if !force, let loaded = loadedAt[key], Date().timeIntervalSince(loaded) < freshness {
+        if let loaded = loadedAt[key], Date().timeIntervalSince(loaded) < freshness {
             return
         }
-        guard inFlight.insert(key).inserted else {
-            if force { forcedReloadPending.insert(key) }
+        if let started = inFlight[key] {
+            if started != revision { reloadPending.insert(key) }
             return
         }
 
+        let started = revision
+        inFlight[key] = started
         DispatchQueue.global(qos: .utility).async {
             let result = DataLoader.runScriptRaw(
                 args: ["--dashboard", "--period", key],
@@ -265,15 +275,16 @@ final class DashboardRepository: ObservableObject {
                 ? try? JSONDecoder().decode(DashboardPayload.self, from: Data(result.stdout.utf8))
                 : nil
             DispatchQueue.main.async {
-                self.inFlight.remove(key)
-                let shouldReload = self.forcedReloadPending.remove(key) != nil
+                self.inFlight.removeValue(forKey: key)
+                let shouldReload = self.reloadPending.remove(key) != nil
                 if let payload {
-                    self.loadedAt[key] = Date()
+                    if started == self.revision { self.loadedAt[key] = Date() }
                     self.payloads[key] = payload
+                    self.updates.send((period, payload))
                 } else {
                     fputs("Tokei dashboard failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n", stderr)
                 }
-                if shouldReload { self.load(period, force: true) }
+                if shouldReload { self.load(period) }
             }
         }
     }
@@ -292,7 +303,7 @@ private struct DashboardDays {
 struct DashboardView: View {
     @ObservedObject var store: Store
     var measuring = false
-    @ObservedObject private var dashboardRepository = DashboardRepository.shared
+    private let dashboardRepository = DashboardRepository.shared
     @State private var days = DashboardDays([])
     @State private var topModels: [ModelCost] = []
     @State private var topProviderModels: [ModelCost] = []
@@ -345,16 +356,17 @@ struct DashboardView: View {
         .onAppear { loadData(showLoading: true) }
         .onChange(of: store.showAllDevices) { _ in applyCachedScope(animated: true) }
         .onChange(of: store.syncEnabled) { _ in applyCachedScope(animated: true) }
-        .onReceive(store.$usage.dropFirst()) { _ in
-            guard !measuring else { return }
-            applyCachedScope(animated: false)
-            // Provider model days are written by the main refresh. Reload the
-            // lightweight dashboard aggregation after that refresh completes so
-            // z.ai/Cursor model rows stay in sync with the quota cards.
-            dashboardRepository.load(wrappedPeriod, force: true)
+        .onChange(of: store.popoverVisible) { visible in
+            if visible && !measuring { loadData() }
         }
-        .onReceive(dashboardRepository.$payloads.dropFirst()) { payloads in
-            guard !measuring, let payload = payloads[wrappedPeriod.rawValue] else { return }
+        .onChange(of: store.usageRevision) { _ in
+            guard !measuring, store.popoverVisible else { return }
+            applyCachedScope(animated: false)
+            dashboardRepository.load(wrappedPeriod)
+        }
+        .onReceive(dashboardRepository.updates) { update in
+            let (period, payload) = update
+            guard !measuring, period == wrappedPeriod else { return }
             apply(payload, animated: false)
         }
     }
@@ -649,7 +661,7 @@ struct DashboardView: View {
         } else if showLoading || (days.byDate.isEmpty && topModels.isEmpty && topProviderModels.isEmpty && wrapped == nil) {
             loading = true
         }
-        if !measuring { dashboardRepository.load(wrappedPeriod, force: true) }
+        if !measuring { dashboardRepository.load(wrappedPeriod) }
     }
 
     func loadWrapped(_ period: WrappedPeriod) {
@@ -772,32 +784,31 @@ struct DashboardView: View {
         data.max_projs_day = ([baseWrapped?.max_projs_day ?? 0] + peerWrapped.map(\.max_projs_day)).max() ?? 0
         data.night_share = Self.nightShare(from: data.hours)
 
-        let activeDays = scopedDaily.filter { $0.tokens > 0 || $0.total > 0 }.map(\.date).sorted()
+        // allDeviceDaily returns one row per date in chronological order.
+        let activeDays = scopedDaily.filter { $0.tokens > 0 || $0.total > 0 }.map(\.date)
         data.active_days = activeDays.count
-        let streak = Self.streakInfo(activeDays)
+        let streak = DashboardStreak.runs(in: activeDays)
         data.streak_max = streak.max
         data.streak_cur = streak.current
         if let busiest = scopedDaily.max(by: { $0.tokens < $1.tokens }) {
             data.busiest = WrappedBusiest(date: busiest.date, tokens: busiest.tokens)
         }
         // 巅峰日 Top 3 按设备维度从 scopedDaily 重算;项目名按日期从本机/peer 原始数据回填
-        var peakProjects: [String: [String]] = [:]
-        for payload in [baseWrapped] + peerWrapped.map { Optional($0) } {
-            for (date, projs) in payload?.day_projects ?? [:] where !projs.isEmpty {
-                peakProjects[date, default: []].append(contentsOf: projs)
-            }
-            for peak in payload?.peak_days ?? [] {
-                guard let projs = peak.projects, !projs.isEmpty else { continue }
-                peakProjects[peak.date, default: []].append(contentsOf: projs)
-            }
-        }
+        let sources = [baseWrapped].compactMap { $0 } + peerWrapped
         data.peak_days = scopedDaily
             .filter { $0.tokens > 0 }
             .sorted { $0.tokens == $1.tokens ? $0.date < $1.date : $0.tokens > $1.tokens }
             .prefix(3)
             .map { day in
-                let projs = peakProjects[day.date].map { Array(Set($0)).sorted().prefix(3).map { $0 } }
-                return WrappedPeakDay(date: day.date, tokens: day.tokens, projects: projs)
+                var names = Set<String>()
+                for source in sources {
+                    names.formUnion(source.day_projects?[day.date] ?? [])
+                    for peak in source.peak_days ?? [] where peak.date == day.date {
+                        names.formUnion(peak.projects ?? [])
+                    }
+                }
+                let projects = names.isEmpty ? nil : Array(names.sorted().prefix(3))
+                return WrappedPeakDay(date: day.date, tokens: day.tokens, projects: projects)
             }
 
         let firstCandidates = ([baseWrapped?.first_day ?? ""] + peerWrapped.map(\.first_day) + activeDays)
@@ -953,35 +964,6 @@ struct DashboardView: View {
         guard total > 0 else { return 0 }
         let night = hours.prefix(6).reduce(0, +)
         return Double(night) / Double(total) * 100
-    }
-
-    static func streakInfo(_ dates: [String]) -> (max: Int, current: Int) {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        let days = dates.compactMap { fmt.date(from: $0) }.sorted()
-        guard !days.isEmpty else { return (0, 0) }
-        let cal = Calendar.current
-        var maxRun = 1
-        var run = 1
-        for i in 1..<days.count {
-            let gap = cal.dateComponents([.day], from: days[i - 1], to: days[i]).day ?? 0
-            run = gap == 1 ? run + 1 : 1
-            maxRun = max(maxRun, run)
-        }
-        let today = cal.startOfDay(for: Date())
-        let last = cal.startOfDay(for: days.last ?? today)
-        guard let gapToToday = cal.dateComponents([.day], from: last, to: today).day, gapToToday <= 1 else {
-            return (maxRun, 0)
-        }
-        var current = 1
-        if days.count > 1 {
-            for i in stride(from: days.count - 1, through: 1, by: -1) {
-                let gap = cal.dateComponents([.day], from: days[i - 1], to: days[i]).day ?? 0
-                guard gap == 1 else { break }
-                current += 1
-            }
-        }
-        return (maxRun, current)
     }
 
     static func usageModels(from usage: Usage, period: WrappedPeriod) -> [ModelCost] {

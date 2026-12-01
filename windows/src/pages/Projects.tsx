@@ -168,11 +168,9 @@ function startOfDay(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
-function groupFor(p: TrailProject, pinned: Set<string>): Group {
-  if (pinned.has(p.path)) return "pinned";
-  const d = parseDate(p.last_active);
-  if (!d) return "dormant";
-  const days = Math.round((startOfDay(new Date()).getTime() - startOfDay(d).getTime()) / 86_400_000);
+function ageGroup(date: Date | null, today: number): Group {
+  if (!date) return "dormant";
+  const days = Math.round((today - date.getTime()) / 86_400_000);
   if (days === 0) return "today";
   if (days <= 7) return "week";
   if (days > 14) return "dormant";
@@ -504,35 +502,39 @@ export default function ProjectsPage() {
     setPinnedRaw([...next].sort().join("\n"));
   };
 
-  const list = projects ?? [];
-  const filtered = useMemo(() => {
-    const q = query.toLowerCase();
-    const matches = q ? list.filter((p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) : list;
-    return [...matches].sort((a, b) => {
-      const ap = pinned.has(a.path);
-      const bp = pinned.has(b.path);
-      if (ap !== bp) return ap ? -1 : 1;
-      return a.last_active > b.last_active ? -1 : a.last_active < b.last_active ? 1 : 0;
+  const today = startOfDay(new Date()).getTime();
+  const { entries, earliest } = useMemo(() => {
+    const list = [...(projects ?? [])].sort((a, b) =>
+      a.last_active > b.last_active ? -1 : a.last_active < b.last_active ? 1 : 0);
+    let first = Infinity;
+    const groups = new Map<string, Group>();
+    const entries = list.map((project) => {
+      let group = groups.get(project.last_active);
+      if (!group) {
+        const date = parseDate(project.last_active);
+        group = ageGroup(date, today);
+        groups.set(project.last_active, group);
+        if (date) first = Math.min(first, date.getTime());
+      }
+      return { project, group, name: project.name.toLowerCase(), path: project.path.toLowerCase() };
     });
-  }, [list, query, pinned]);
+    const date = new Date(first);
+    const earliest = Number.isFinite(first) ? `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}` : "?";
+    return { entries, earliest };
+  }, [projects, today]);
 
   const grouped = useMemo(() => {
-    const map = new Map<Group, TrailProject[]>();
-    for (const p of filtered) {
-      const g = groupFor(p, pinned);
-      const group = map.get(g);
-      if (group) group.push(p);
-      else map.set(g, [p]);
+    const q = query.toLowerCase();
+    const groups = new Map<Group, TrailProject[]>();
+    for (const { project, group, name, path } of entries) {
+      if (q && !name.includes(q) && !path.includes(q)) continue;
+      const key = pinned.has(project.path) ? "pinned" : group;
+      const items = groups.get(key);
+      if (items) items.push(project);
+      else groups.set(key, [project]);
     }
-    return map;
-  }, [filtered, pinned]);
-
-  const earliest = useMemo(() => {
-    const dates = list.map((p) => parseDate(p.last_active)).filter((d): d is Date => d !== null);
-    if (!dates.length) return "?";
-    const min = new Date(Math.min(...dates.map((d) => d.getTime())));
-    return `${min.getFullYear()}-${pad2(min.getMonth() + 1)}-${pad2(min.getDate())}`;
-  }, [list]);
+    return groups;
+  }, [entries, query, pinned]);
 
   const closeMenu = useCallback(() => setMenu(null), []);
 
@@ -549,7 +551,7 @@ export default function ProjectsPage() {
         <div style={{ height: 120, display: "grid", placeItems: "center" }}>
           <span className="spinner" />
         </div>
-      ) : filtered.length === 0 ? (
+      ) : grouped.size === 0 ? (
         <div style={{ height: 80, display: "grid", placeItems: "center", fontSize: fs(11), color: T.tertiary }}>{L("无匹配项目")}</div>
       ) : (
         <>
@@ -576,7 +578,7 @@ export default function ProjectsPage() {
             );
           })}
           <div style={{ fontSize: fs(9), color: T.tertiary, textAlign: "center", paddingTop: 4 }}>
-            {L("共 %@ 个项目 · 最远 %@", list.length, earliest)}
+            {L("共 %@ 个项目 · 最远 %@", entries.length, earliest)}
           </div>
         </>
       )}

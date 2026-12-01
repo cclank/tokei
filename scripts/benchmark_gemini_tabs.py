@@ -20,6 +20,7 @@ parser.add_argument("--models", type=int, default=16)
 parser.add_argument("--samples", type=int, default=100)
 parser.add_argument("--browser", default=shutil.which("chromium"), help="Chromium executable (default: system or Playwright)")
 parser.add_argument("--browse", action="store_true", help="exercise Codex and Gemini token details and quota charts")
+parser.add_argument("--project-search", type=int, metavar="PROJECTS", help="measure search in a populated project trail")
 parser.add_argument("--pages", action="store_true", help="measure warm navigation and scrolling on every main page")
 parser.add_argument("--daily-charts", action="store_true", help="measure monthly and annual token charts and verify daily readings")
 parser.add_argument("--quick", action="store_true", help="measure time-range changes on the compact tray surface")
@@ -36,10 +37,13 @@ if args.quick and (args.pages or args.browse or args.daily_charts):
     parser.error("--quick measures the tray surface independently")
 if args.cpu_rate < 1 or not 1 <= args.history_minutes <= 10080:
     parser.error("CPU rate must be positive and history minutes must be in 1..10080")
+if args.project_search is not None and (args.project_search < 2 or any((
+        args.pages, args.quick, args.browse, args.refresh_history, args.daily_charts))):
+    parser.error("--project-search requires at least two projects and runs independently")
 args.checkout = args.checkout.resolve()
 if min(args.models, args.samples) < 1:
     parser.error("models and samples must be positive")
-sys.path.insert(0, str(args.checkout / "tests"))
+sys.path.insert(0, str((Path(__file__).resolve().parents[1] if args.project_search else args.checkout) / "tests"))
 from test_codex_limits import USAGE
 
 usage = USAGE.compute(local_only=True)
@@ -94,6 +98,13 @@ if args.browse or args.pages or args.quick or args.daily_charts or args.refresh_
         daily = [dict(d=d, c=(i % 5) * 103, x=2000 + i, g=(i % 3) * 71) for i, d in active_days]
     detail = json.dumps(dict(now=now, daily=daily,
                              cycles=cycles, devices=["fixture"], missing=[]))
+if args.project_search:
+    rows = []
+    for i in range(args.project_search):
+        name = ("Alpha" if i % 2 else "Beta") + f" {i:05}"
+        rows.append(dict(name=name, path=f"/repo/{name}", top_model="GPT", tools=["codex"], tokens=i,
+                         last_active=(date.today()-timedelta(days=i % 31)).isoformat(), sessions=1, cost=.2))
+    projects = json.dumps(rows)
 dist = args.checkout / "windows" / "dist"
 data = json.dumps(usage)
 
@@ -139,6 +150,12 @@ with sync_playwright() as runner:
     page.goto("http://tokei.test/?surface=quick" if args.quick else "http://tokei.test/")
     page.get_by_text("Gemini / Antigravity", exact=True).first.wait_for()
     page.add_script_tag(path=str(Path(__file__).with_name("benchmark_browsing.js")))
+    if args.project_search:
+        page.get_by_role("button", name="项目足迹", exact=True).click()
+        page.locator('main button[title="置顶"]').first.wait_for()
+        report("project search DOM update", page.evaluate("n => sampleProjectSearch(n)", args.samples))
+        browser.close()
+        sys.exit(0)
     if args.refresh_history:
         page.wait_for_function("window.historyBench?.saved != null")
         page.get_by_role("button", name="设置", exact=True).click()

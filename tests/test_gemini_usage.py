@@ -453,6 +453,31 @@ class AntigravityRobustnessTests(unittest.TestCase):
         conn.close()
         return str(path)
 
+    def test_gemini_tree_matches_chats_context_hidden_files_overlapping_roots_and_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "sessions[1]")
+            wanted = ["top.db", "a/nested/session-log.jsonl", "a/chats/sub/child.jsonl", "b/session-你好.json"]
+            ignored = [".hidden/session-x.json", "a/.hidden.db", "a/nested/child.jsonl", "session-x.txt",
+                       "a/nested/chats/unrelated.jsonl", "a/chats/sub/conversation_summaries.db"]
+            for name in wanted + ignored:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            shared = Path(tmp, "shared")
+            shared.mkdir()
+            anon = shared / "anon.jsonl"
+            anon.touch()
+            try:
+                (root / "b/chats").symlink_to(shared, target_is_directory=True)
+                (shared / "cycle").symlink_to(shared, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"Symbolic links unavailable: {error}")
+            with mock.patch.object(USAGE, "GEMINI_DIR", str(root)), mock.patch.object(USAGE, "GEMINI_DIRS", []), \
+                 mock.patch.dict(os.environ, {"TOKEI_GEMINI_DIR": ""}), \
+                 mock.patch.object(USAGE, "_t3_antigravity_db_files", return_value=[]):
+                paths = USAGE._gemini_session_files([str(root / "a/chats"), str(shared)])
+            self.assertEqual(paths, sorted([str(root / name) for name in wanted] + [str(anon)]))
+
     def test_t3_profiles_merge_with_native_sessions_and_keep_archived_usage(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

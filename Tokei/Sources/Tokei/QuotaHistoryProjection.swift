@@ -111,12 +111,18 @@ struct QuotaDailyConsumption: Identifiable {
 }
 
 /// The store publishes one immutable timeline per change. View queries run on the
-/// UI thread. Retain only the most recent range and summary for this timeline.
+/// UI thread. Keep two recent curves, including at most one longer than a day of minute samples.
 final class QuotaHistorySnapshot {
     let points: [QuotaHistoryPoint]
-    private var curve: (first: Int, tool: QuotaHistoryTool, window: String?, value: QuotaHistoryProjection)?
-    private var daily: (tool: QuotaHistoryTool, calendar: Calendar, rows: [QuotaDailyConsumption])?
-    private var recovery: (tool: QuotaHistoryTool, window: String?, event: QuotaChangeEvent?)?
+    private typealias Curve = (first: Int, tool: QuotaHistoryTool, window: String?, value: QuotaHistoryProjection)
+    private var curves: [Curve] = []
+    private var dailyCalendar: Calendar?
+    private var dailyRows: [QuotaHistoryTool: [QuotaDailyConsumption]] = [:]
+    private struct Selection: Hashable {
+        let tool: QuotaHistoryTool
+        let window: String?
+    }
+    private var summaries: [Selection: Summary] = [:]
 
     struct Summary {
         let latestRecovery: QuotaChangeEvent?
@@ -129,22 +135,33 @@ final class QuotaHistorySnapshot {
 
     func projection(since start: Date, tool: QuotaHistoryTool, window: String?) -> QuotaHistoryProjection {
         let first = points.firstAtOrAfter(Int(start.timeIntervalSince1970))
-        if let curve, curve.first == first, curve.tool == tool, curve.window == window {
-            return curve.value
+        if let index = curves.firstIndex(where: { $0.first == first && $0.tool == tool && $0.window == window }) {
+            if index != 0 { curves.swapAt(0, index) }
+            return curves[0].value
         }
+        if points.count - first > 1440 {
+            curves.removeAll { points.count - $0.first > 1440 }
+        }
+        if curves.count == 2 { curves.removeLast() }
         let value = QuotaHistoryProjection(points: Array(points[first...]), tool: tool, selectedWindow: window)
-        curve = (first, tool, window, value)
+        curves.insert((first, tool, window, value), at: 0)
         return value
     }
 
     func fullSummary(tool: QuotaHistoryTool, window: String?, calendar: Calendar = .current) -> Summary {
-        if daily?.tool != tool || daily?.calendar != calendar {
-            daily = (tool, calendar, QuotaHistoryProjection.dailyConsumption(from: points, tool: tool, calendar: calendar))
+        if dailyCalendar != calendar {
+            dailyCalendar = calendar
+            dailyRows.removeAll()
+            summaries.removeAll()
         }
-        if recovery?.tool != tool || recovery?.window != window {
-            recovery = (tool, window, QuotaHistoryProjection.latestRecovery(from: points, tool: tool, selectedWindow: window))
-        }
-        return Summary(latestRecovery: recovery?.event, daily: daily?.rows ?? [])
+        let selection = Selection(tool: tool, window: window)
+        if let cached = summaries[selection] { return cached }
+        let rows = dailyRows[tool] ?? QuotaHistoryProjection.dailyConsumption(from: points, tool: tool, calendar: calendar)
+        dailyRows[tool] = rows
+        let summary = Summary(latestRecovery: QuotaHistoryProjection.latestRecovery(from: points, tool: tool, selectedWindow: window),
+                              daily: rows)
+        summaries[selection] = summary
+        return summary
     }
 }
 

@@ -17,7 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def sessions(home, now, events):
+def sessions(home, now, events, cost_state_interval=0):
     for i in range(64):
         project = f"/fixture/project-{i}"
         start = now - timedelta(days=7 * (i % 52) + (5 if i % 2 else 1), minutes=events // 2)
@@ -39,6 +39,12 @@ def sessions(home, now, events):
                 "requestId": f"req-{i}-{j}", "message": {"id": f"m-{i}-{j}",
                 "model": "claude-opus-4-5", "usage": {"input_tokens": 800, "output_tokens": 200}},
             })
+            if cost_state_interval and (j + 1) % cost_state_interval == 0:
+                claude_rows.append({"type": "cost-state", "sessionId": f"session-{i}",
+                                    "startTime": int(start.timestamp() * 1000) + i,
+                                    "modelUsage": {"claude-opus-4-5": {"inputTokens": (j + 1) * 800,
+                                                                      "outputTokens": (j + 1) * 200},
+                                                   "claude-haiku-4-5": {"outputTokens": j + 1}}})
             usage = {"input_tokens": 500 + i, "cached_input_tokens": 200, "output_tokens": 80, "reasoning_output_tokens": 20}
             codex_rows.append({"type": "event_msg", "timestamp": stamp, "payload": {"type": "token_count",
                 "info": {"total_token_usage": {k: v * (j + 1) for k, v in usage.items()}, "last_token_usage": usage}}})
@@ -46,7 +52,7 @@ def sessions(home, now, events):
             path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
 
 
-def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=None):
+def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=None, cost_state_interval=0):
     home = directory / "user"
     directory.mkdir()
     source = "Tokei/Sources/Tokei/DataLoader.swift"
@@ -63,7 +69,7 @@ def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=Non
             shutil.copyfile(ROOT / name, directory / name)
         else:
             (directory / name).write_bytes(subprocess.check_output(["git", "show", f"{ref}:{name}"], cwd=ROOT))
-    sessions(home, now, events)
+    sessions(home, now, events, cost_state_interval)
     if gemini_events:
         for i in range(64):
             chats = home / ".gemini/tmp" / f"fixture-{i}" / "chats"
@@ -134,6 +140,8 @@ def main():
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--events-per-session", type=int, default=128)
     parser.add_argument("--gemini-events-per-session", type=int, default=0)
+    parser.add_argument("--cost-state-interval", type=int, default=0,
+                        help="append a cumulative Claude cost-state every N requests, with one side-call token per request")
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--refresh-workload", action="store_true",
                         help="measure local collection with unchanged logs and with one Claude append per refresh")
@@ -146,6 +154,8 @@ def main():
         parser.error("events-per-session must be positive")
     if options.gemini_events_per_session < 0:
         parser.error("gemini-events-per-session must be nonnegative")
+    if options.cost_state_interval < 0:
+        parser.error("cost-state-interval must be nonnegative")
     scenarios = [
         ("project open", ["--projects", "--prefer-cache"]),
         ("project manual refresh", ["--projects"]),
@@ -163,6 +173,7 @@ def main():
         now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
         builds = [
             prepare(Path(tmp) / version, ref, now, options.events_per_session, options.gemini_events_per_session,
+                    cost_state_interval=options.cost_state_interval,
                     seed_cache_from=options.baseline if ref is None and options.upgrade_quota else None)
             for version, ref in [("baseline", options.baseline), ("current", None)]
         ]
@@ -184,6 +195,9 @@ def main():
                         value = {tool: value[tool]["ranges"] for tool in ("claude", "codex", "gemini") if tool in value}
                         expected = 64 * options.events_per_session + (i + 1 if name == "active local refresh" else 0)
                         assert value["claude"]["all"]["in"] == expected * 800
+                        interval = options.cost_state_interval
+                        side_tokens = 64 * (options.events_per_session // interval) * interval if interval else 0
+                        assert value["claude"]["all"]["out"] == expected * 200 + side_tokens
                     if name == "subscription detail":
                         value.pop("now")
                         assert len(value["cycles"]) == 104

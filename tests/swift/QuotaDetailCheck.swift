@@ -88,6 +88,36 @@ struct QuotaDetailCheck {
         expect(p.currentCycle(for: "claude", endingAt: 1100, at: 1100) == nil, "expired reset")
         expect(p.currentCycle(for: "claude", endingAt: 1100, at: 899) == nil, "future cycle")
         expect(p.currentCycle(for: "codex", endingAt: 1100, at: 1000) == nil, "other tool")
+        var early = legacy
+        early.current = false
+        early.start = 100
+        var late = early
+        late.start = 200
+        late.tokens = 350
+        var otherPool = antigravity
+        otherPool.window_id = "another"
+        otherPool.end = 1350
+        let grouped = QuotaDetailPayload(daily: [], cycles: [early, antigravity, late, legacy, otherPool],
+                                         devices: [], missing: [], now: 1000)
+        var wide = early
+        wide.start = Int.min
+        wide.end = Int.max
+        expect(wide.durationDays.isFinite && !QuotaCycleIndex([wide]).group(for: "claude")!.hasShortWeek,
+               "building a group tolerates outlying legacy timestamps")
+        let bytes = try JSONEncoder().encode(grouped)
+        let wire = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+        expect(Set(wire.keys) == ["daily", "cycles", "devices", "missing", "now"], "stable snapshot format")
+        let decoded = try JSONDecoder().decode(QuotaDetailPayload.self, from: bytes)
+        let group = decoded.cycleIndex.group(for: "claude")!
+        expect(decoded.cycleIndex.tools == ["antigravity", "claude"], "provider order")
+        expect(group.completed.map(\.start) == [200, 100] && group.current?.start == 900, "sort and current")
+        expect(group.peakTokens == 350 && group.hasShortWeek, "history display scale")
+        expect(decoded.cycleIndex.antigravityWindows == [antigravity.window_id!, "another"], "pool choices")
+        expect(decoded.currentCycle(for: "antigravity", endingAt: 1350, window: "another", at: 1000) != nil,
+               "menu bar matches the selected pool")
+        expect(decoded.currentCycle(for: "antigravity", endingAt: 1350, window: antigravity.window_id, at: 1000) == nil,
+               "another pool cannot supply the reset")
+
         let url = URL(fileURLWithPath: CommandLine.arguments[1])
         let before = try Data(contentsOf: url)
         QuotaDetailRepository.fixtureMode = true

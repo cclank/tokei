@@ -18,10 +18,10 @@ struct QuotaHistoryBenchmark {
         calendar.timeZone = TimeZone(identifier: "America/New_York")!
         let iterations = Int(CommandLine.arguments.dropFirst().first ?? "") ?? 40
         precondition(iterations > 0)
-        for tool in [QuotaHistoryTool.codex, .antigravity] {
-            let window = tool == .antigravity ? AntigravityHistoryWindow.geminiWeek.title : nil
+        let compareTools = CommandLine.arguments.contains("--switch-tools")
+        for initialTool in compareTools ? [.codex] : [QuotaHistoryTool.codex, .antigravity] {
             let scenarios = CommandLine.arguments.contains("--week")
-                ? ["full week"] : ["new snapshot", "range switch", "same inputs"]
+                ? ["full week"] : (compareTools ? ["tool switch"] : ["new snapshot", "range switch", "same inputs"])
             for scenario in scenarios {
                 var times: [Double] = []
                 var checksum = 0
@@ -29,6 +29,8 @@ struct QuotaHistoryBenchmark {
                 var snapshot = QuotaHistorySnapshot(sortedPoints: points)
                 #endif
                 for i in 0..<(iterations + 5) {
+                    let tool = compareTools && i.isMultiple(of: 2) ? QuotaHistoryTool.antigravity : initialTool
+                    let window = tool == .antigravity ? AntigravityHistoryWindow.geminiWeek.title : nil
                     let hours = scenario == "full week" ? 168 : (scenario == "range switch" && i.isMultiple(of: 2) ? 1 : 24)
                     let start = Date(timeIntervalSince1970: Double(end - hours * 3600 + 1))
                     let t0 = DispatchTime.now().uptimeNanoseconds
@@ -64,7 +66,7 @@ struct QuotaHistoryBenchmark {
                 }
                 times.sort()
                 let p95 = times[Int(ceil(Double(iterations) * 0.95)) - 1]
-                print("\(tool.rawValue) | \(scenario) | P95 \(String(format: "%.4f", p95)) ms | checksum \(checksum)")
+                print("\(initialTool.rawValue) | \(scenario) | P95 \(String(format: "%.4f", p95)) ms | checksum \(checksum)")
             }
         }
     }

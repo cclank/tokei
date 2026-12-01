@@ -72,8 +72,7 @@ struct QuotaHistoryView: View {
 
     /// 有周期数据的工具,固定顺序 —— 免得刷新一次卡片就换个位置。
     private var cycleTools: [String] {
-        let present = Set((detail.payload?.cycles ?? []).map(\.tool))
-        return ["antigravity", "claude", "codex", "grok"].filter(present.contains)
+        detail.payload?.cycleIndex.tools ?? []
     }
 
     private var visibleCycleTools: [String] {
@@ -82,24 +81,8 @@ struct QuotaHistoryView: View {
         return [cycleTool]
     }
 
-    private func currentCycle(_ tool: String) -> QuotaCycle? {
-        let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
-        return (detail.payload?.cycles ?? []).first {
-            $0.tool == tool && $0.current &&
-                (window == nil || $0.window_id == window)
-        }
-    }
-
-    private func completedCycles(_ tool: String) -> [QuotaCycle] {
-        let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
-        return (detail.payload?.cycles ?? [])
-            .filter { $0.tool == tool && !$0.current &&
-                (window == nil || $0.window_id == window) }
-            .sorted { $0.start > $1.start }
-    }
-
     private var antigravityCycleWindows: [AntigravityHistoryWindow] {
-        let present = Set((detail.payload?.cycles ?? []).filter { $0.tool == "antigravity" }.compactMap(\.window_id))
+        guard let present = detail.payload?.cycleIndex.antigravityWindows else { return [] }
         return AntigravityHistoryWindow.allCases.filter { present.contains($0.rawValue) }
     }
 
@@ -316,24 +299,16 @@ struct QuotaHistoryView: View {
     /// 一个 harness 一块:当前周期和历史周期共用同一张卡片。
     @ViewBuilder
     private func cycleGroup(_ tool: String) -> some View {
-        let past = completedCycles(tool)
-        if let cycle = currentCycle(tool) {
+        let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
+        if let group = detail.payload?.cycleIndex.group(for: tool, window: window) {
             Card(tint: cycleTint(tool)) {
                 VStack(alignment: .leading, spacing: 12) {
                     if tool == "antigravity" { antigravityCyclePicker }
-                    cycleCard(cycle)
-                    if !past.isEmpty {
-                        Divider()
-                            .overlay(cycleTint(tool).opacity(0.18))
-                        completedCyclesSection(tool, past, compactTitle: true)
+                    if let cycle = group.current { cycleCard(cycle) }
+                    if !group.completed.isEmpty {
+                        if group.current != nil { Divider().overlay(cycleTint(tool).opacity(0.18)) }
+                        completedCyclesSection(tool, group)
                     }
-                }
-            }
-        } else if !past.isEmpty {
-            Card(tint: cycleTint(tool)) {
-                VStack(alignment: .leading, spacing: 12) {
-                    if tool == "antigravity" { antigravityCyclePicker }
-                    completedCyclesSection(tool, past, compactTitle: false)
                 }
             }
         }
@@ -460,21 +435,17 @@ struct QuotaHistoryView: View {
 
     private func completedCyclesSection(
         _ tool: String,
-        _ cycles: [QuotaCycle],
-        compactTitle: Bool
+        _ group: QuotaCycleGroup
     ) -> some View {
-        let peak = max(cycles.map(\.tokens).max() ?? 1, 1)
-        let uneven = cycles.contains { !$0.isMonthly && $0.durationDays < 6.5 }
+        let cycles = group.completed
         let expanded = expandedCycleHistory.contains(tool)
-        let visibleCycles = expanded
-            ? cycles
-            : Array(cycles.prefix(Self.collapsedCycleLimit))
+        let visibleCycles = cycles.prefix(expanded ? cycles.count : Self.collapsedCycleLimit)
         let hiddenCount = max(0, cycles.count - Self.collapsedCycleLimit)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(compactTitle ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool)))
+            Text(group.current != nil ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool)))
                 .font(.system(size: Theme.fontSize(11), weight: .semibold))
                 .foregroundStyle(Theme.tSecondary)
-            if uneven {
+            if group.hasShortWeek {
                 Text(L("不足 7 天的是重置时间被提前重锚，额度提前回满，长度不一样不能直接比。"))
                     .font(.system(size: Theme.fontSize(9)))
                     .foregroundStyle(Theme.tTertiary)
@@ -495,7 +466,7 @@ struct QuotaHistoryView: View {
                             .fill(cycleTint(tool).opacity(0.55))
                             .frame(
                                 width: geometry.size.width
-                                    * CGFloat(cycle.tokens) / CGFloat(peak)
+                                    * CGFloat(cycle.tokens) / CGFloat(group.peakTokens)
                             )
                     }
                     .frame(height: 7)

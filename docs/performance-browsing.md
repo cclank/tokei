@@ -296,3 +296,60 @@ python scripts/benchmark_collector_pages.py --baseline b75b432 --samples 40 --ev
 ```
 
 这些计时覆盖 macOS 原生端也会调用的采集器。真实 Mac 的滚动帧耗时和 Gemini 在线刷新成功率需要分别在对应环境测量。
+
+
+### 活跃会话采集和原生订阅页面切换
+
+本轮与 `7f543b1` 比较。桌面采集器在同一台 Linux 机器运行。每组使用 64 个项目、Claude 和 Codex 各 16,384 条请求、Gemini 32,768 条消息。追加场景每轮向同一份 Claude 日志写入一条请求。侧调用场景每 8 条请求插入一次累计成本记录，合计 2,048 条，记录中还含有未出现在对话消息里的 Haiku 用量。各版本预热两轮后交替测量 45 轮，每轮核对结果。下表单位为毫秒。
+
+| 采集器场景 | 基线 P50 | 本轮 P50 | 基线 P95 | 本轮 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 本地采集，普通会话无变更 | 94.15 | 87.67 | 118.56 | 104.90 |
+| 本地采集，普通会话追加一条请求 | 191.63 | 144.66 | 210.36 | 175.08 |
+| 本地采集，含侧调用记录、无变更 | 103.65 | 97.38 | 116.79 | 128.29 |
+| 本地采集，含侧调用记录、追加一条请求 | 301.46 | 152.30 | 340.48 | 174.20 |
+| 项目页命中近期清单 | 51.04 | 52.75 | 61.83 | 80.70 |
+| 项目页手动刷新 | 109.90 | 104.42 | 123.57 | 125.74 |
+| 项目页清单过期 | 107.97 | 108.10 | 134.85 | 123.17 |
+| 全时间范围仪表盘 | 42.22 | 42.84 | 67.16 | 53.75 |
+| 订阅历史取数 | 75.32 | 76.37 | 106.43 | 101.62 |
+| 多设备本机快照 | 168.24 | 159.81 | 193.36 | 177.88 |
+
+项目页命中近期清单的 P95 在这组对照中增加了 18.87 毫秒。另做 60 轮交替测量，在两版中分别计时本地监听端口查询，整次打开的 P95 为 76.49 → 71.89 毫秒，端口查询本身为 23.38 → 23.97 毫秒。项目页热打开的尾延迟仍有波动。含侧调用记录但日志无变更的采集 P95 也高于基线。
+
+Claude 按消息或事件标识、同名侧调用、续接起点和父子代理关系检查会话间的依赖。独立会话可以复用上次已提交的日、小时、模型和额度统计。有关联的文件一起去重，保留被替换事件先出现的位置。定价、时区、依赖关系变化时重新计算受影响的数据。旧版扫描缓存可在下次刷新时原地建立新分片。Gemini 对目录做一次遍历并保留各配置根的匹配规则。在同一批 64 个会话上，目录枚举调用从 994 次减到 134 次，找到的文件列表一致。
+
+原生额度曲线最多保留最近两组查询，同时最多保留一组超过 1,440 个采样点的曲线。新的历史快照会重新建立曲线，时区或日历变化会重算每日汇总。订阅周期随详情快照解码，在发布到主线程前按工具和 Antigravity 窗口分组排序。菜单栏也从当前周期中匹配额度重置时间。
+
+| Swift 数据准备场景 | 基线 P95 | 本轮 P95 |
+| --- | ---: | ---: |
+| 24 小时曲线在 Codex 与 Antigravity 之间来回切换 | 8.7898 ms | 0.0007 ms |
+| Codex 在 1 小时与 24 小时之间来回切换 | 0.4545 ms | 0.0006 ms |
+| Antigravity 在 1 小时与 24 小时之间来回切换 | 0.4382 ms | 0.0006 ms |
+| 312 个订阅周期，读取当前周期和折叠历史行 | 0.12925 ms | 0.00070 ms |
+| 解码同一份 312 周期快照，含本轮新增分组 | 2.39850 ms | 2.47758 ms |
+
+曲线基准使用一周的 10,080 个分钟采样，命中已访问的查询后计时只包含数据查找。两版的曲线、悬浮数据和日汇总校验值一致。曲线场景测量 80 轮，订阅分组和解码测量 200 轮。环境为 Linux 上的 Swift 6.0 优化构建，macOS 应用另做 arm64 类型检查。Mac 真机上的 SwiftUI 布局、图表绘制和最终帧耗时仍需单独测量。
+
+```sh
+python scripts/benchmark_collector_pages.py --baseline 7f543b1 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --refresh-workload
+python scripts/benchmark_collector_pages.py --baseline 7f543b1 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --refresh-workload --cost-state-interval 8
+python scripts/benchmark_collector_pages.py --baseline 7f543b1 --samples 45 --events-per-session 256 --gemini-events-per-session 512
+```
+
+在 macOS 可用相同脚本对比两个 Swift 版本。曲线程序传入 `80` 可测量首次构建和范围切换，传入 `80 --switch-tools` 可测量工具切换。
+
+```sh
+src=Tokei/Sources/Tokei
+out=$(mktemp -d)
+git show 7f543b1:$src/QuotaHistoryProjection.swift > "$out/PreviousHistory.swift"
+git show 7f543b1:$src/QuotaDetail.swift > "$out/PreviousQuota.swift"
+swiftc -O "$src/QuotaHistoryPoint.swift" "$out/PreviousHistory.swift" scripts/benchmark_swift_quota_history.swift -o "$out/history-before"
+swiftc -O "$src/QuotaHistoryPoint.swift" "$src/QuotaHistoryProjection.swift" scripts/benchmark_swift_quota_history.swift -o "$out/history-after"
+swiftc -O -D BASELINE "$out/PreviousQuota.swift" scripts/benchmark_swift_subscription.swift -o "$out/detail-before"
+swiftc -O "$src/QuotaDetail.swift" scripts/benchmark_swift_subscription.swift -o "$out/detail-after"
+"$out/history-before" 80 --switch-tools
+"$out/history-after" 80 --switch-tools
+"$out/detail-before"
+"$out/detail-after"
+```

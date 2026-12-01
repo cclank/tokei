@@ -183,6 +183,32 @@ class QuotaDetailCacheTests(unittest.TestCase):
             self.assertEqual([row[1] for row in raw][-3:], ["2026-11-01"] * 3)
             self.assertEqual(raw[3][0] - raw[2][0], 3600)
 
+    def test_incremental_claude_view_preserves_interleaved_replay_winners(self):
+        stamp = "2026-07-10T12:00:00Z"
+        def event(mid, amount):
+            return {"mid": mid, "timestamp": stamp, "in": amount, "out": 0, "cr": 0, "cw": 0, "cost": 0.1}
+        files = {
+            "first": {"sig": "1", "events": [event("dup", 1), event("a", 2)]},
+            "independent": {"sig": "2", "events": [event("b", 3)]},
+            "last": {"sig": "3", "events": [event("dup", 4), event("c", 5)]},
+        }
+        def check(previous, amounts):
+            view = USAGE._aggregate_claude_events(files, previous)
+            projected = USAGE._quota_claude_events({"_claude_quota_view": view})
+            self.assertEqual(projected, USAGE._quota_claude_events({"claude": files}))
+            self.assertEqual([row[2] for row in projected], amounts)
+            return view
+        old = check(None, [4, 2, 3, 5])
+        with mock.patch.object(USAGE, "_accumulate_claude_run", wraps=USAGE._accumulate_claude_run) as accumulate:
+            check(old, [4, 2, 3, 5])
+            self.assertNotIn("b", [e["mid"] for args in accumulate.call_args_list for e in args.args[0]])
+        files["last"] = {"sig": "4", "events": [event("b", 7), event("c", 5)]}
+        updated = check(old, [1, 2, 7, 5])
+        self.assertEqual(files["independent"]["days"], {})
+        del files["last"]
+        check(updated, [1, 2, 3])
+        self.assertEqual(sum(day["in"] for day in files["independent"]["days"].values()), 3)
+
     def test_codex_day_index_requires_matching_event_file_and_survives_appends(self):
         def row(day):
             return [day + "T12:00:00Z", day, 100, 80, 5, 0, 100, 80, 5, 0, 0.5, "gpt-5"]

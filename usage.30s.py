@@ -47,6 +47,8 @@ import os
 import sys
 import glob
 from functools import lru_cache
+from itertools import chain, groupby
+from bisect import bisect_left, bisect_right
 import hashlib
 import json
 import math
@@ -1252,7 +1254,7 @@ _DAY_VIEW_FIELDS = {"claude": ("proj", "days", "day_hours"), "codex": ("proj", "
 
 
 # Increment the view version when Claude deduplication or aggregation changes.
-_CLAUDE_QUOTA_VIEW = "quota-claude-v1"
+_CLAUDE_QUOTA_VIEW = "quota-claude-v2"
 
 
 def _claude_view_zone():
@@ -2838,6 +2840,9 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
     if not states:
         return []
     own = [e for e in entry.get("events", []) if isinstance(e, dict)]
+    lines = [e.get("line", 0) for e in own] if len(states) > 1 else []
+    if any(a > b for a, b in zip(lines, lines[1:])):
+        lines = []  # Deduplication can move a later snapshot into an earlier slot.
     timed_subs = []
     for e in sub_events:
         dt = parse_ts(e.get("timestamp", ""))
@@ -2857,17 +2862,14 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
             int((usage.get(model) or {}).get(key, 0)) < int(before.get(key, 0))
             for model, before in prev.items() for key in _CLAUDE_SIDE_FIELDS)
         base = {} if restart else prev
-        segment = [
-            e for e in own
-            if prev_line < e.get("line", 0) < line
-            and (restart or _claude_event_dedup_key(e) not in skip_keys)
-        ]
+        if lines:
+            segment = own[bisect_right(lines, prev_line):bisect_left(lines, line)]
+        else:
+            segment = [e for e in own if prev_line < e.get("line", 0) < line]
         if at is not None:
-            segment += [
-                e for t, e in timed_subs
-                if (prev_at is None or t > prev_at) and t <= at
-                and (restart or _claude_event_dedup_key(e) not in skip_keys)
-            ]
+            segment.extend(e for t, e in timed_subs if (prev_at is None or t > prev_at) and t <= at)
+        if skip_keys and not restart:
+            segment = [e for e in segment if _claude_event_dedup_key(e) not in skip_keys]
         logged = {}
         for _, e in _dedupe_claude_events((path, e) for e in segment):
             model_key = _claude_base_model(e.get("model") or "unknown") or "unknown"
@@ -3166,16 +3168,63 @@ def _merge_claude_model(models, name, usage):
             model[key] = model.get(key, 0) + value
 
 
-def _aggregate_claude_events(fc):
-    quota_days = {}
-    selected_events = _dedupe_claude_events(_claude_events_with_side(fc))
+def _claude_related_sources(fc):
+    """Files whose winners or side usage can depend on another file."""
+    owners, related = {}, set()
+    cost_sources, possible_side_ids = set(), set()
 
-    aggregates = {
-        path: {"days": {}, "hours": [0] * 24, "day_hours": {}, "dh": set(),
-               "proj": entry.get("proj")}
-        for path, entry in fc.items()
-    }
-    for path, event in selected_events:
+    def record(key, path):
+        other = owners.setdefault(key, path)
+        if other != path:
+            related.update((other, path))
+
+    for path, entry in fc.items():
+        for event in entry.get("events", ()):
+            key = event.get("mid") or event.get("event_id")
+            if key:
+                record(key, path)
+                if not event.get("mid") and isinstance(key, str) and key.startswith("cost-state:"):
+                    possible_side_ids.add(path)
+        if entry.get("costs"):
+            cost_sources.add(path)
+            name = os.path.basename(path)
+            record(("side", name), path)
+            if ":" in name:
+                possible_side_ids.add(path)
+            for state in entry["costs"]:
+                start = state.get("start_time") if isinstance(state, dict) else None
+                if type(start) is int and start > 0:
+                    record(("start", start), path)
+        parent = _claude_subagent_parent(path)
+        if parent in fc and fc[parent].get("costs"):
+            related.update((path, parent))
+    if possible_side_ids and cost_sources:
+        related.update(possible_side_ids, cost_sources)
+    return related
+
+
+def _claude_selected_runs(fc, related):
+    if not related:
+        for path in fc:
+            yield path, None
+        return
+    # Independent files retain their exact place even when a later duplicate replaces
+    # an earlier winner. One unkeyed placeholder stands for their whole contiguous run.
+    linked = {path: entry for path, entry in fc.items() if path in related}
+    by_path = {}
+    for path, event in _claude_events_with_side(linked):
+        by_path.setdefault(path, []).append(event)
+    placeholder = {}
+    for path in fc.keys() - related:
+        by_path[path] = [placeholder]
+    pairs = ((path, event) for path in fc for event in by_path.get(path, ()))
+    for path, run in groupby(_dedupe_claude_events(pairs), key=lambda pair: pair[0]):
+        yield path, [event for _, event in run] if path in related else None
+
+
+def _accumulate_claude_run(events, aggregate):
+    quota_days = {}
+    for event in events:
         dt = parse_ts(event.get("timestamp", ""))
         if dt is None:
             continue
@@ -3184,7 +3233,6 @@ def _aggregate_claude_events(fc):
         local = datetime.fromtimestamp(epoch)
         hour = local.hour
         day_key = local.date().isoformat()
-        aggregate = aggregates[path]
         if not aggregate["proj"] and event.get("cwd"):
             aggregate["proj"] = event["cwd"]
         day = aggregate["days"].get(day_key)
@@ -3210,15 +3258,41 @@ def _aggregate_claude_events(fc):
         aggregate["day_hours"][day_key][hour] += amount
         aggregate["dh"].add(f"{day_key}:{hour}")
 
-    for path, aggregate in aggregates.items():
-        entry = fc[path]
-        values = {
-            "days": aggregate["days"], "hours": aggregate["hours"],
-            "day_hours": aggregate["day_hours"], "dh": sorted(aggregate["dh"]),
-            "proj": aggregate["proj"],
-        }
-        entry.update(values)
     return quota_days
+
+
+def _aggregate_claude_events(fc, previous=None):
+    view = {}
+    aggregates = {}
+    related = _claude_related_sources(fc)
+    for order, (path, events) in enumerate(_claude_selected_runs(fc, related)):
+        entry = fc[path]
+        # Reuse only when both scans proved this source independent. New entries lack days.
+        sig = entry.get("sig") if events is None else None
+        old = previous.get(path) if previous and sig and "days" in entry else None
+        if old and old.get("sig") == sig:
+            days = old["runs"][0][1]
+        else:
+            if events is None:
+                raw = entry.get("events", [])
+                side = _claude_side_events(path, entry)
+                pairs = _dedupe_claude_events((path, event) for event in chain(raw, side))
+                events = [event for _, event in pairs]
+            if path not in aggregates:
+                aggregates[path] = {"days": {}, "hours": [0] * 24, "day_hours": {}, "dh": set(),
+                                    "proj": entry.get("proj")}
+            days = _accumulate_claude_run(events, aggregates[path])
+        source = view.setdefault(path, {"sig": sig, "runs": []})
+        source["runs"].append([order, days])
+
+    for path, entry in fc.items():
+        if path in aggregates:
+            aggregate = aggregates[path]
+            aggregate["dh"] = sorted(aggregate["dh"])
+            entry.update(aggregate)
+        elif path not in view:
+            entry.update(days={}, hours=[0] * 24, day_hours={}, dh=[])
+    return view
 
 
 def scan_claude(bounds, cache):
@@ -3288,9 +3362,16 @@ def scan_claude(bounds, cache):
     zone = _claude_view_zone()
     ref = cache.get("_claude_quota_ref")
     if changed or not ref or ref[1].get("zone") != zone:
+        previous = cache.pop("_claude_quota_view", None)
         cache.pop("_claude_quota_ref", None)
-        cache.pop("_claude_quota_view", None)
-        cache["_claude_quota_view"] = _aggregate_claude_events(fc)
+        if not ref or ref[1].get("zone") != zone or cache.get("_pricing_changed"):
+            previous = None
+        elif previous is None and ref[1].get("files"):
+            try:
+                previous = _read_scan_shards(_scan_shard_dir(), _CLAUDE_QUOTA_VIEW, ref[1]["files"], summary=True)
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                pass
+        cache["_claude_quota_view"] = _aggregate_claude_events(fc, previous)
         cache["_claude_quota_ref"] = (None, {"zone": zone})
         changed = True
 
@@ -5962,24 +6043,44 @@ def _gemini_profile_roots():
 
 
 def _gemini_session_files(profile_roots=()):
-    files = list(_t3_antigravity_db_files())
+    files = {os.path.normcase(path): path for path in _t3_antigravity_db_files()
+             if os.path.basename(path).casefold() != "conversation_summaries.db" and os.path.isfile(path)}
     roots = _path_candidates("TOKEI_GEMINI_DIR", GEMINI_DIR, *GEMINI_DIRS, *profile_roots)
-    patterns = []
-    for root in roots:
-        root = glob.escape(root)
-        patterns.extend((
-            os.path.join(root, "*.db"),
-            os.path.join(root, "**", "*.db"),
-            os.path.join(root, "*", "chats", "session-*.json"),
-            os.path.join(root, "*", "chats", "**", "*.jsonl"),
-            os.path.join(root, "**", "session-*.json"),
-            os.path.join(root, "**", "session-*.jsonl"),
-        ))
-    for pattern in patterns:
-        files.extend(glob.glob(pattern, recursive=True))
-    canonical = (os.path.realpath(path) for path in files if os.path.isfile(path)
-                 and os.path.basename(path).casefold() != "conversation_summaries.db")
-    return sorted({os.path.normcase(path): path for path in canonical}.values())
+    # The same directory can also be a configured root or a symlink below a project's
+    # chats directory. Match anonymous JSONL only in that context and stop symlink cycles.
+    pending = [(os.path.realpath(root), 0, False) for root in roots]
+    visited = set()
+    while pending:
+        directory, depth, in_chats = pending.pop()
+        key = (os.path.normcase(directory), depth, in_chats)
+        if key in visited:
+            continue
+        visited.add(key)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name = os.path.normcase(entry.name)
+                    if name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir():
+                            chats = in_chats or (depth == 1 and name == "chats")
+                            if depth == 1 and not chats and name.casefold() == "chats":
+                                # A literal 'chats' lookup also works on case-insensitive macOS volumes.
+                                chats = os.path.exists(os.path.join(directory, "chats")) and os.path.samefile(
+                                    entry.path, os.path.join(directory, "chats"))
+                            child = os.path.realpath(entry.path) if _IS_WINDOWS or entry.is_symlink() else entry.path
+                            pending.append((child, min(depth + 1, 2), chats))
+                        elif (name.endswith(".db") or (name.startswith("session-") and name.endswith((".json", ".jsonl")))
+                              or (in_chats and name.endswith(".jsonl"))):
+                            if entry.name.casefold() != "conversation_summaries.db" and entry.is_file():
+                                path = os.path.realpath(entry.path) if _IS_WINDOWS or entry.is_symlink() else entry.path
+                                files[os.path.normcase(path)] = path
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return sorted(files.values())
 
 
 _PROTO_VARINT_MAX_BYTES = 10  # protobuf 规范:64 位整数最多 10 个字节
@@ -21444,8 +21545,9 @@ def _quota_claude_events(cache=None, days=None):
         cache = _load_scan_cache()
     view = cache.get("_claude_quota_view")
     if view is not None:
-        return [(ts, day, amount, cost) for day, rows in view.items() if days is None or day in days
-                for ts, amount, cost in rows]
+        runs = sorted((run for source in view.values() for run in source["runs"]), key=lambda run: run[0])
+        return [(ts, day, amount, cost) for _, by_day in runs
+                for day, rows in by_day.items() if days is None or day in days for ts, amount, cost in rows]
     file_cache = cache.get("claude") or {}
     events = []
     for _path, event in _dedupe_claude_events(_claude_events_with_side(file_cache)):

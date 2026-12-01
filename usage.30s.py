@@ -1205,7 +1205,7 @@ def _migrate_legacy_scan_cache():
 # 不会出现「Codex 换了新值、定价记录还是旧的」这种跨键不一致（那会让成本被重复重算）。
 # 不再被引用的旧分片过了宽限期才删：只读入口（数据面板等）可能还拿着上一份清单在读。
 # 旧版单文件 scan_cache.json 仍能读，首次保存时迁过来；哪边更新以修改时间为准。
-_SCAN_CACHE_TRANSIENT_KEYS = frozenset({"_dirty", "_keys", "_claude_quota_view", "_claude_quota_ref"})
+_SCAN_CACHE_TRANSIENT_KEYS = frozenset({"_dirty", "_keys", "_repair_shards", "_claude_reuse_buckets", "_claude_quota_view", "_claude_quota_ref"})
 _SCAN_SHARD_MANIFEST = "manifest.json"
 _SCAN_SHARD_GRACE = 120
 # Claude、Codex 的缓存各有十几 MB，活跃时每轮都有一两个会话在变，整片重写一天要写几十 GB。
@@ -1227,7 +1227,7 @@ def _scan_shard_name(key, payload):
     return f"{safe}.{hashlib.sha1(payload).hexdigest()[:16]}.json"
 
 
-def _scan_shard_payloads(key, value, *, summary=False):
+def _scan_shard_payloads(key, value, *, summary=False, reusable=None):
     """[(文件名, 内容)]：小的整片一个文件，大的按条目拆桶。"""
     def encode(data):
         return json.dumps(data, separators=(",", ":")).encode("utf-8")
@@ -1241,6 +1241,16 @@ def _scan_shard_payloads(key, value, *, summary=False):
         for position, (item_key, item) in enumerate(value.items()):
             index = zlib.crc32(str(item_key).encode("utf-8")) % bucket_count
             buckets.setdefault(index, []).append([position, item_key, item])
+        if reusable:
+            # The scanner proved that all entries and positions in these buckets are unchanged.
+            parts = []
+            for index, bucket in sorted(buckets.items()):
+                if index in reusable:
+                    parts.append((reusable[index], None))
+                else:
+                    payload = encode({"items": bucket})
+                    parts.append((_scan_shard_name(f"{key}.b{index:03d}", payload), payload))
+            return parts
         parts = [(index, encode({"items": bucket})) for index, bucket in sorted(buckets.items())]
         if len(parts) > 1 and sum(len(payload) for _, payload in parts) > threshold:
             return [(_scan_shard_name(f"{key}.b{index:03d}", payload), payload)
@@ -1261,19 +1271,19 @@ def _claude_view_zone():
     return [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone]
 
 
-def _read_scan_shards(directory, key, names, *, summary=False):
+def _read_scan_shards(directory, key, names, *, verify=False):
     def read(name):
-        if not summary:
+        if not verify:
             with open(os.path.join(directory, name), encoding="utf-8") as f:
                 return json.load(f)
-        pattern = r"(" + key + r"(?:\.b[0-9]{3})?)\.[0-9a-f]{16}\.json"
+        pattern = r"(" + re.escape(key) + r"(?:\.b[0-9]{3})?)\.[0-9a-f]{16}\.json"
         match = re.fullmatch(pattern, name)
         if not match:
-            raise ValueError("Invalid summary shard name")
+            raise ValueError("Invalid cache shard name")
         with open(os.path.join(directory, name), "rb") as f:
             data = f.read()
         if _scan_shard_name(match[1], data) != name:
-            raise ValueError("Incomplete summary shard")
+            raise ValueError("Cache shard content mismatch")
         return json.loads(data)
 
     if not isinstance(names, list):
@@ -1292,7 +1302,24 @@ def _read_scan_shards(directory, key, names, *, summary=False):
     return {key: item for _, key, item in items}
 
 
-def _read_scan_cache_file(*, keys=None, max_age=None, day_summaries=False, quota_events=False, carry_quota_ref=False):
+class _ClaudeScanSummary(dict):
+    """Verified day rows and their canonical references from the same committed manifest."""
+    def __init__(self, rows, source, summary, bucket_count):
+        super().__init__(rows)
+        self.source = source
+        self.summary = summary
+        self.bucket_count = bucket_count
+
+
+def _shard_stats(directory, names):
+    stats = []
+    for name in names if isinstance(names, list) else [names]:
+        info = os.stat(os.path.join(directory, name))
+        stats.append([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+    return stats
+
+
+def _read_scan_cache_file(*, keys=None, max_age=None, day_summaries=False, quota_events=False, carry_quota_ref=False, scan_summary=False):
     """返回 (缓存, 是否需要重写)。清单与旧版单文件都在时取修改时间更新的那个。"""
     directory = _scan_shard_dir()
     manifest_path = os.path.join(directory, _SCAN_SHARD_MANIFEST)
@@ -1327,9 +1354,32 @@ def _read_scan_cache_file(*, keys=None, max_age=None, day_summaries=False, quota
                 valid_list = isinstance(files, list) and files and all(isinstance(f, str) for f in files)
                 if not isinstance(files, str) and not valid_list:
                     quota_ref = None
+            verify_source = False
+            if (scan_summary and quota_ref and manifest.get("format") == 1 and cache.get("v") == _SCAN_CACHE_VERSION
+                    and cache.get("_pricing_fingerprint") == _PRICING_FINGERPRINT
+                    and not cache.get("_pricing_changed") and isinstance(manifest.get("day_summaries"), dict)):
+                summary = manifest["day_summaries"].get(key)
+                if summary:
+                    try:
+                        if "scan" in quota_ref:
+                            meta = _read_scan_shards(directory, "scan-claude", quota_ref["scan"], verify=True)
+                            verify_source = meta["source_stats"] != _shard_stats(directory, names)
+                            if not verify_source:
+                                rows = _read_scan_shards(directory, "summary-claude", summary, verify=True)
+                                signatures = meta["signatures"]
+                                if rows.keys() == signatures.keys():
+                                    for path, entry in rows.items():
+                                        entry["sig"], entry["perf_v"] = signatures[path]
+                                    cache[key] = _ClaudeScanSummary(rows, names, summary, meta["bucket_count"])
+                                    cache["_claude_quota_ref"] = (names, quota_ref)
+                                    continue
+                        damaged = True  # Upgrade older manifests on their next commit.
+                    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+                        cache.setdefault("_repair_shards", set()).update(("scan-claude", "summary-claude"))
+                        damaged = True
             if quota_events and quota_ref and quota_ref.get("zone") == _claude_view_zone():
                 try:
-                    rows = _read_scan_shards(directory, _CLAUDE_QUOTA_VIEW, quota_ref["files"], summary=True)
+                    rows = _read_scan_shards(directory, _CLAUDE_QUOTA_VIEW, quota_ref["files"], verify=True)
                     if isinstance(rows, dict):
                         cache["_claude_quota_view"] = rows
                         continue
@@ -1340,15 +1390,17 @@ def _read_scan_cache_file(*, keys=None, max_age=None, day_summaries=False, quota
                     continue
                 if key in _DAY_VIEW_FIELDS and isinstance(summaries, dict) and key in summaries:
                     try:
-                        cache[key] = _read_scan_shards(directory, "summary-" + key, summaries[key], summary=True)
+                        cache[key] = _read_scan_shards(directory, "summary-" + key, summaries[key], verify=True)
                         continue
                     except (OSError, ValueError, TypeError, KeyError, IndexError):
                         pass  # Older scanners and interrupted cleanup may leave only the canonical shards.
             try:
-                cache[key] = _read_scan_shards(directory, key, names)
+                cache[key] = _read_scan_shards(directory, key, names, verify=verify_source)
                 if carry_quota_ref and quota_ref:
                     cache["_claude_quota_ref"] = (names, quota_ref)
             except (OSError, ValueError, TypeError, KeyError, IndexError):
+                if carry_quota_ref:
+                    cache.setdefault("_repair_shards", set()).add(key)
                 damaged = True  # 只丢这一个键（哪怕只坏了一个桶），下一轮重扫补上
         return cache, damaged
     if keys is not None or day_summaries or quota_events:
@@ -1394,10 +1446,11 @@ def _write_sharded_scan_cache(cache):
             raise
 
     def store_parts(key, value, *, summary=False):
-        parts = _scan_shard_payloads(key, value, summary=summary)
+        reusable = cache.get("_claude_reuse_buckets") if key == "claude" else None
+        parts = _scan_shard_payloads(key, value, summary=summary, reusable=reusable)
         for name, payload in parts:
             path = os.path.join(directory, name)
-            if not os.path.exists(path):
+            if payload is not None and (key in cache.get("_repair_shards", ()) or not os.path.exists(path)):
                 write(path, payload)
         if len(parts) == 1:
             name, payload = parts[0]
@@ -1410,6 +1463,9 @@ def _write_sharded_scan_cache(cache):
             continue
         if not isinstance(value, (dict, list)):
             meta[key] = value
+            continue
+        if key == "claude" and isinstance(value, _ClaudeScanSummary):
+            shards[key], summaries[key] = value.source, value.summary
             continue
         shards[key], large = store_parts(key, value)
         if large and key in _DAY_VIEW_FIELDS and isinstance(value, dict):
@@ -1434,9 +1490,20 @@ def _write_sharded_scan_cache(cache):
         elif old_source != shards["claude"]:
             info = {}
         if info.get("files"):
+            if not isinstance(cache["claude"], _ClaudeScanSummary):
+                info = dict(info)
+                info.pop("scan", None)
+                if "claude" in summaries:
+                    try:
+                        signatures = {path: [entry["sig"], entry["perf_v"]] for path, entry in cache["claude"].items()}
+                        metadata = {"signatures": signatures, "bucket_count": _SCAN_SHARD_BUCKETS,
+                                    "source_stats": _shard_stats(directory, shards["claude"])}
+                        info["scan"], _ = store_parts("scan-claude", metadata, summary=True)
+                    except (KeyError, TypeError, OSError):
+                        pass  # Optional scanner metadata must not prevent a canonical commit.
             manifest[_CLAUDE_QUOTA_VIEW] = info
-            names = info["files"]
-            keep.update(names if isinstance(names, list) else [names])
+            for names in (info["files"], info.get("scan", [])):
+                keep.update(names if isinstance(names, list) else [names])
     write(os.path.join(directory, _SCAN_SHARD_MANIFEST), json.dumps(manifest, separators=(",", ":")).encode("utf-8"))
     for names in (*shards.values(), *summaries.values()):
         keep.update(names if isinstance(names, list) else [names])
@@ -1462,10 +1529,10 @@ def _remove_scan_cache_files():
     shutil.rmtree(_scan_shard_dir(), ignore_errors=True)
 
 
-def _load_scan_cache():
+def _load_scan_cache(*, scan_summary=False):
     _migrate_legacy_scan_cache()
     try:
-        c, rewrite = _read_scan_cache_file(carry_quota_ref=True)
+        c, rewrite = _read_scan_cache_file(carry_quota_ref=True, scan_summary=scan_summary)
         version = c.get("v")
         if version not in (_SCAN_CACHE_VERSION, _SCAN_CACHE_MIGRATABLE_VERSION):
             _remove_codex_event_cache_dir()
@@ -3261,7 +3328,7 @@ def _accumulate_claude_run(events, aggregate):
     return quota_days
 
 
-def _aggregate_claude_events(fc, previous=None):
+def _aggregate_claude_events(fc, previous=None, reused=None):
     view = {}
     aggregates = {}
     related = _claude_related_sources(fc)
@@ -3272,6 +3339,8 @@ def _aggregate_claude_events(fc, previous=None):
         old = previous.get(path) if previous and sig and "days" in entry else None
         if old and old.get("sig") == sig:
             days = old["runs"][0][1]
+            if reused is not None:
+                reused.add(path)
         else:
             if events is None:
                 raw = entry.get("events", [])
@@ -3295,9 +3364,36 @@ def _aggregate_claude_events(fc, previous=None):
     return view
 
 
+def _claude_log_stats():
+    files = {}
+    for path in glob.iglob(os.path.join(CLAUDE_DIR, "**", "*.jsonl"), recursive=True):
+        try:
+            files[path] = os.stat(path)
+        except OSError:
+            files[path] = None  # Preserve the last entry for a discovered but temporarily unreadable file.
+    return files
+
+
 def scan_claude(bounds, cache):
     fc = cache.setdefault("claude", {})
     changed = False
+    cache.pop("_claude_reuse_buckets", None)
+    summary = fc if isinstance(fc, _ClaudeScanSummary) else None
+    files = _claude_log_stats()
+    zone = _claude_view_zone()
+    if summary is not None:
+        ref = cache.get("_claude_quota_ref")
+        if (not ref or ref[1].get("zone") != zone or cache.get("_pricing_changed") or files.keys() != fc.keys()
+                or any(st is None or fc[path].get("perf_v") != _CLAUDE_PERF_VERSION
+                       or fc[path].get("sig") != f"{st.st_mtime}:{st.st_size}" for path, st in files.items())):
+            try:
+                fc = _read_scan_shards(_scan_shard_dir(), "claude", fc.source)
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                fc = {}
+                cache.setdefault("_repair_shards", set()).add("claude")
+                cache.pop("_claude_quota_ref", None)
+                cache["_dirty"] = True
+            cache["claude"] = fc
     if cache.get("_pricing_changed"):
         _reprice_claude_events(fc, cache.get("_pricing_changed_models") or [])
         changed = True  # Side-call costs can change even if no recorded message was repriced.
@@ -3308,7 +3404,7 @@ def scan_claude(bounds, cache):
         cache.pop("_claude_quota_view", None)
         cache.pop("_claude_quota_ref", None)
         if fc:
-            fc.clear()
+            cache["claude"] = {}
             cache["_dirty"] = True
         return {"ranges": B, "cur": {"in": 0, "out": 0, "cr": 0, "cw": 0, "name": "-"}}
 
@@ -3322,11 +3418,9 @@ def scan_claude(bounds, cache):
 
     stale = set(fc.keys())
 
-    for f in glob.glob(os.path.join(CLAUDE_DIR, "**", "*.jsonl"), recursive=True):
+    for f, st in files.items():
         stale.discard(f)
-        try:
-            st = os.stat(f)
-        except OSError:
+        if st is None:
             continue
         mtime, size = st.st_mtime, st.st_size
         if mtime > cur_mtime:
@@ -3359,7 +3453,6 @@ def scan_claude(bounds, cache):
         fc.pop(p, None)
         changed = True
 
-    zone = _claude_view_zone()
     ref = cache.get("_claude_quota_ref")
     if changed or not ref or ref[1].get("zone") != zone:
         previous = cache.pop("_claude_quota_view", None)
@@ -3368,10 +3461,23 @@ def scan_claude(bounds, cache):
             previous = None
         elif previous is None and ref[1].get("files"):
             try:
-                previous = _read_scan_shards(_scan_shard_dir(), _CLAUDE_QUOTA_VIEW, ref[1]["files"], summary=True)
+                previous = _read_scan_shards(_scan_shard_dir(), _CLAUDE_QUOTA_VIEW, ref[1]["files"], verify=True)
             except (OSError, ValueError, TypeError, KeyError, IndexError):
                 pass
-        cache["_claude_quota_view"] = _aggregate_claude_events(fc, previous)
+        reused = set()
+        cache["_claude_quota_view"] = _aggregate_claude_events(fc, previous, reused)
+        if (reused and summary and isinstance(summary.source, list) and len(summary.source) > 1
+                and summary.bucket_count == _SCAN_SHARD_BUCKETS and tuple(fc) == tuple(summary)
+                and all(summary[path].get("perf_v") == _CLAUDE_PERF_VERSION for path in reused)):
+            import zlib
+            # Even an independent source can share its bucket with a changed or linked source.
+            changed_buckets = {zlib.crc32(path.encode("utf-8")) % _SCAN_SHARD_BUCKETS for path in fc.keys() - reused}
+            reusable = {}
+            for name in summary.source:
+                match = re.fullmatch(r"claude\.b([0-9]{3})\.[0-9a-f]{16}\.json", name)
+                if match and int(match[1]) not in changed_buckets:
+                    reusable[int(match[1])] = name
+            cache["_claude_reuse_buckets"] = reusable
         cache["_claude_quota_ref"] = (None, {"zone": zone})
         changed = True
 
@@ -18617,7 +18723,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
 @_with_scan_cache_lock
 def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False):
     bounds = range_bounds()
-    cache = _load_scan_cache()
+    cache = _load_scan_cache(scan_summary=True)
     errors = {}
     cc = _safe_scan("claude", lambda: scan_claude(bounds, cache), _empty_claude, errors)
     cx = _safe_scan("codex", lambda: scan_codex(bounds, cache, local_only=local_only), _empty_codex, errors)
@@ -21954,13 +22060,17 @@ def _load_quota_history_points():
 
 def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
     """用已有分钟快照补齐漏采的历史峰值，只抬高已知周期，不推测缺失读数。"""
+    fields = {"claude": "claudeWeekRemaining", "codex": "codexWeekRemaining"}
+    if not any(anchors.get(tool) for tool in fields):
+        return False
     points = _load_quota_history_points()
     if not points:
         return False
     span = _QUOTA_WEEK_HOURS * 3600
-    fields = {"claude": "claudeWeekRemaining", "codex": "codexWeekRemaining"}
     dirty = False
     for tool, field in fields.items():
+        if not anchors.get(tool):
+            continue
         samples = []
         for point in points:
             if not isinstance(point, dict):
@@ -21971,6 +22081,9 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
                     or not 0 <= remaining <= 100):
                 continue
             samples.append((timestamp, 100 - remaining))
+        if not samples:
+            continue
+        samples.sort()
         for start, end, _used, _current, window in _quota_anchor_cycles(
                 boundaries, tool, _QUOTA_CYCLE_HISTORY, now):
             if window != "week":
@@ -21981,14 +22094,14 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
                         if abs(int(row["reset"]) - reset) <= _QUOTA_ANCHOR_JITTER), None)
             if own is None:
                 continue
-            observed = [(timestamp, used) for timestamp, used in samples
-                        if start <= timestamp < min(end, now + 1)]
-            if not observed:
+            lo = bisect_left(samples, (start,))
+            hi = bisect_left(samples, (min(end, now + 1),), lo)
+            if lo == hi:
                 continue
-            peak = max(used for _timestamp, used in observed)
+            peak = max(used for _timestamp, used in samples[lo:hi])
             if peak > own.get("max_used", 0):
                 own["max_used"] = peak
-                own["last_seen"] = max(own.get("last_seen", 0), max(t for t, _u in observed))
+                own["last_seen"] = max(own.get("last_seen", 0), samples[hi - 1][0])
                 dirty = True
     return dirty
 
@@ -22315,7 +22428,7 @@ def _project_day_names(cache):
     return names
 
 
-def projects(prefer_cache=False):
+def projects(prefer_cache=False, stream_ports=False):
     """项目足迹:从缓存聚合所有项目路径、活跃时间、session 数、token、成本。
 
     数据来自 _project_contributions —— 和 Wrapped 的每日项目同一个来源。
@@ -22349,9 +22462,6 @@ def projects(prefer_cache=False):
     for proj_path, session_ids in sessions.items():
         proj_map[proj_path]["sessions"] += len(session_ids)
 
-    # 检测本地 LISTEN 端口,匹配项目 cwd
-    port_map = _detect_local_servers(proj_map.keys())
-
     result = []
     for path, info in proj_map.items():
         name = os.path.basename(path.rstrip("/")) or path
@@ -22366,11 +22476,18 @@ def projects(prefer_cache=False):
             "top_model": top_model,
             "tools": sorted(info["tools"]),
         }
-        if path in port_map:
-            entry["ports"] = sorted(port_map[path])
         result.append(entry)
     result.sort(key=lambda x: x["last_active"], reverse=True)
-    print(json.dumps(result, ensure_ascii=False))
+    if stream_ports:
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+    ports = {path: sorted(values) for path, values in _detect_local_servers(proj_map.keys()).items()}
+    if stream_ports:
+        print(json.dumps(ports, ensure_ascii=False))
+    else:
+        for row in result:
+            if row["path"] in ports:
+                row["ports"] = ports[row["path"]]
+        print(json.dumps(result, ensure_ascii=False))
 
 
 def _detect_local_servers(project_paths):
@@ -22458,7 +22575,7 @@ if __name__ == "__main__":
     elif "--write-sync" in sys.argv:
         sys.exit(write_sync_snapshot())
     elif "--projects" in sys.argv:
-        projects(prefer_cache="--prefer-cache" in sys.argv)
+        projects(prefer_cache="--prefer-cache" in sys.argv, stream_ports="--stream-ports" in sys.argv)
     elif "--wrapped" in sys.argv:
         wrapped()
     elif "--json" in sys.argv:

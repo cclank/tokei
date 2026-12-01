@@ -353,3 +353,33 @@ swiftc -O "$src/QuotaDetail.swift" scripts/benchmark_swift_subscription.swift -o
 "$out/detail-before"
 "$out/detail-after"
 ```
+
+## Claude 采集、项目列表和订阅峰值恢复
+
+基线为 `138c291`。Linux 上使用应用内嵌的 Python 启动器，在两份隔离的用户目录里生成相同日志。Claude 和 Codex 各有 64 个会话，每个会话 256 条请求。Gemini 有 64 个会话，每个会话 512 条消息。每项先预热两次，再交替运行两版各 45 次。以下耗时均为毫秒。
+
+| 操作 | P50 上一版 → 本版 | P95 上一版 → 本版 | P95 加速 |
+| --- | ---: | ---: | ---: |
+| 日志未变，含 2,048 条 Claude 侧调用累计记录 | 97.17 → 56.72 | 136.96 → 69.74 | 1.96× |
+| 每轮追加一条请求，含侧调用累计记录 | 157.98 → 128.85 | 215.76 → 171.36 | 1.26× |
+| 日志未变，只有普通请求 | 88.76 → 56.77 | 123.87 → 67.31 | 1.84× |
+| 每轮追加一条普通请求 | 147.75 → 126.37 | 175.03 → 152.75 | 1.15× |
+| 项目列表可读，命中近期缓存 | 50.57 → 32.88 | 64.52 → 36.96 | 1.75× |
+| 同一次项目查询完成，含监听端口 | 56.28 → 55.39 | 70.03 → 66.58 | 1.05× |
+| 订阅详情首次校正历史峰值 | 163.92 → 84.67 | 178.87 → 102.51 | 1.74× |
+| 重开订阅详情，峰值已校正 | 168.52 → 86.67 | 201.84 → 102.16 | 1.98× |
+
+Claude 在会话路径、日志签名、缓存版本、定价、时区和分片状态匹配时直接使用日汇总。一份独立的同规模样本中，Claude 的原始缓存有 5,177,463 字节，日汇总为 30,580 字节，采集专用的签名和文件状态为 9,583 字节。其他工具提交新清单时保留 Claude 的原始事件引用。有日志变化时重新检查会话间的依赖和去重结果。会话顺序相同时，只重新编码有变化或相互关联的原始事件分片。缺少新元数据的旧清单通过常规采集升级。另用同一用户目录对照升级、空闲和追加请求，采集 JSON 的全部 37 个顶层字段及其内容均一致。
+
+macOS 项目页通过同一条管道先接收有序列表，再接收实时端口。基准分别从启动计时至读到首行和子进程退出，并逐项核对补齐端口后的列表。Swift 管道测试让写入端先发超过 100 KB 的列表，收到读取端的确认才继续发端口，也覆盖旧版单行输出。Mac 真机上的 SwiftUI 首帧及滚动帧耗时仍待测量。
+
+订阅测试包含 10,080 个分钟采样和 Claude、Codex 各 52 个周周期。首次场景每次恢复原始锚点，重开场景沿用已校正的锚点。每次都启动独立采集进程，并核对除生成时间外的完整详情。采样排序后按半开区间定位两个边界，重置时刻的读数归入新周期。多设备账本及即时订阅读数仍按原路径读取。
+
+另测 25 轮常规页面命令，项目手动刷新的 P95 为 126.81 → 90.02 ms，项目缓存过期后为 132.00 → 90.16 ms，多设备本机快照为 180.70 → 115.22 ms，未生成分钟历史时的订阅详情为 106.96 → 98.43 ms。全时间范围仪表盘在这组测试中为 47.86 → 52.51 ms。开发中曾将采集字段附在公共日汇总上，仪表盘的独立 80 轮对照 P95 为 59.37 → 77.13 ms。最终版将采集字段移入独立文件，仪表盘读取的日汇总字段与基线一致。再次独立运行 80 轮，P50 为 43.54 → 44.21 ms，P95 为 61.83 → 59.16 ms。
+
+```sh
+python scripts/benchmark_collector_pages.py --baseline 138c291 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --refresh-workload --cost-state-interval 8
+python scripts/benchmark_collector_pages.py --baseline 138c291 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --refresh-workload
+python scripts/benchmark_collector_pages.py --baseline 138c291 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --project-preview
+python scripts/benchmark_collector_pages.py --baseline 138c291 --samples 45 --events-per-session 256 --gemini-events-per-session 512 --quota-history
+```

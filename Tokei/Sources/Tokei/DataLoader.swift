@@ -754,7 +754,8 @@ final class DataLoader {
         )
     }
 
-    static func runScriptRaw(args: [String] = ["--json", "--no-sync-snapshot"], timeout: TimeInterval = 8) -> ScriptResult {
+    static func runScriptRaw(args: [String] = ["--json", "--no-sync-snapshot"], timeout: TimeInterval = 8,
+                             projectRows: ((Data) -> Void)? = nil) -> ScriptResult {
         let deepSeekSessions = prepareDeepSeekHarnessSessions()
         let proc = Process()
         if pythonPath == "/usr/bin/env" {
@@ -813,7 +814,9 @@ final class DataLoader {
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let output = outPipe.fileHandleForReading
+        let outData = projectRows.map { ProjectTrailOutput.readPorts(from: output, receiveRows: $0) }
+            ?? output.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         killer.cancel()

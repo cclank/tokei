@@ -174,6 +174,109 @@ class ScanCacheShardTests(unittest.TestCase):
         (self.shard_dir() / names[0]).unlink()
         self.assertEqual(USAGE._read_scan_view(day_summaries=True)["claude"], data)
 
+    def test_idle_claude_reuses_days_without_replacing_canonical_events(self):
+        from test_claude_dedup import assistant
+        root = Path(self.tmp.name, "projects")
+        root.mkdir()
+        log = root / "one.jsonl"
+        log.write_text(json.dumps(assistant("m1", 110)) + "\n")
+        bounds = USAGE.range_bounds()
+        with mock.patch.object(USAGE, "CLAUDE_DIR", str(root)), \
+             mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            cache = {"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+            expected = USAGE.scan_claude(bounds, cache)
+            self.save(cache)
+            canonical = USAGE._load_scan_cache()["claude"]
+            with mock.patch.object(USAGE, "_read_scan_shards", wraps=USAGE._read_scan_shards) as read:
+                idle = USAGE._load_scan_cache(scan_summary=True)
+                self.assertEqual(USAGE.scan_claude(bounds, idle), expected)
+                self.assertNotIn("claude", [call.args[1] for call in read.call_args_list])
+            idle["codex"] = {"other": {"changed": True}}
+            self.save(idle)
+            self.assertEqual(USAGE._load_scan_cache()["claude"], canonical)
+            for change in ("append", "add", "remove", "zone"):
+                with self.subTest(change=change):
+                    cache = USAGE._load_scan_cache(scan_summary=True)
+                    self.assertIsInstance(cache["claude"], USAGE._ClaudeScanSummary)
+                    other = root / "two.jsonl"
+                    if change == "append":
+                        with log.open("a") as f:
+                            f.write(json.dumps(assistant("m2", 21)) + "\n")
+                    elif change == "add":
+                        other.write_text(json.dumps(assistant("m3", 17)) + "\n")
+                    elif change == "remove":
+                        other.unlink()
+                    else:
+                        cache["_claude_quota_ref"][1]["zone"] = ["previous zone"]
+                    result = USAGE.scan_claude(bounds, cache)
+                    self.assertNotIsInstance(cache["claude"], USAGE._ClaudeScanSummary)
+                    self.assertEqual(len(cache["claude"][str(log)]["events"]), 2)
+                    self.assertEqual(result, USAGE.scan_claude(bounds, USAGE._load_scan_cache()))
+                    self.save(cache)
+
+            manifest_path = self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST
+            manifest = json.loads(manifest_path.read_bytes())
+            for kind in ("old manifest", "metadata", "summary", "raw"):
+                with self.subTest(kind=kind):
+                    if kind == "old manifest":
+                        manifest[USAGE._CLAUDE_QUOTA_VIEW].pop("scan")
+                        manifest_path.write_text(json.dumps(manifest))
+                    elif kind == "metadata":
+                        (self.shard_dir() / manifest[USAGE._CLAUDE_QUOTA_VIEW]["scan"]).write_text("{}")
+                    else:
+                        group = "day_summaries" if kind == "summary" else "shards"
+                        (self.shard_dir() / manifest[group]["claude"]).write_text("{}")
+                    cache = USAGE._load_scan_cache(scan_summary=True)
+                    self.assertNotIsInstance(cache.get("claude"), USAGE._ClaudeScanSummary)
+                    self.assertTrue(cache["_dirty"])
+                    USAGE.scan_claude(bounds, cache)
+                    self.save(cache)
+                    self.assertEqual(len(USAGE._load_scan_cache()["claude"][str(log)]["events"]), 2)
+                    self.assertIsInstance(USAGE._load_scan_cache(scan_summary=True)["claude"], USAGE._ClaudeScanSummary)
+                    manifest = json.loads(manifest_path.read_bytes())
+
+    def test_dashboard_does_not_open_scanner_metadata(self):
+        fields = {"proj": "/work", "days": {}, "day_hours": {}}
+        with mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            self.save({"claude": {"one": dict(fields, sig="ok", perf_v=USAGE._CLAUDE_PERF_VERSION)},
+                       "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT,
+                       "_claude_quota_view": {}, "_claude_quota_ref": (None, {"zone": USAGE._claude_view_zone()})})
+        manifest = json.loads((self.shard_dir() / USAGE._SCAN_SHARD_MANIFEST).read_bytes())
+        (self.shard_dir() / manifest[USAGE._CLAUDE_QUOTA_VIEW]["scan"]).unlink()
+        with mock.patch.object(USAGE, "_read_scan_shards", wraps=USAGE._read_scan_shards) as read:
+            self.assertEqual(USAGE._read_scan_view(("claude",), day_summaries=True), {"claude": {"one": fields}})
+        self.assertEqual([call.args[1] for call in read.call_args_list], ["summary-claude"])
+        self.assertTrue(USAGE._load_scan_cache(scan_summary=True)["_dirty"])
+
+    def test_active_claude_keeps_only_proven_unchanged_buckets(self):
+        from test_claude_dedup import assistant
+        root = Path(self.tmp.name, "projects")
+        root.mkdir()
+        logs = [root / f"session-{i}.jsonl" for i in range(48)]
+        for i, path in enumerate(logs):
+            path.write_text(json.dumps(assistant(f"m{i}", i + 1)) + "\n")
+        with mock.patch.object(USAGE, "CLAUDE_DIR", str(root)), \
+             mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            cache = {"v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT}
+            bounds = USAGE.range_bounds()
+            USAGE.scan_claude(bounds, cache)
+            self.save(cache)
+            for record in (assistant("independent", 200), assistant("m42", 500)):
+                with logs[0].open("a") as f:
+                    f.write(json.dumps(record) + "\n")
+                raw = USAGE._load_scan_cache()
+                expected = USAGE.scan_claude(bounds, raw)
+                cache = USAGE._load_scan_cache(scan_summary=True)
+                self.assertEqual(USAGE.scan_claude(bounds, cache), expected)
+                self.assertTrue(cache["_claude_reuse_buckets"])
+                with mock.patch.object(USAGE, "_scan_shard_name", wraps=USAGE._scan_shard_name) as digest:
+                    self.save(cache)
+                encoded = [c.args[0] for c in digest.call_args_list if c.args[0].startswith("claude.b")]
+                self.assertTrue(1 <= len(encoded) <= 2)
+                self.assertEqual(USAGE._load_scan_cache()["claude"], raw["claude"])
+                view = USAGE._read_scan_view(("claude",), quota_events=True)
+                self.assertEqual(USAGE._quota_claude_events(view), USAGE._quota_claude_events(raw))
+
     def test_one_changed_day_only_writes_its_summary_bucket(self):
         data = {key: {"days": {"2026-01-01": {"in": i}}, "events": "x" * 3000}
                 for i, key in enumerate(self.big_tool())}

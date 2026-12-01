@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest import mock
 
@@ -26,6 +27,26 @@ class ProjectSourceRegistryTests(unittest.TestCase):
             self.assertEqual(USAGE._detect_local_servers({"/home/me"}), {})
             self.assertEqual(USAGE._detect_local_servers(set()), {})
             self.assertEqual(lsof.call_count, 2)
+
+    def test_project_rows_are_flushed_before_port_discovery(self):
+        hit = {"path": "/项目", "tokens": 4, "cost": 0.5, "cost_cny": 0, "models": {},
+               "tool": "codex", "day": "2026-01-01", "session": "a"}
+        with mock.patch.object(USAGE, "_scan_usage", return_value={}), \
+             mock.patch.object(USAGE, "_project_contributions", return_value=[hit]), \
+             mock.patch("builtins.print") as output:
+            def discover(paths):
+                self.assertEqual(list(paths), [hit["path"]])
+                self.assertEqual(output.call_count, 1)
+                self.assertEqual(output.call_args.kwargs, {"flush": True})
+                return {hit["path"]: {8010, 8000}}
+            with mock.patch.object(USAGE, "_detect_local_servers", side_effect=discover):
+                USAGE.projects(stream_ports=True)
+            rows, ports = [json.loads(call.args[0]) for call in output.call_args_list]
+            self.assertNotIn("ports", rows[0])
+            rows[0]["ports"] = ports[hit["path"]]
+            with mock.patch.object(USAGE, "_detect_local_servers", return_value={hit["path"]: {8010, 8000}}):
+                USAGE.projects()
+            self.assertEqual(json.loads(output.call_args.args[0]), rows)
 
     def test_only_automatic_loads_can_reuse_a_recent_project_scan(self):
         for prefer, view, scans in ((True, {}, 0), (True, None, 1), (False, None, 1)):

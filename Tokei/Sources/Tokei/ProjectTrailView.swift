@@ -4,6 +4,7 @@ import TokeiUpdateSecurity
 
 final class ProjectTrailStore: ObservableObject {
     @Published private(set) var index: TrailProjectIndex?
+    @Published private(set) var ports: [String: [Int]] = [:]
     @Published private(set) var loading = false
     @Published private(set) var failed = false
     private var loadingCached = false
@@ -18,18 +19,27 @@ final class ProjectTrailStore: ObservableObject {
         failed = false
         loadingCached = preferCache
         DispatchQueue.global(qos: .utility).async {
-            let args = preferCache ? ["--projects", "--prefer-cache"] : ["--projects"]
-            let result = DataLoader.runScriptRaw(args: args, timeout: 90)
-            let projects = result.exitCode == 0 && !result.timedOut
-                ? try? JSONDecoder().decode([TrailProject].self, from: Data(result.stdout.utf8)) : nil
-            let index = projects.map(TrailProjectIndex.init)
+            var args = ["--projects", "--stream-ports"]
+            if preferCache { args.append("--prefer-cache") }
+            var receivedRows = false
+            let result = DataLoader.runScriptRaw(args: args, timeout: 90) { data in
+                guard let rows = try? JSONDecoder().decode([TrailProject].self, from: data) else { return }
+                let index = TrailProjectIndex(rows)
+                receivedRows = true
+                DispatchQueue.main.async {
+                    if !self.ports.isEmpty { self.ports = [:] }
+                    self.index = index
+                }
+            }
+            let ports = result.stdout.isEmpty ? [:] : try? JSONDecoder().decode([String: [Int]].self, from: Data(result.stdout.utf8))
+            let success = receivedRows && result.exitCode == 0 && !result.timedOut && ports != nil
             DispatchQueue.main.async {
+                if success, let ports, !ports.isEmpty { self.ports = ports }
                 self.loading = false
-                if let index { self.index = index }
                 if self.refreshPending {
                     self.refreshPending = false
                     self.load()
-                } else if index == nil {
+                } else if !success {
                     self.failed = true
                 }
             }
@@ -181,7 +191,7 @@ struct ProjectTrailView: View {
                             .lineLimit(1)
                     }
                 }
-                if let ports = p.ports, !ports.isEmpty {
+                if let ports = store.ports[p.path] ?? p.ports, !ports.isEmpty {
                     ScrollView(.horizontal, showsIndicators: ports.count > 4) {
                         HStack(spacing: 5) {
                             ForEach(ports, id: \.self) { port in

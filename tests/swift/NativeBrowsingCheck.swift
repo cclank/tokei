@@ -2,7 +2,40 @@ import Foundation
 
 @main
 struct NativeBrowsingCheck {
+    static func checkProjectStream() {
+        let rows = Data(String(repeating: "项目", count: 20_000).utf8)
+        let ports = Data("{\"/work\":[8000]}\n".utf8)
+        let pipe = Pipe()
+        let received = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let writer = pipe.fileHandleForWriting
+            writer.write(rows.prefix(1))
+            writer.write(rows.dropFirst())
+            writer.write(Data([0x0A]))
+            precondition(received.wait(timeout: .now() + 10) == .success)
+            writer.write(ports)
+            writer.closeFile()
+        }
+        var count = 0
+        let result = ProjectTrailOutput.readPorts(from: pipe.fileHandleForReading) { first in
+            precondition(first == rows)
+            count += 1
+            received.signal()
+        }
+        precondition(result == ports && count == 1)
+        for suffix in ["", "\n", "\n{}\n"] {
+            let pipe = Pipe()
+            pipe.fileHandleForWriting.write(Data(("[]" + suffix).utf8))
+            pipe.fileHandleForWriting.closeFile()
+            var first: Data?
+            let tail = ProjectTrailOutput.readPorts(from: pipe.fileHandleForReading) { first = $0 }
+            precondition(first == Data("[]".utf8))
+            precondition(tail == Data(suffix.dropFirst().utf8))
+        }
+    }
+
     static func main() {
+        checkProjectStream()
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/New_York")!
         let locale = Locale(identifier: "en_US_POSIX")

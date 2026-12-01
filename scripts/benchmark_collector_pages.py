@@ -95,6 +95,22 @@ def prepare(directory, ref, now, events, gemini_events=0, *, seed_cache_from=Non
         command = ([sys.executable, "-c", sync_launcher, script, "fixture", str(sync), ""] if sync_run
                    else [sys.executable, "-c", launcher, script, *args])
         start = time.perf_counter()
+        if "--stream-ports" in args:
+            with subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE) as proc:
+                first = proc.stdout.readline()
+                first_ms = (time.perf_counter() - start) * 1000
+                tail, _ = proc.communicate(timeout=90)
+                if proc.returncode:
+                    raise subprocess.CalledProcessError(proc.returncode, command)
+            total_ms = (time.perf_counter() - start) * 1000
+            rows = json.loads(first)
+            if tail.strip():
+                ports = json.loads(tail)
+                for row in rows:
+                    if row["path"] in ports:
+                        row["ports"] = ports[row["path"]]
+            return (first_ms, total_ms), rows
         output = subprocess.check_output(command,
                                          cwd=directory, env=env, stdin=subprocess.DEVNULL, timeout=90)
         elapsed = (time.perf_counter() - start) * 1000
@@ -147,6 +163,10 @@ def main():
                         help="measure local collection with unchanged logs and with one Claude append per refresh")
     workload.add_argument("--upgrade-quota", action="store_true",
                           help="measure subscription detail after upgrading the baseline scan cache in place")
+    workload.add_argument("--project-preview", action="store_true",
+                          help="measure time until project rows arrive and until current ports arrive")
+    workload.add_argument("--quota-history", action="store_true",
+                          help="measure first and repeat reads with a week of minute samples and 104 cycles")
     options = parser.parse_args()
     if options.samples < 1:
         parser.error("samples must be positive")
@@ -164,7 +184,11 @@ def main():
         ("subscription detail", ["--quota-detail"]),
         ("device sync snapshot", ["--write-sync"]),
     ]
-    if options.upgrade_quota:
+    if options.project_preview:
+        scenarios = [("project list", ["--projects", "--prefer-cache", "--stream-ports"])]
+    elif options.quota_history:
+        scenarios = [(name, ["--quota-detail"]) for name in ("first subscription detail", "repeat subscription detail")]
+    elif options.upgrade_quota:
         scenarios = [("subscription detail", ["--quota-detail"])]
     elif options.refresh_workload:
         local = ["--json", "--no-sync-snapshot", "--local-only"]
@@ -177,20 +201,35 @@ def main():
                     seed_cache_from=options.baseline if ref is None and options.upgrade_quota else None)
             for version, ref in [("baseline", options.baseline), ("current", None)]
         ]
+        original_anchors = []
+        if options.quota_history:
+            start = int(now.timestamp()) - 8 * 86400
+            points = [{"timestamp": start + i * 60, "claudeWeekRemaining": i % 99,
+                       "codexWeekRemaining": i % 97} for i in range(7 * 1440)]
+            for _, state in builds:
+                original_anchors.append((state / "quota_cycles.json").read_bytes())
+                (state / "quota_history.json").write_text(json.dumps({"version": 1, "points": points}))
         for name, args in scenarios:
             times = [[], []]
+            port_times = [[], []]
             for i in range(options.samples + 2):
                 values = [None, None]
                 for k in ([0, 1] if i % 2 == 0 else [1, 0]):
                     run, state = builds[k]
-                    if name in ("project open", "project expired cache"):
+                    if name in ("project open", "project list", "project expired cache"):
                         stamp = time.time() - (120 if name == "project expired cache" else 0)
                         os.utime(state / "cache/scan_cache.d/manifest.json", (stamp, stamp))
-                    if name == "subscription detail":
+                    if name.endswith("subscription detail"):
                         os.utime(state / "last_usage.json")
+                    if name == "first subscription detail":
+                        (state / "quota_cycles.json").write_bytes(original_anchors[k])
                     if name == "active local refresh":
                         append_claude_request(state, now, i)
                     elapsed, value = run(args)
+                    if options.project_preview:
+                        elapsed, total_ms = elapsed
+                        if i >= 2:
+                            port_times[k].append(total_ms)
                     if options.refresh_workload:
                         value = {tool: value[tool]["ranges"] for tool in ("claude", "codex", "gemini") if tool in value}
                         expected = 64 * options.events_per_session + (i + 1 if name == "active local refresh" else 0)
@@ -198,7 +237,7 @@ def main():
                         interval = options.cost_state_interval
                         side_tokens = 64 * (options.events_per_session // interval) * interval if interval else 0
                         assert value["claude"]["all"]["out"] == expected * 200 + side_tokens
-                    if name == "subscription detail":
+                    if name.endswith("subscription detail"):
                         value.pop("now")
                         assert len(value["cycles"]) == 104
                     if name.startswith("project"):
@@ -208,10 +247,14 @@ def main():
                         times[k].append(elapsed)
                 if values[0] != values[1]:
                     raise ValueError(f"Different JSON for {name}")
-            p95 = [sorted(t)[math.ceil(len(t) * 0.95) - 1] for t in times]
             digest = hashlib.sha256(json.dumps(values[1], sort_keys=True).encode()).hexdigest()[:10]
-            p50 = [median(t) for t in times]
-            print(f"{name} | P50 {p50[0]:.2f} -> {p50[1]:.2f} | P95 {p95[0]:.2f} -> {p95[1]:.2f} ms | {p95[0]/p95[1]:.2f}x | {digest}", flush=True)
+            measurements = [(name, times)]
+            if options.project_preview:
+                measurements.append(("projects with live ports", port_times))
+            for label, samples in measurements:
+                p95 = [sorted(t)[math.ceil(len(t) * 0.95) - 1] for t in samples]
+                p50 = [median(t) for t in samples]
+                print(f"{label} | P50 {p50[0]:.2f} -> {p50[1]:.2f} | P95 {p95[0]:.2f} -> {p95[1]:.2f} ms | {p95[0]/p95[1]:.2f}x | {digest}", flush=True)
 
 
 if __name__ == "__main__":

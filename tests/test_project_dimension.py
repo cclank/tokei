@@ -140,7 +140,8 @@ class ProjectAggregationTests(unittest.TestCase):
                 self.assertTrue(name.endswith(f"({hit['label']})"), name)
 
     def test_wrapped_day_names_use_the_same_projects(self):
-        names = USAGE._project_day_names(self._cache())
+        with mock.patch.object(USAGE, "nice_model", side_effect=AssertionError("unexpected model formatting")):
+            names = USAGE._project_day_names(self._cache())
         self.assertEqual(names.get("2026-09-20"), {"alpha"})
         self.assertEqual(names.get("2026-09-21"), {"alpha", "beta"})
 

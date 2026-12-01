@@ -22626,7 +22626,7 @@ def _project_contribution(tool, label, path, day, tokens, cost, models, session,
             "models": models or {}, "session": session}
 
 
-def _project_contributions(cache):
+def _project_contributions(cache, *, locations_only=False):
     """项目维度的原子贡献流，供项目足迹与 Wrapped 共用。
 
     每条是「某工具在某项目某天产生了多少 token / 成本 / 哪些模型 / 属于哪次会话」。
@@ -22646,6 +22646,9 @@ def _project_contributions(cache):
             for day_key, day in (entry.get("days") or {}).items():
                 if not isinstance(day, dict):
                     continue
+                if locations_only:
+                    yield {"path": proj_path, "day": day_key}
+                    continue
                 models = {f"{nice_model(name)} ({label})": count(usage)
                           for name, usage in (day.get("models") or {}).items()}
                 yield _project_contribution(
@@ -22660,6 +22663,9 @@ def _project_contributions(cache):
         for entry_path, entry, record in iterator(tool_cache):
             proj_path = entry.get("proj") or ""
             if not proj_path or proj_path == "?":
+                continue
+            if locations_only:
+                yield {"path": proj_path, "day": record.get("date")}
                 continue
             model_name = record.get("model") or default_model or "unknown"
             tokens = token_total(record)
@@ -22687,6 +22693,9 @@ def _project_contributions(cache):
                 for proj_path, usage in by_project.items():
                     if not proj_path or not isinstance(usage, dict):
                         continue
+                    if locations_only:
+                        yield {"path": proj_path, "day": day_key}
+                        continue
                     models = {f"{nice_model(name)} ({label})": int(amount or 0)
                               for name, amount in (usage.get("models") or {}).items()}
                     session_ids = [sid for sid in (usage.get("sessions") or []) if sid]
@@ -22704,6 +22713,9 @@ def _project_contributions(cache):
             proj_path = entry.get("project") or ""
             if not proj_path:
                 continue
+            if locations_only:
+                yield {"path": proj_path, "day": entry.get("date")}
+                continue
             # 只带会话与日期，token 由下面按天的那份给出，避免重复计数。
             yield _project_contribution(
                 "grok", "Grok Build", proj_path, entry.get("date"), 0, 0.0, {},
@@ -22715,6 +22727,9 @@ def _project_contributions(cache):
                 continue
             for proj_path, usage in (day.get("projects") or {}).items():
                 if not proj_path:
+                    continue
+                if locations_only:
+                    yield {"path": proj_path, "day": day_key}
                     continue
                 models = {f"{nice_model(name)} (Grok Build)": int(amount or 0)
                           for name, amount in (usage.get("models") or {}).items()}
@@ -22728,7 +22743,7 @@ def _project_contributions(cache):
 def _project_day_names(cache):
     """{日期: {项目名}}。Wrapped 的每日项目由此而来，与项目足迹同源。"""
     names = {}
-    for hit in _project_contributions(cache):
+    for hit in _project_contributions(cache, locations_only=True):
         if not hit["day"]:
             continue
         name = os.path.basename(hit["path"].rstrip("/")) or hit["path"]

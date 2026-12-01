@@ -306,6 +306,24 @@ class GeminiUsageTests(unittest.TestCase):
         self.assertEqual(parsed["events"][0]["id"], "three")
         self.assertEqual(parsed["events"][0]["tokens"]["input"], 40)
 
+    def test_rewind_uses_non_usage_ids_and_preserves_overwrite_order(self):
+        stamp = "2026-10-25T01:00:00Z"
+        rows = [
+            {"sessionId": "before", "lastUpdated": stamp},
+            gemini_message("keep", 10, stamp), {"id": "user", "type": "user"},
+            gemini_message("drop", 30, stamp), gemini_message("keep", 20, stamp),
+            {"$rewindTo": "user"}, {"$set": {"sessionId": "after"}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "log.jsonl")
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            result = USAGE._load_gemini_usage_file(str(path))
+            self.assertEqual((result["sid"], result["updated"]), ("after", stamp))
+            self.assertEqual([(e["id"], e["tokens"]["input"]) for e in result["events"]], [("keep", 20)])
+            with path.open("a", encoding="utf-8") as file:
+                file.write('\n{"$rewindTo":"absent"}')
+            self.assertEqual(USAGE._load_gemini_usage_file(str(path))["events"], [])
+
     def test_antigravity_sqlite_protobuf_parsing_and_scan(self):
         def encode_varint(val):
             res = bytearray()

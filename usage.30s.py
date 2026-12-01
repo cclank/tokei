@@ -6682,6 +6682,14 @@ def _load_antigravity_db(path):
     }
 
 
+def _gemini_usage_fields(message):
+    tokens = message.get("tokens")
+    if message.get("type") == "gemini" and isinstance(tokens, dict) and message.get("timestamp"):
+        return message["timestamp"], message.get("model") or "unknown", tokens
+    # Keep the ID of non-usage messages as a possible journal rewind target.
+    return None
+
+
 def _gemini_apply_messages(message_map, messages, replace=False):
     if replace:
         message_map.clear()
@@ -6694,13 +6702,19 @@ def _gemini_apply_messages(message_map, messages, replace=False):
             continue
         message_id = message.get("id")
         if message_id:
-            message_map[str(message_id)] = message
+            message_map[str(message_id)] = _gemini_usage_fields(message)
 
 
 def _load_gemini_usage_file(path):
     if path.endswith(".db"):
         return _load_antigravity_db(path)
     metadata = {}
+
+    def update_metadata(record):
+        for key in ("sessionId", "lastUpdated"):
+            if key in record:
+                metadata[key] = record[key]
+
     messages = {}
     rank = 2 if path.endswith(".jsonl") else 1
     try:
@@ -6709,8 +6723,9 @@ def _load_gemini_usage_file(path):
                 record = json.load(handle)
             if not isinstance(record, dict):
                 return None
-            metadata.update(record)
+            update_metadata(record)
             _gemini_apply_messages(messages, record.get("messages"))
+            del record
         else:
             with open(path, "r", encoding="utf-8", errors="ignore") as handle:
                 for line in handle:
@@ -6722,44 +6737,40 @@ def _load_gemini_usage_file(path):
                         continue
                     rewind_id = record.get("$rewindTo")
                     if isinstance(rewind_id, str):
-                        keys = list(messages)
                         if rewind_id in messages:
-                            for message_id in keys[keys.index(rewind_id):]:
-                                messages.pop(message_id, None)
+                            while messages.popitem()[0] != rewind_id:
+                                pass
                         else:
                             messages.clear()
                         continue
                     if isinstance(record.get("id"), str):
-                        messages[record["id"]] = record
+                        messages[record["id"]] = _gemini_usage_fields(record)
                         continue
                     updates = record.get("$set")
                     if isinstance(updates, dict):
                         if isinstance(updates.get("messages"), list):
                             _gemini_apply_messages(messages, updates["messages"], replace=True)
-                        metadata.update(updates)
+                        update_metadata(updates)
                         continue
                     pushed = record.get("$push")
                     if isinstance(pushed, dict):
                         _gemini_apply_messages(messages, pushed.get("messages"))
                         continue
                     if isinstance(record.get("sessionId"), str):
-                        metadata.update(record)
+                        update_metadata(record)
                         _gemini_apply_messages(messages, record.get("messages"))
     except OSError:
         return None
 
     events = []
-    for message_id, message in messages.items():
-        tokens = message.get("tokens")
-        if message.get("type") != "gemini" or not isinstance(tokens, dict):
+    for message_id, fields in messages.items():
+        if fields is None:
             continue
-        timestamp = message.get("timestamp")
-        if not timestamp:
-            continue
+        timestamp, model, tokens = fields
         events.append({
             "id": message_id,
             "timestamp": timestamp,
-            "model": message.get("model") or "unknown",
+            "model": model,
             "tokens": {
                 "input": int(tokens.get("input", 0) or 0),
                 "output": int(tokens.get("output", 0) or 0),

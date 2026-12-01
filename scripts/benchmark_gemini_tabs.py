@@ -1,5 +1,6 @@
 """Measure production web UI tab changes in Chromium with a synthetic, repeatable collector snapshot."""
 import argparse
+import hashlib
 from datetime import date, timedelta
 import json
 import math
@@ -22,12 +23,19 @@ parser.add_argument("--browse", action="store_true", help="exercise Codex and Ge
 parser.add_argument("--pages", action="store_true", help="measure warm navigation and scrolling on every main page")
 parser.add_argument("--daily-charts", action="store_true", help="measure monthly and annual token charts and verify daily readings")
 parser.add_argument("--quick", action="store_true", help="measure time-range changes on the compact tray surface")
+parser.add_argument("--refresh-history", action="store_true", help="measure recurring history saves while scrolling settings")
+parser.add_argument("--cpu-rate", type=int, default=1, help="Chromium CPU throttle factor")
+parser.add_argument("--history-minutes", type=int, default=10080, help="starting minutes of log for --refresh-history")
 parser.add_argument("--sparse-ledger", action="store_true", help="sample two active days a month in the daily chart benchmark")
 args = parser.parse_args()
 if args.sparse_ledger and not args.daily_charts:
     parser.error("--sparse-ledger requires --daily-charts")
+if args.refresh_history and (args.pages or args.browse or args.quick or args.daily_charts):
+    parser.error("--refresh-history runs in an isolated desktop simulation")
 if args.quick and (args.pages or args.browse or args.daily_charts):
     parser.error("--quick measures the tray surface independently")
+if args.cpu_rate < 1 or not 1 <= args.history_minutes <= 10080:
+    parser.error("CPU rate must be positive and history minutes must be in 1..10080")
 args.checkout = args.checkout.resolve()
 if min(args.models, args.samples) < 1:
     parser.error("models and samples must be positive")
@@ -43,8 +51,8 @@ for value in usage["gemini"]["ranges"].values():
     value["in"] = 1000 * len(rows)
 history = None
 dashboard = projects = detail = None
-if args.browse or args.pages or args.quick or args.daily_charts:
-    now = int(time.time()) // 60 * 60
+if args.browse or args.pages or args.quick or args.daily_charts or args.refresh_history:
+    now = 1796126400 if args.refresh_history else int(time.time()) // 60 * 60
     for key, value in usage["codex"]["ranges"].items():
         factor = 1 if key == "today" else 3
         models = [dict(name=f"Codex model {i}", **{"in": 800 * factor}, out=60, cr=30, cw=0,
@@ -58,10 +66,11 @@ if args.browse or args.pages or args.quick or args.daily_charts:
             ("antigravity-argon-weekly", "Gemini 4 Argon 周")]]
         accounts.append(dict(available=True, account=f"Account {i}", account_id=str(i), windows=windows, updated=now))
     usage["antigravity"] = dict(accounts[0], accounts=accounts)
-    points = [dict(timestamp=now-60*(10080-i), codexWeekRemaining=100-(i%1000)/10,
+    minutes = args.history_minutes if args.refresh_history else 10080
+    points = [dict(timestamp=now-60*(minutes-i), codexWeekRemaining=100-(i%1000)/10,
                    antigravityRemaining={"antigravity-gemini-weekly": 100-(i%2000)/20},
                    codexActivity=[dict(model=f"Model {i % 2}", tokenDelta=200)], claudeActivity=[])
-              for i in range(10080)]
+              for i in range(minutes)]
     history = json.dumps(dict(version=1, points=points))
     days = [(date.today()-timedelta(days=i)).isoformat() for i in reversed(range(371))]
     dashboard_data = USAGE.build_dashboard()
@@ -117,11 +126,34 @@ with sync_playwright() as runner:
     browser = runner.chromium.launch(executable_path=args.browser, headless=True)
     viewport = {"width": 420, "height": 640} if args.quick else {"width": 900, "height": 850}
     page = browser.new_page(viewport=viewport)
+    if args.cpu_rate > 1:
+        page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": args.cpu_rate})
     page.add_init_script("localStorage.setItem('appLanguage', JSON.stringify('zh'));")
+    if args.refresh_history:
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        fixture = dict(now=now, usage=usage, history=history, detail=detail)
+        bridge = Path(__file__).with_name("benchmark_history_refresh.js").read_text()
+        page.add_init_script(bridge + "\ninstallHistoryBenchmark(" + json.dumps(fixture) + ");")
     page.route("http://tokei.test/**", serve)
     page.goto("http://tokei.test/?surface=quick" if args.quick else "http://tokei.test/")
     page.get_by_text("Gemini / Antigravity", exact=True).first.wait_for()
     page.add_script_tag(path=str(Path(__file__).with_name("benchmark_browsing.js")))
+    if args.refresh_history:
+        page.wait_for_function("window.historyBench?.saved != null")
+        page.get_by_role("button", name="设置", exact=True).click()
+        page.get_by_role("switch", name="Gemini / Antigravity", exact=True).wait_for()
+        module, = (dist / "assets").glob("quotaHistory-*.js")
+        result = page.evaluate("args => sampleHistoryRefresh(...args)", ["/assets/" + module.name, args.samples, args.history_minutes])
+        for name, values in result["times"].items():
+            report(name, values)
+        if page_errors:
+            raise RuntimeError("Renderer errors: " + ", ".join(page_errors))
+        saved = json.loads(result["saved"])
+        canonical = json.dumps(saved, sort_keys=True, separators=(",", ":")).encode()
+        print("History points", len(saved["points"]), "JSON bytes", len(result["saved"].encode()), "SHA-256", hashlib.sha256(canonical).hexdigest())
+        browser.close()
+        sys.exit(0)
     timings = page.evaluate("n => sampleTabs(n)", args.samples)
     if args.browse:
         for tool in ("Codex", "Gemini / Antigravity"):

@@ -79,3 +79,34 @@ for checkout in ../tokei-previous .; do
   TZ=America/New_York python scripts/benchmark_gemini_tabs.py "$checkout" --daily-charts --sparse-ledger --samples 150
 done
 ```
+
+## 后台刷新时浏览设置页
+
+本轮与 `2de1c31` 比较。在 Linux Chromium 生产构建中打开设置，加载七天的 10,080 条分钟记录。每轮加入一个新分钟，在同一分钟更新额度，并做一次读数未变的采集。随后滚动设置页并用页脚刷新按钮触发与定时器相同的刷新函数。采集器和文件存储均用内存数据模拟，每次刷新都经过实际的界面、采集响应解析和历史记录代码。[基线提交](https://github.com/astkaasa/tokei/commit/2de1c3158ff27a3296c33e6d88f95e05718dc6d4)
+
+| P95 耗时 | 正常 CPU，上一版 → 本版 | Chromium CPU 降速 4 倍，上一版 → 本版 |
+| --- | ---: | ---: |
+| 新增一分钟的历史记录 | 5.8 → 1.2 ms | 24.5 → 3.8 ms |
+| 更新同一分钟的历史记录 | 5.8 → 0.8 ms | 34.1 → 2.6 ms |
+| 读数未变的采集 | 0.2 → 0.1 ms | 1.5 → 0.7 ms |
+| 设置页点击刷新至历史数据就绪 | 11.4 → 6.9 ms | 61.3 → 19.6 ms |
+| 上一项加上模拟的 IPC JSON 打包 | 14.9 → 11.0 ms | 80.3 → 45.7 ms |
+| 每次刷新期间最长的动画回调间隔 | 18.3 → 18.1 ms | 61.4 → 45.7 ms |
+
+每个版本在每档 CPU 下独立运行三轮，每轮预热 8 次后采样 65 次。表内取三轮 P95 的中位数，第二轮对调两版的运行顺序。动画回调从滚动和点击前持续记录到刷新完成后的下一帧。完整文件约 1.9 MB，表中单列了它作为桌面命令参数打包时的成本。原生 IPC 传输、磁盘写入、在线额度服务和实际显示器呈现均需实机测量。
+
+短历史另外从 60 条记录开始测了 80 次。设置页刷新至历史就绪的 P95 从 3.9 变为 4.9 ms，刷新期间最长动画回调间隔从 17.9 变为 17.6 ms。这种数据量下没有测到稳定收益。
+
+桌面 Web 界面现在会缓存已结束小时的 JSON 片段。每次写入前检查记录是否仍相同，过期记录、同分钟合并及系统时钟回拨引起的修改均按新内容写入。缓存额外占用内存，主要是七天记录的编码文本和引用。不超过 180 个采样点的小文件直接编码。前端按顺序保存完整的 v1 文件，一次写入失败后，后续采集会重试。macOS 版本同步减少了过期记录扫描，以及过期清理和新增记录时重复通知界面的问题。
+
+各对照组最终保存的全部字段经规范化后 SHA-256 一致。测试还覆盖旧格式数据、并发排队、回拨插入和改写历史分钟、只有模型基线改变，以及写入失败后的重试。macOS Swift 源码经过语法检查，原生耗时待实机验证。
+
+将对照工作树检出到 `2de1c31` 并构建两个版本，然后运行本版仓库中的脚本。
+
+```sh
+for checkout in ../tokei-previous .; do
+  python scripts/benchmark_gemini_tabs.py "$checkout" --refresh-history --samples 65
+  python scripts/benchmark_gemini_tabs.py "$checkout" --refresh-history --cpu-rate 4 --samples 65
+  python scripts/benchmark_gemini_tabs.py "$checkout" --refresh-history --history-minutes 60 --samples 80
+done
+```

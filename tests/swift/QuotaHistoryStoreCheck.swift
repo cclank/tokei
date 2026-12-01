@@ -102,6 +102,16 @@ struct QuotaHistoryStoreCheck {
         try expect(reloaded.points.count == 1, "points outside retention should be pruned")
         reloaded.flushPendingWrites()
 
+        let rollback = QuotaHistoryStore(fileURL: directory.appendingPathComponent("clock-history.json"))
+        for (offset, value) in [(0, 90.0), (120, 70.0), (60, 80.0), (0, 85.0)] {
+            rollback.record(QuotaCapture(codexWeekRemaining: value), at: base.addingTimeInterval(Double(offset)))
+        }
+        try expect(rollback.points.map(\.codexWeekRemaining) == [85, 80, 70],
+                   "backward clock changes should update or insert the matching minute")
+        try expect(rollback.points(since: base.addingTimeInterval(61)).count == 1,
+                   "a range starting between samples should include just the later sample")
+        rollback.flushPendingWrites()
+
         try checkProjection()
         try checkRecovery()
         try checkDailyConsumption()

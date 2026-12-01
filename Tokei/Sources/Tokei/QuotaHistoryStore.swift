@@ -88,9 +88,9 @@ final class QuotaHistoryStore: ObservableObject {
         let cutoff = minute - retentionSeconds
         var changed = false
 
-        let retained = points.filter { $0.timestamp >= cutoff }
-        if retained.count != points.count {
-            points = retained
+        var next = points
+        if let first = next.first, first.timestamp < cutoff {
+            next = Array(next[Self.firstAtOrAfter(cutoff, in: next)...])
             changed = true
         }
 
@@ -157,18 +157,27 @@ final class QuotaHistoryStore: ObservableObject {
             !incoming.codexActivity.isEmpty
 
         if hasUsefulData {
-            if let lastIndex = points.indices.last, points[lastIndex].timestamp == minute {
-                let merged = merge(points[lastIndex], with: incoming)
-                if merged != points[lastIndex] {
-                    points[lastIndex] = merged
+            if let last = next.last, last.timestamp >= minute {
+                let index = last.timestamp == minute ? next.count - 1 : Self.firstAtOrAfter(minute, in: next)
+                if next[index].timestamp == minute {
+                    let merged = merge(next[index], with: incoming)
+                    if merged != next[index] {
+                        next[index] = merged
+                        changed = true
+                    }
+                } else {
+                    next.insert(incoming, at: index)
                     changed = true
                 }
             } else {
-                points.append(incoming)
+                next.append(incoming)
                 changed = true
             }
         }
 
+        if changed {
+            points = next
+        }
         if changed || nextClaudeBaseline.changed || nextCodexBaseline.changed {
             state.points = points
             saveState()
@@ -177,7 +186,21 @@ final class QuotaHistoryStore: ObservableObject {
 
     func points(since date: Date) -> [QuotaHistoryPoint] {
         let cutoff = Int(date.timeIntervalSince1970)
-        return points.filter { $0.timestamp >= cutoff }
+        return Array(points[Self.firstAtOrAfter(cutoff, in: points)...])
+    }
+
+    private static func firstAtOrAfter(_ timestamp: Int, in points: [QuotaHistoryPoint]) -> Int {
+        var low = 0
+        var high = points.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if points[mid].timestamp < timestamp {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
     }
 
     func flushPendingWrites() {

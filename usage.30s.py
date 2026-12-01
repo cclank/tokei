@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=23
+# TOKEI_COLLECTOR_REVISION=24
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -10492,11 +10492,22 @@ def _opencode_go_key():
 
 def _opencode_go_usage_request(key):
     # OpenCode documents curl for this endpoint. Cloudflare can block urllib before auth (#167).
+    # Forward only curl's documented HTTPS proxy and certificate settings.
+    network_env = {
+        "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
+        "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    }
+    env = {name: value for name, value in os.environ.items() if name in network_env}
     paths = ("/usr/bin/curl", "/bin/curl")
     if _IS_WINDOWS:
-        windows_root = os.environ.get("SystemRoot", "")
-        paths = (os.path.join(windows_root, "System32", "curl.exe"),) \
-            if os.path.isabs(windows_root) else ()
+        import ctypes
+
+        paths = ()
+        system_dir = ctypes.create_unicode_buffer(260)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(system_dir, len(system_dir))
+        if 0 < length < len(system_dir):
+            paths = (os.path.join(system_dir.value, "curl.exe"),)
+            env["SystemRoot"] = os.path.dirname(system_dir.value)
     curl = _first_existing_file(paths)
     authorization = f"Bearer {key}"
     if curl is None:
@@ -10504,9 +10515,6 @@ def _opencode_go_usage_request(key):
             _OPENCODE_GO_USAGE_URL, headers={"Authorization": authorization},
             max_bytes=_OPENCODE_GO_MAX_RESPONSE_BYTES, include_http_status=True)
 
-    env = os.environ.copy()
-    for name in (*_PROVIDER_KEY_NAMES, "OPENCODE_GO_API_KEY", "OPENCODE_API_KEY", "SSLKEYLOGFILE"):
-        env.pop(name, None)
     max_bytes = str(_OPENCODE_GO_MAX_RESPONSE_BYTES)
     # -q skips curlrc. The header goes through stdin and redirects are disabled.
     # The rate and time limits bound output even with older curl and chunked responses.

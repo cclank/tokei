@@ -4,8 +4,9 @@
 /* OpenCode Go quota */
 "OpenCode Go / Go Plus 额度" = "OpenCode Go / Go Plus quota";
 "OpenCode Go / Go Plus 额度查询" = "OpenCode Go / Go Plus quota lookup";
-"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在 macOS 钥匙串。清除后恢复自动读取。" = "Off by default. Enabling lets Tokei read the Go key configured in OpenCode and query only the official OpenCode Usage API. A manually entered key takes priority and is stored in macOS Keychain. Clearing it restores automatic lookup.";
-"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在系统凭据库。清除后恢复自动读取。" = "Off by default. Enabling lets Tokei read the Go key configured in OpenCode and query only the official OpenCode Usage API. A manually entered key takes priority and is stored in your system credential store. Clearing it restores automatic lookup.";
+"开启后默认使用 OpenCode 已配置的 Go 密钥查询官方额度。" = "When enabled, Tokei checks official quotas using your configured OpenCode Go key by default.";
+"手动指定密钥（可选）" = "Specify a key (optional)";
+"手动密钥优先使用，保存在系统凭据库。清除后恢复自动读取。" = "A manual key takes priority and is stored in your system credential store. Clear it to return to automatic lookup.";
 "手动填写（可选）" = "Enter a key (optional)";
 "保存密钥" = "Save key";
 "清除密钥" = "Clear key";

@@ -3,8 +3,9 @@
 /* OpenCode Go quota */
 "OpenCode Go / Go Plus 额度" = "Quota OpenCode Go / Go Plus";
 "OpenCode Go / Go Plus 额度查询" = "Consulter le quota OpenCode Go / Go Plus";
-"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在 macOS 钥匙串。清除后恢复自动读取。" = "Désactivé par défaut. Ce réglage autorise Tokei à lire la clé Go configurée dans OpenCode et à interroger uniquement l’API officielle d’utilisation d’OpenCode. Une clé saisie manuellement est prioritaire et stockée dans le Trousseau macOS. Son effacement rétablit la lecture automatique.";
-"默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在系统凭据库。清除后恢复自动读取。" = "Désactivé par défaut. Ce réglage autorise Tokei à lire la clé Go configurée dans OpenCode et à interroger uniquement l’API officielle d’utilisation d’OpenCode. Une clé saisie manuellement est prioritaire et stockée dans le gestionnaire d’identifiants du système. Son effacement rétablit la lecture automatique.";
+"开启后默认使用 OpenCode 已配置的 Go 密钥查询官方额度。" = "Une fois activée, la consultation utilise par défaut la clé Go configurée dans OpenCode pour vérifier les quotas officiels.";
+"手动指定密钥（可选）" = "Choisir une clé (facultatif)";
+"手动密钥优先使用，保存在系统凭据库。清除后恢复自动读取。" = "Une clé saisie manuellement est prioritaire et stockée dans le gestionnaire d’identifiants du système. Effacez-la pour revenir à la lecture automatique.";
 "手动填写（可选）" = "Saisir une clé (facultatif)";
 "保存密钥" = "Enregistrer la clé";
 "清除密钥" = "Effacer la clé";

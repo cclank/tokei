@@ -228,10 +228,26 @@ class ProviderQuotaTests(unittest.TestCase):
             self.assertNotIn("private-fixture", cache)
             self.assertNotIn("opaque-error-body", cache)
 
-    def test_opencode_go_curl_keeps_key_off_command_line_and_environment(self):
+    def test_opencode_go_curl_passes_only_network_settings_and_pipes_the_key(self):
         key = "private-fixture"
-        with mock.patch.dict(os.environ, {"OPENCODE_API_KEY": key, "TOKEI_OPENCODE_GO_API_KEY": key,
-                                         "SSLKEYLOGFILE": "keylog.fixture"}, clear=True), \
+        network = {
+            "HTTPS_PROXY": "http://proxy.fixture:8080",
+            "NO_PROXY": "localhost",
+            "CURL_CA_BUNDLE": "ca.fixture",
+        }
+        parent_environment = {
+            **network,
+            "OPENCODE_API_KEY": key,
+            "TOKEI_OPENCODE_GO_API_KEY": key,
+            "TOKEI_ZED_ACCESS_TOKEN": "zed-fixture",
+            "UNRELATED_TOOL_TOKEN": "other-fixture",
+            "SSLKEYLOGFILE": "keylog.fixture",
+            "LD_PRELOAD": "loader.fixture",
+            "DYLD_INSERT_LIBRARIES": "loader.fixture",
+            "PATH": "path.fixture",
+        }
+        with mock.patch.dict(os.environ, parent_environment, clear=True), \
+             mock.patch.object(USAGE, "_IS_WINDOWS", False), \
              mock.patch.object(USAGE, "_first_existing_file", return_value="/usr/bin/curl"), \
              mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(
                  returncode=0, stdout=b'{"error_code":1010}\n403')) as run:
@@ -243,9 +259,31 @@ class ProviderQuotaTests(unittest.TestCase):
         self.assertNotIn("--location", argv)
         self.assertEqual(argv[argv.index("--header") + 1], "@-")
         self.assertEqual(run.call_args.kwargs["input"], b"Authorization: Bearer private-fixture\n")
-        self.assertNotIn("OPENCODE_API_KEY", run.call_args.kwargs["env"])
-        self.assertNotIn("TOKEI_OPENCODE_GO_API_KEY", run.call_args.kwargs["env"])
-        self.assertNotIn("SSLKEYLOGFILE", run.call_args.kwargs["env"])
+        self.assertEqual(run.call_args.kwargs["env"], network)
+
+    def test_opencode_go_uses_the_windows_system_directory_for_curl(self):
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            system_dir = Path(tmp, "Windows", "System32")
+            curl = str(system_dir / "curl.exe")
+
+            def get_system_directory(buffer, size):
+                self.assertLess(len(str(system_dir)), size)
+                buffer.value = str(system_dir)
+                return len(buffer.value)
+
+            kernel32 = mock.Mock(GetSystemDirectoryW=get_system_directory)
+            with mock.patch.dict(os.environ, {"SystemRoot": str(Path(tmp, "untrusted"))}, clear=True), \
+                 mock.patch.object(ctypes, "windll", mock.Mock(kernel32=kernel32), create=True), \
+                 mock.patch.object(USAGE, "_IS_WINDOWS", True), \
+                 mock.patch.object(USAGE, "_first_existing_file", return_value=curl) as find, \
+                 mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(
+                     returncode=0, stdout=b'{}\n200')) as run:
+                self.assertEqual(USAGE._opencode_go_usage_request("fixture"), (200, {}))
+            find.assert_called_once_with((curl,))
+            self.assertEqual(run.call_args.args[0][0], curl)
+            self.assertEqual(run.call_args.kwargs["env"], {"SystemRoot": str(system_dir.parent)})
 
     def test_provider_http_does_not_follow_redirects_with_credentials(self):
         leaked = []

@@ -3068,6 +3068,7 @@ struct PanelView: View {
     @State private var miniMaxKey = ""
     @State private var miniMaxKeyStored = false
     @State private var providerSettingsResult = ""
+    @State private var openCodeGoManualKeyExpanded = false
     @State private var openCodeGoKey = ""
     @State private var openCodeGoKeyStored = false
     @State private var openCodeGoSettingsResult = ""
@@ -3779,41 +3780,60 @@ struct PanelView: View {
         settingsToggleRow(L("OpenCode Go / Go Plus 额度查询"), isOn: Binding(
             get: { openCodeGoQuotaEnabled }, set: setOpenCodeGoQuotaEnabled
         ))
-        Text(L("默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在 macOS 钥匙串。清除后恢复自动读取。"))
+        Text(L("开启后默认使用 OpenCode 已配置的 Go 密钥查询官方额度。"))
             .font(.system(size: Theme.fontSize(8.5)))
             .foregroundStyle(Theme.tTertiary)
             .fixedSize(horizontal: false, vertical: true)
         if openCodeGoQuotaEnabled {
-            VStack(alignment: .leading, spacing: 6) {
-                providerSettingsField(
-                    label: "API Key",
-                    placeholder: openCodeGoKeyStored ? L("已保存，留空不修改") : L("手动填写（可选）"),
-                    text: $openCodeGoKey,
-                    secure: true
-                )
-                HStack(spacing: 8) {
-                    settingsActionButton(icon: "checkmark.circle", title: L("保存密钥")) {
-                        saveOpenCodeGoKey(openCodeGoKey)
-                    }
-                    .disabled(openCodeGoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if openCodeGoKeyStored {
-                        settingsActionButton(icon: "trash", title: L("清除密钥")) {
-                            saveOpenCodeGoKey("")
-                        }
-                    }
-                    Spacer(minLength: 0)
+            DisclosureGroup(isExpanded: $openCodeGoManualKeyExpanded) {
+                if openCodeGoManualKeyExpanded {
+                    openCodeGoManualKeySettings
                 }
+            } label: {
+                Text(L("手动指定密钥（可选）"))
+                    .font(.system(size: Theme.fontSize(10), weight: .medium))
+                    .foregroundStyle(Theme.tSecondary)
             }
-            .onAppear {
-                guard !Shot.isOffline else { return }
-                openCodeGoKeyStored = ProviderCredentialStore.token(for: .openCodeGo) != nil
-            }
-            .onDisappear { openCodeGoKey = "" }
         }
         if !openCodeGoSettingsResult.isEmpty {
             Text(openCodeGoSettingsResult)
                 .font(.system(size: Theme.fontSize(8.5)))
                 .foregroundStyle(Theme.tSecondary)
+        }
+    }
+
+    private var openCodeGoManualKeySettings: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L("手动密钥优先使用，保存在系统凭据库。清除后恢复自动读取。"))
+                .font(.system(size: Theme.fontSize(8.5)))
+                .foregroundStyle(Theme.tTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            providerSettingsField(
+                label: "API Key",
+                placeholder: openCodeGoKeyStored ? L("已保存，留空不修改") : L("手动填写（可选）"),
+                text: $openCodeGoKey,
+                secure: true
+            )
+            HStack(spacing: 8) {
+                settingsActionButton(icon: "checkmark.circle", title: L("保存密钥")) {
+                    saveOpenCodeGoKey(openCodeGoKey)
+                }
+                .disabled(openCodeGoKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if openCodeGoKeyStored {
+                    settingsActionButton(icon: "trash", title: L("清除密钥")) {
+                        saveOpenCodeGoKey("")
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .onAppear {
+            guard !Shot.isOffline else { return }
+            openCodeGoKeyStored = ProviderCredentialStore.token(for: .openCodeGo) != nil
+        }
+        .onDisappear {
+            openCodeGoKey = ""
+            openCodeGoSettingsResult = ""
         }
     }
 
@@ -3823,6 +3843,7 @@ struct PanelView: View {
             return
         }
         openCodeGoQuotaEnabled = enabled
+        if !enabled { openCodeGoManualKeyExpanded = false }
         openCodeGoSettingsResult = ""
         store.refresh()
     }

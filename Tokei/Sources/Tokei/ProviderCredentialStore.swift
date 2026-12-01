@@ -19,6 +19,7 @@ enum ProviderCredentialStore {
         .appendingPathComponent("tokei-provider-" + UUID().uuidString + ".keychain-db")
     static let providerConfigURL = testKeychainURL.deletingPathExtension().appendingPathExtension("json")
     static var simulateLockedOpenCodeGoKeychain = false
+    static var simulateLockedSystemKeychain = false
     private static let testKeychain: SecKeychain = {
         let password = Data("tokei-provider-test".utf8)
         var keychain: SecKeychain?
@@ -100,8 +101,11 @@ enum ProviderCredentialStore {
         for provider: ProviderSecret,
         service: String
     ) -> TokenLookup {
-        if provider == .openCodeGo && !openCodeGoKeychainsUnlocked() { return .unavailable }
         var query = baseQuery(for: provider, service: service)
+        if provider == .openCodeGo {
+            guard let keychains = openCodeGoSearchList() else { return .unavailable }
+            query[kSecMatchSearchList as String] = keychains
+        }
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         applyNoUI(to: &query)
@@ -118,21 +122,43 @@ enum ProviderCredentialStore {
         return .value(value)
     }
 
-    private static func openCodeGoKeychainsUnlocked() -> Bool {
+    private static func openCodeGoSearchList() -> [SecKeychain]? {
+        var keychains: [SecKeychain]
+        var defaultKeychain: SecKeychain?
+        var systemKeychain: SecKeychain?
 #if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
-        if simulateLockedOpenCodeGoKeychain { return false }
-        let keychains = [testKeychain]
+        if simulateLockedOpenCodeGoKeychain { return nil }
+        keychains = [testKeychain]
+        defaultKeychain = testKeychain
+        if simulateLockedSystemKeychain {
+            guard SecKeychainCopyDomainDefault(.system, &systemKeychain) == errSecSuccess,
+                  let systemKeychain else { return nil }
+            keychains.append(systemKeychain)
+        }
 #else
         var searchList: CFArray?
         guard SecKeychainCopySearchList(&searchList) == errSecSuccess,
-              let keychains = searchList as? [SecKeychain], !keychains.isEmpty else { return false }
+              let searchKeychains = searchList as? [SecKeychain] else { return nil }
+        keychains = searchKeychains
+        if SecKeychainCopyDefault(&defaultKeychain) == errSecSuccess {
+            _ = SecKeychainCopyDomainDefault(.system, &systemKeychain)
+        }
 #endif
-        // Check lock state before requesting any secret data on legacy Keychains.
-        return keychains.allSatisfy { keychain in
+        // Go keys are added to the default store. Exclude the system store
+        // when it is unrelated, both from the lock check and the actual query.
+        if let systemKeychain, let defaultKeychain, !CFEqual(systemKeychain, defaultKeychain) {
+            keychains.removeAll { CFEqual($0, systemKeychain) }
+        }
+        guard !keychains.isEmpty else { return nil }
+        let unlocked = keychains.allSatisfy { keychain in
+#if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
+            if let systemKeychain, CFEqual(systemKeychain, keychain) { return false }
+#endif
             var status: SecKeychainStatus = 0
             return SecKeychainGetStatus(keychain, &status) == errSecSuccess &&
                 (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0
         }
+        return unlocked ? keychains : nil
     }
 
     @discardableResult

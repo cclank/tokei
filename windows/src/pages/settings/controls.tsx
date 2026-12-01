@@ -80,14 +80,16 @@ export function ActionButton({
   title,
   onClick,
   disabled = false,
+  expanded,
 }: {
   icon: string;
   title: string;
   onClick: () => void;
   disabled?: boolean;
+  expanded?: boolean;
 }) {
   return (
-    <button className="st-action" onClick={onClick} disabled={disabled}>
+    <button className="st-action" onClick={onClick} disabled={disabled} aria-expanded={expanded}>
       <SIcon name={icon} size={fs(9)} />
       <span style={{ fontSize: fs(10), fontWeight: 500 }}>{title}</span>
     </button>

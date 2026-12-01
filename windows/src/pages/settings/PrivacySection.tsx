@@ -17,13 +17,15 @@ function authorizationText(status: string): string {
   return L("未授权，或 Grok Bot 尚未登录");
 }
 
-function OpenCodeGoKeyField({ refresh }: { refresh: () => void }) {
+function OpenCodeGoKeySettings({ refresh }: { refresh: () => void }) {
+  const [expanded, setExpanded] = useState(false);
   const [key, setKey] = useState("");
   const [stored, setStored] = useState<boolean | null>(null);
-  const [busy, setBusy] = useState(true);
+  const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<"saved" | "cleared" | "saveFailed" | "clearFailed" | null>(null);
 
   useEffect(() => {
+    if (!expanded) return;
     let disposed = false;
     void hasSecret("opencode_go").then((value) => {
       if (!disposed) setStored(value);
@@ -31,7 +33,17 @@ function OpenCodeGoKeyField({ refresh }: { refresh: () => void }) {
       if (!disposed) setBusy(false);
     });
     return () => { disposed = true; };
-  }, []);
+  }, [expanded]);
+
+  const toggle = () => {
+    setExpanded(!expanded);
+    if (expanded) {
+      setKey("");
+      setResult(null);
+    } else {
+      setBusy(true);
+    }
+  };
 
   const updateKey = async (value: string | null) => {
     if (busy) return;
@@ -59,21 +71,26 @@ function OpenCodeGoKeyField({ refresh }: { refresh: () => void }) {
   };
   return (
     <>
-      <ProviderField
-        label="API Key"
-        placeholder={stored ? L("已保存，留空不修改") : L("手动填写（可选）")}
-        value={key}
-        onChange={setKey}
-        secure
-        disabled={busy}
-      />
-      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-        <ActionButton icon="checkmark.circle" title={L("保存密钥")} disabled={busy || !key.trim()}
-          onClick={() => void updateKey(key.trim())} />
-        {stored !== false && <ActionButton icon="trash" title={L("清除密钥")} disabled={busy}
-          onClick={() => void updateKey(null)} />}
-        <span role="status">{result && <Note>{resultText[result]}</Note>}</span>
-      </div>
+      <ActionButton icon={expanded ? "chevron.down" : "chevron.right"} title={L("手动指定密钥（可选）")}
+        expanded={expanded} disabled={busy} onClick={toggle} />
+      {expanded && <>
+        <Note>{L("手动密钥优先使用，保存在系统凭据库。清除后恢复自动读取。")}</Note>
+        <ProviderField
+          label="API Key"
+          placeholder={stored ? L("已保存，留空不修改") : L("手动填写（可选）")}
+          value={key}
+          onChange={setKey}
+          secure
+          disabled={busy}
+        />
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <ActionButton icon="checkmark.circle" title={L("保存密钥")} disabled={busy || !key.trim()}
+            onClick={() => void updateKey(key.trim())} />
+          {stored !== false && <ActionButton icon="trash" title={L("清除密钥")} disabled={busy}
+            onClick={() => void updateKey(null)} />}
+          <span role="status">{result && <Note>{resultText[result]}</Note>}</span>
+        </div>
+      </>}
     </>
   );
 }
@@ -167,8 +184,8 @@ export function PrivacySection() {
       <Note>{L("默认关闭。开启后，Tokei 仅连接千问办公桌面端在本机 127.0.0.1 提供的受保护接口；千问办公可能随之向官方服务刷新额度。Tokei 不读取或保存登录凭据，需保持千问办公已登录并运行。")}</Note>
       <ThinDivider />
       {row(L("OpenCode Go / Go Plus 额度查询"), "openCodeGoQuotaEnabled")}
-      <Note>{L("默认关闭。开启即授权 Tokei 自动读取 OpenCode 已配置的 Go 密钥，仅请求 OpenCode 官方额度接口。手动填写的密钥优先使用，保存在系统凭据库。清除后恢复自动读取。")}</Note>
-      {openCodeGoEnabled && inTauri && <OpenCodeGoKeyField refresh={refresh} />}
+      <Note>{L("开启后默认使用 OpenCode 已配置的 Go 密钥查询官方额度。")}</Note>
+      {openCodeGoEnabled && inTauri && <OpenCodeGoKeySettings refresh={refresh} />}
       {error && <Note>{error}</Note>}
     </SettingsSection>
   );

@@ -157,6 +157,7 @@ struct PanelView: View {
     let scrollable: Bool
     private let measuring: Bool
     private let gridMeasurementCeiling: CGFloat?
+    private let cardPrefixProbe: CardGridPrefixProbe?
     private let measuringSettingsColumn: SettingsColumn?
     @State private var sel: RangeKey
     @State private var claudeModelsOpen = false
@@ -198,11 +199,13 @@ struct PanelView: View {
 
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
          measuring range: RangeKey? = nil, mode: PanelMode? = nil,
-         gridMeasurementCeiling: CGFloat? = nil, settingsColumn: SettingsColumn? = nil) {
+         gridMeasurementCeiling: CGFloat? = nil, cardPrefixProbe: CardGridPrefixProbe? = nil,
+         settingsColumn: SettingsColumn? = nil) {
         self.store = store
         self.layout = layout
         self.scrollable = scrollable
         measuring = range != nil
+        self.cardPrefixProbe = range == nil ? nil : cardPrefixProbe
         self.gridMeasurementCeiling = range == nil ? nil : gridMeasurementCeiling
         measuringSettingsColumn = range == nil ? nil : settingsColumn
         _sel = State(initialValue: range ?? .today)
@@ -814,11 +817,10 @@ struct PanelView: View {
             UsageCardOrdering.tokens(for: $0.id, usage: usage, range: sel)
         }
         if useWide {
-            EqualHeightGrid(columns: ordered.count == 1 ? 1 : 2, measurementCeiling: gridMeasurementCeiling) {
-                ForEach(ordered) { item in
+            EqualHeightGrid(columns: ordered.count == 1 ? 1 : 2, measurementCeiling: gridMeasurementCeiling)
+                .cards(ordered, id: \.id, padding: Theme.cardPadding, probe: cardPrefixProbe) { item in
                     toolCard(item)
                 }
-            }
         } else {
             VStack(spacing: 13) {
                 ForEach(ordered) { item in

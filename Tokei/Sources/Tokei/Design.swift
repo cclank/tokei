@@ -80,6 +80,7 @@ enum Theme {
     static let minimax = Color(red: 0.91, green: 0.25, blue: 0.40)  // MiniMax 玫红
 
     static let panelWidth: CGFloat = 322
+    static let cardPadding: CGFloat = 13
     static let cardRadius: CGFloat = 16
     static let outerPad: CGFloat = 15
 
@@ -108,7 +109,7 @@ struct Card<Content: View>: View {
     var body: some View {
         content()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(13)
+            .padding(Theme.cardPadding)
             .background(
                 RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                     .fill(Color.black.opacity(0.26))

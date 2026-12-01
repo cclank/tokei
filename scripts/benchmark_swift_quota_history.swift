@@ -66,8 +66,40 @@ struct QuotaHistoryBenchmark {
                 }
                 times.sort()
                 let p95 = times[Int(ceil(Double(iterations) * 0.95)) - 1]
+                if CommandLine.arguments.contains("--timings") {
+                    rawTimes("frame", initialTool, times, checksum)
+                }
                 print("\(initialTool.rawValue) | \(scenario) | P95 \(String(format: "%.4f", p95)) ms | checksum \(checksum)")
             }
         }
+        if CommandLine.arguments.contains("--timings") {
+            let tool = QuotaHistoryTool.antigravity, window = AntigravityHistoryWindow.geminiWeek.title
+            profile("daily", iterations: iterations, operation: {
+                QuotaHistoryProjection.dailyConsumption(from: points, tool: tool, calendar: calendar)
+            }, checksum: { rows in rows.reduce(0) { $0 + Int(($1.consumed * 100).rounded()) + $1.refills } })
+            profile("recovery", iterations: iterations, operation: {
+                QuotaHistoryProjection.latestRecovery(from: points, tool: tool, selectedWindow: window)
+            }, checksum: { $0.map { Int($0.timestamp.timeIntervalSince1970) } ?? 0 })
+            profile("projection", iterations: iterations, operation: {
+                QuotaHistoryProjection(points: points, tool: tool, selectedWindow: window)
+            }, checksum: { $0.hoverSamples.count + $0.changeEvents.count })
+        }
+    }
+
+    private static func profile<T>(_ name: String, iterations: Int, operation: () -> T, checksum: (T) -> Int) {
+        var times: [Double] = [], sum = 0
+        for i in 0..<(iterations + 5) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = operation()
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            if i >= 5 { times.append(Double(elapsed) / 1e6) }
+            sum += checksum(result)
+        }
+        rawTimes(name, .antigravity, times, sum)
+    }
+
+    private static func rawTimes(_ name: String, _ tool: QuotaHistoryTool, _ times: [Double], _ checksum: Int) {
+        let samples = times.map { String(format: "%.6f", $0) }.joined(separator: ",")
+        print("samples|\(tool.rawValue)|\(name)|\(checksum)|\(samples)")
     }
 }

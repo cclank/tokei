@@ -58,6 +58,20 @@ enum PanelPlacement {
         return best
     }
 
+    @MainActor static func measureCards<Range: Hashable, Content: View>(
+        _ ranges: [Range], ceiling: CGFloat, onTaller: ((Range) -> Void)? = nil,
+        content: (Range, CardGridPrefixProbe?) -> Content
+    ) -> CGSize {
+        let probe = CardGridPrefixProbe(ceiling: ceiling)
+        let lowerBound = measure(ranges, ceiling: ceiling, layoutBeforeFitting: false, onTaller: onTaller) {
+            content($0, probe)
+        }
+        guard probe.omittedRows && lowerBound.height < ceiling else { return lowerBound }
+        return measure(ranges, ceiling: ceiling, layoutBeforeFitting: false, onTaller: onTaller) {
+            content($0, nil)
+        }
+    }
+
     /// 面板该有多大：内容要多少给多少，再夹进这块屏幕装得下的范围。
     ///
     /// 不写死高度。写死的值对某一台机器也许刚好，换一块屏幕不是浪费就是超出——

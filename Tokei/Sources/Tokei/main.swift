@@ -720,14 +720,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                           mode: .settings, settingsColumn: column)
             }
         }
+        if mode != .cards {
+            return PanelPlacement.measure([RangeKey.today], ceiling: ceiling) { range in
+                PanelView(store: store, layout: panelLayout, scrollable: false, measuring: range, mode: mode)
+            }
+        }
         // Previous measurements only determine probe order. Every tab still competes on a taller screen.
         let ranges = cacheable ? [tallestCardRange] + RangeKey.displayCases.reversed().filter { $0 != tallestCardRange }
                                : [.today]
-        let best = PanelPlacement.measure(ranges, ceiling: ceiling, layoutBeforeFitting: mode != .cards, onTaller: { range in
+        let best = PanelPlacement.measureCards(ranges, ceiling: ceiling, onTaller: { range in
             if cacheable { self.tallestCardRange = range }
-        }) { range in
+        }) { range, probe in
             PanelView(store: store, layout: panelLayout, scrollable: false, measuring: range, mode: mode,
-                      gridMeasurementCeiling: ceiling)
+                      gridMeasurementCeiling: ceiling, cardPrefixProbe: probe)
         }
         if cacheable && best != .zero {
             cardsMeasurement = (store.usageRevision, ceiling, best)

@@ -48,3 +48,37 @@ struct EqualHeightGrid: Layout, Equatable {
         (total - hSpacing * CGFloat(columns - 1)) / CGFloat(columns)
     }
 }
+
+// Only a detached sizing host owns a probe. Every omitted row still contributes
+// its real padding and the inter-row gap, independent of the card contents.
+final class CardGridPrefixProbe {
+    let ceiling: CGFloat
+    private(set) var omittedRows = false
+
+    init(ceiling: CGFloat) { self.ceiling = ceiling }
+
+    func tailHeight(count: Int, columns: Int, minimumCellHeight: CGFloat, spacing: CGFloat) -> CGFloat? {
+        let rows = (count + columns - 1) / columns
+        let rowFloor = minimumCellHeight + spacing
+        // On tall screens a short prefix is unlikely to settle the measurement.
+        // This cutoff only selects which probe to try.
+        guard rows > 2, CGFloat(rows) * rowFloor - spacing >= ceiling / 2 else { return nil }
+        omittedRows = true
+        return CGFloat(rows - 2) * rowFloor
+    }
+}
+
+extension EqualHeightGrid {
+    @ViewBuilder func cards<Item, ID: Hashable, Cell: View>(
+        _ items: [Item], id: KeyPath<Item, ID>, padding: CGFloat,
+        probe: CardGridPrefixProbe?, @ViewBuilder cell: @escaping (Item) -> Cell
+    ) -> some View {
+        if let tail = probe?.tailHeight(count: items.count, columns: columns,
+                                        minimumCellHeight: 2 * padding, spacing: vSpacing) {
+            self { ForEach(items.prefix(2 * columns), id: id, content: cell) }
+                .padding(.bottom, tail)
+        } else {
+            self { ForEach(items, id: id, content: cell) }
+        }
+    }
+}

@@ -30,6 +30,35 @@ struct QuotaHistorySnapshotCheck {
             precondition(snapshot.projection(since: dates[3].addingTimeInterval(1), tool: .codex, window: nil).points.isEmpty)
         }
 
+        // A single-window scalar reference checks every daily field for sparse and
+        // dense provider windows across midnight and the fall clock change.
+        let stamps = ["2026-10-31T21:00:00Z", "2026-11-01T04:30:00Z", "2026-11-01T06:30:00Z",
+                      "2026-11-02T05:30:00Z", "2026-11-03T17:00:00Z"].map { Int(iso.date(from: $0)!.timeIntervalSince1970) }
+        let pools = AntigravityHistoryWindow.allCases
+        let readings: [[Double?]] = [[nil, 80, 40], [40, .nan, 60], [20, 75, 0],
+                                     [100, 101, nil], [15, 0, 80]]
+        let mixed = zip(stamps, readings).map { stamp, values in
+            var point = QuotaHistoryPoint(timestamp: stamp)
+            var dict = ["unknown-provider-window": 0.0]
+            for (pool, value) in zip(pools, values) { dict[pool.rawValue] = value }
+            point.antigravityRemaining = dict
+            return point
+        }
+        let mixedRows = QuotaHistoryProjection.dailyConsumption(from: mixed.reversed(), tool: .antigravity, calendar: ny)
+        precondition(Set(mixedRows.map(\.window)) == Set(pools.map(\.title)))
+        for (index, pool) in pools.enumerated() {
+            let scalar = zip(stamps, readings).compactMap { stamp, values -> QuotaHistoryPoint? in
+                guard let value = values[index], value.isFinite, (0...100).contains(value) else { return nil }
+                return .init(timestamp: stamp, codexWeekRemaining: value)
+            }
+            let expected = QuotaHistoryProjection.dailyConsumption(from: scalar, tool: .codex, calendar: ny)
+            let rows = mixedRows.filter { $0.window == pool.title }
+            precondition(rows.map(\.dayStart) == expected.map(\.dayStart) && rows.map(\.consumed) == expected.map(\.consumed))
+            precondition(rows.map(\.refills) == expected.map(\.refills) && rows.map(\.isComplete) == expected.map(\.isComplete))
+            let curve = QuotaHistoryProjection(points: mixed, tool: .antigravity, selectedWindow: pool.title)
+            precondition(curve.points.map(\.timestamp) == scalar.map(\.timestamp))
+        }
+
         let gemini = AntigravityHistoryWindow.geminiWeek
         let thirdParty = AntigravityHistoryWindow.thirdPartyWeek
         let samples = [

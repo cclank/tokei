@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 private enum TestFailure: Error {
@@ -51,54 +52,127 @@ struct PopoverPlacementCheck {
         }
     }
 
+    private struct Cards: View {
+        let count: Int
+        let ceiling: CGFloat?
+        let probe: CardGridPrefixProbe?
+
+        var body: some View {
+            EqualHeightGrid(columns: 2, measurementCeiling: ceiling)
+                .cards(Array(0..<count), id: \.self, padding: 13, probe: probe) { index in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Account \(index)").font(.headline)
+                        ForEach(0..<(index % 6 + 5), id: \.self) { row in
+                            HStack {
+                                Text("Model \(row)")
+                                Spacer()
+                                Text("123,456 tokens")
+                            }
+                        }
+                    }.padding(13)
+                }
+                .frame(width: 640)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @MainActor private static func fitCards(count: Int, ceiling: CGFloat, prefix: Bool) -> CGSize {
+        if prefix {
+            return PanelPlacement.measureCards([0], ceiling: ceiling) { _, probe in
+                Cards(count: count, ceiling: ceiling, probe: probe)
+            }
+        }
+        // The performance branch before this change already stopped measuring at the ceiling.
+        return PanelPlacement.measure([0], ceiling: ceiling, layoutBeforeFitting: false) { _ in
+            Cards(count: count, ceiling: ceiling, probe: nil)
+        }
+    }
+
     @MainActor private static func checkCardSizing(benchmark: Bool) throws {
         for count in [2, 32] {
             for ceiling: CGFloat in [792, 6000] {
-                func fit(bounded: Bool) -> CGSize {
-                    PanelPlacement.measure([0], ceiling: ceiling, layoutBeforeFitting: !bounded) { _ in
-                        EqualHeightGrid(columns: 2, measurementCeiling: bounded ? ceiling : nil) {
-                            ForEach(0..<count, id: \.self) { index in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("Account \(index)").font(.headline)
-                                    ForEach(0..<(index % 6 + 5), id: \.self) { row in
-                                        HStack {
-                                            Text("Model \(row)")
-                                            Spacer()
-                                            Text("123,456 tokens")
-                                        }
-                                    }
-                                }.padding(13)
-                            }
-                        }
-                        .frame(width: 640)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
+                let reference = PanelPlacement.measure([0], ceiling: ceiling) { _ in
+                    Cards(count: count, ceiling: nil, probe: nil)
                 }
-                let reference = fit(bounded: false), result = fit(bounded: true)
-                try expect(result.width == 640 && result.width == reference.width && result.height > 0 &&
-                           min(result.height, ceiling) == min(reference.height, ceiling),
-                           "screen-limited grid probes must match full layout")
+                for prefix in [false, true] {
+                    let result = fitCards(count: count, ceiling: ceiling, prefix: prefix)
+                    try expect(result.width == 640 && result.width == reference.width && result.height > 0 &&
+                               min(result.height, ceiling) == min(reference.height, ceiling),
+                               "both probes must match the complete grid after screen clamping")
+                }
                 if benchmark {
-                    var full = [Double](), bounded = [Double]()
-                    for i in 0..<35 {
-                        for limited in [i.isMultiple(of: 2), !i.isMultiple(of: 2)] {
-                            autoreleasepool {
-                                let start = DispatchTime.now().uptimeNanoseconds
-                                _ = fit(bounded: limited)
-                                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-                                if i >= 5 {
-                                    if limited { bounded.append(ms) } else { full.append(ms) }
-                                }
-                            }
-                        }
-                    }
-                    for (label, samples) in [("full", full), ("bounded", bounded)] {
-                        let times = samples.sorted()
-                        print(String(format: "%d cards, ceiling %.0f, %@ P50 %.3f ms P95 %.3f ms",
-                                     count, Double(ceiling), label, times[14], times[28]))
+                    try compare("\(count) cards ceiling \(Int(ceiling)) fit") { prefix in
+                        let start = DispatchTime.now().uptimeNanoseconds
+                        _ = fitCards(count: count, ceiling: ceiling, prefix: prefix)
+                        return milliseconds(since: start)
                     }
                 }
             }
+        }
+        // The first rows can be much shorter than the rest. If the bound does
+        // not fill the screen, measure the real suffix, including an odd final row.
+        var passes: [Bool] = []
+        let exact = PanelPlacement.measureCards([0], ceiling: 792) { _, probe in
+            passes.append(probe != nil)
+            return EqualHeightGrid(columns: 2, measurementCeiling: 792)
+                .cards(Array(0..<31), id: \.self, padding: 13, probe: probe) { i in
+                    Color.clear.frame(height: i == 30 ? 90 : 1).padding(13)
+                }.frame(width: 640).fixedSize(horizontal: false, vertical: true)
+        }
+        try expect(exact == CGSize(width: 640, height: 716) && passes == [true, false],
+                   "inconclusive prefix must fit all rows")
+        if benchmark { try checkPopoverDisplay() }
+    }
+
+    private static func milliseconds(since start: UInt64) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+    }
+
+    @MainActor private static func compare(_ label: String, _ operation: (Bool) throws -> Double) throws {
+        var before: [Double] = [], after: [Double] = []
+        for i in 0..<35 {
+            for prefix in [i.isMultiple(of: 2), !i.isMultiple(of: 2)] {
+                try autoreleasepool {
+                    let ms = try operation(prefix)
+                    if i >= 5 {
+                        if prefix { after.append(ms) } else { before.append(ms) }
+                    }
+                }
+            }
+        }
+        for (version, samples) in [("previous", before), ("current", after)] {
+            let times = samples.sorted()
+            print(String(format: "%@ %@ P50 %.3f ms P95 %.3f ms", label, version, times[14], times[28]))
+        }
+    }
+
+    @MainActor private static func checkPopoverDisplay() throws {
+        let anchor = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 80, height: 28),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let button = NSButton(frame: NSRect(x: 0, y: 0, width: 80, height: 28))
+        anchor.contentView = button
+        anchor.orderFrontRegardless()
+        defer { anchor.orderOut(nil) }
+        let popover = NSPopover()
+        popover.animates = false
+        let host = NSHostingController(rootView: ScrollView { Cards(count: 32, ceiling: nil, probe: nil) })
+        host.sizingOptions = []
+        popover.contentViewController = host
+        // Keep the live host across openings, as the menu-bar app does. Exclude dismissal.
+        try compare("32 cards open through first AppKit display") { prefix in
+            let start = DispatchTime.now().uptimeNanoseconds
+            let fitted = fitCards(count: 32, ceiling: 792, prefix: prefix)
+            popover.contentSize = CGSize(width: fitted.width, height: min(fitted.height, 792))
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
+            guard popover.isShown, let window = host.view.window else {
+                throw TestFailure.assertion("AppKit could not show the benchmark popover")
+            }
+            window.display()
+            CATransaction.flush()
+            let ms = milliseconds(since: start)
+            popover.close()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+            return ms
         }
     }
 

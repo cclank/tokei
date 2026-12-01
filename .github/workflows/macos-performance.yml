@@ -50,10 +50,11 @@ jobs:
         run: |
           python scripts/benchmark_collector_pages.py --baseline 5ff13e3 --samples 30 \
             --events-per-session 8 --antigravity-history 50000 | tee "$RUNNER_TEMP/measurements/collector.txt"
-      - name: Native quota history before and after the five optimizations
+      - name: Check window aggregation and compare cold week queries on the same runner
         if: ${{ !cancelled() }}
         run: |
-          git show "106670c:$SRC/QuotaHistoryProjection.swift" > "$RUNNER_TEMP/PreviousProjection.swift"
+          python -m unittest discover -s tests -p test_quota_history.py
+          git show "503b7b4:$SRC/QuotaHistoryProjection.swift" > "$RUNNER_TEMP/PreviousProjection.swift"
           for version in previous current; do
             if [[ "$version" == previous ]]; then
               projection="$RUNNER_TEMP/PreviousProjection.swift"
@@ -61,10 +62,8 @@ jobs:
               projection="$SRC/QuotaHistoryProjection.swift"
             fi
             swiftc -O "$SRC/QuotaHistoryPoint.swift" "$projection" scripts/benchmark_swift_quota_history.swift -o "$RUNNER_TEMP/$version"
-            "$RUNNER_TEMP/$version" 40 --week | tee "$RUNNER_TEMP/measurements/history-$version.txt"
-            sed -E 's/P95 [0-9.]+ ms/P95/' "$RUNNER_TEMP/measurements/history-$version.txt" > "$RUNNER_TEMP/$version.check"
           done
-          diff -u "$RUNNER_TEMP/previous.check" "$RUNNER_TEMP/current.check"
+          python scripts/compare_swift_quota_benchmarks.py "$RUNNER_TEMP/previous" "$RUNNER_TEMP/current" | tee "$RUNNER_TEMP/measurements/week.txt"
       - name: Monthly and annual token chart preparation
         if: ${{ !cancelled() }}
         run: |
@@ -82,6 +81,13 @@ jobs:
           swiftc -O -target "$(uname -m)-apple-macosx13.0" "$SRC/HeatmapGridLayout.swift" \
             "$SRC/HeatmapFill.swift" scripts/benchmark_heatmap_render.swift -o "$RUNNER_TEMP/render"
           "$RUNNER_TEMP/render" | tee "$RUNNER_TEMP/measurements/heatmap.txt"
+      - name: Build the integrated macOS app
+        if: ${{ !cancelled() }}
+        run: |
+          if ! swift build --package-path Tokei -c release --product Tokei > "$RUNNER_TEMP/build.log" 2>&1; then
+            awk '/error:/ && !seen[$0]++ && n++ < 10 {print "::error::" $0}' "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
       - name: Publish measurements in the run summary
         if: always()
         run: |
@@ -91,6 +97,16 @@ jobs:
             cat "$file" >> "$GITHUB_STEP_SUMMARY"
             printf '```\n\n' >> "$GITHUB_STEP_SUMMARY"
           done
+          # Keep the key measurements accessible from the Checks API as well as the artifact.
+          python - "$RUNNER_TEMP/measurements" <<'PYTHON'
+          import sys
+          from pathlib import Path
+          for name in ("runner", "panel", "week"):
+              report = Path(sys.argv[1], name + ".txt")
+              if report.is_file():
+                  message = report.read_text().strip().replace("%", "%25").replace("\n", "%0A")
+                  print(f"::notice title={name}::{message}")
+          PYTHON
       - uses: actions/upload-artifact@v4
         if: always()
         with:

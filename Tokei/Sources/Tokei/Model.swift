@@ -37,6 +37,9 @@ struct ClaudeModelStat: Codable, Identifiable {
 /// o/g/th 是算出它们的累加值（输出 token、生成秒数、TTFT 细分桶直方图），合并多台设备时据此重算。
 /// 用不可变的引用类型：Usage 里有一百多处 perf，做成值类型会把本来就很大的 Usage 再撑大。
 final class PerfStat: Codable, Equatable {
+    private enum CodingKeys: String, CodingKey { case tps, ttft, n, o, g, tn, th, models, en }
+    private let indexLock = NSLock()
+    private var normalizedModels: [String: PerfModelStat]?
     let tps: Double
     let ttft: Double?
     let n: Int
@@ -63,9 +66,15 @@ final class PerfStat: Codable, Equatable {
     /// 按模型行的显示名找这一行的速度。两边名字出自同一套归并规则，但同一模型的大小写、
     /// 标点写法可能不完全一样（GLM-5.3 / glm 5.3），对不上时只比字母和数字。
     func model(named name: String) -> PerfModelStat? {
-        if let exact = models?[name] { return exact }
-        let key = Self.matchKey(name)
-        return models?.first { Self.matchKey($0.key) == key }?.value
+        guard let models, !models.isEmpty else { return nil }
+        if let exact = models[name] { return exact }
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        if normalizedModels == nil {
+            normalizedModels = Dictionary(models.map { (Self.matchKey($0.key), $0.value) },
+                                          uniquingKeysWith: { first, _ in first })
+        }
+        return normalizedModels?[Self.matchKey(name)]
     }
 
     static func matchKey(_ name: String) -> String {
@@ -368,8 +377,14 @@ struct GeminiRanges: Codable {
     }
 }
 
+struct GeminiProfileUsage: Codable {
+    var label: String?
+    var tokens: [String: Int]
+}
+
 struct GeminiStat: Codable {
     var ranges: GeminiRanges
+    var profiles: [GeminiProfileUsage]?
 }
 
 struct GrokRange: Codable {
@@ -1048,6 +1063,8 @@ struct ProviderQuotaStat: Codable {
     var status: String?
     var plan: String?
     var account: String?
+    var account_id: String?
+    var accounts: [ProviderQuotaStat]?
     var windows: [ProviderQuotaWindow] = []
     var details: [ProviderQuotaDetail] = []
     var usage: TokenUsageStat? = nil
@@ -1058,7 +1075,7 @@ struct ProviderQuotaStat: Codable {
 
     /// Only current, known quota readings may become history points.
     func remainingByWindow(at date: Date = Date()) -> [String: Double] {
-        guard available, !stale else { return [:] }
+        guard available, !stale, (accounts?.count ?? 0) < 2 else { return [:] }
         let now = Int(date.timeIntervalSince1970)
         return windows.reduce(into: [:]) { result, window in
             guard !window.id.isEmpty, window.usage_known,
@@ -1076,6 +1093,8 @@ struct ProviderQuotaStat: Codable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         plan = try? c.decodeIfPresent(String.self, forKey: .plan)
         account = try? c.decodeIfPresent(String.self, forKey: .account)
+        account_id = try? c.decodeIfPresent(String.self, forKey: .account_id)
+        accounts = try? c.decodeIfPresent([ProviderQuotaStat].self, forKey: .accounts)
         windows = (try? c.decodeIfPresent([ProviderQuotaWindow].self, forKey: .windows)) ?? []
         details = (try? c.decodeIfPresent([ProviderQuotaDetail].self, forKey: .details)) ?? []
         usage = try? c.decodeIfPresent(TokenUsageStat.self, forKey: .usage)
@@ -1480,6 +1499,54 @@ struct Usage: Codable {
     }
 }
 
+/// Foundation formatters are safe to share on supported macOS versions once configured.
+private final class PanelLabelFormatters {
+    static let shared = PanelLabelFormatters()
+
+    struct Formats {
+        let locale = Locale.current
+        let calendar = Calendar.current
+        let zone = NSTimeZone.default
+        let timestamp = DateFormatter()
+        let day = DateFormatter()
+        let count = NumberFormatter()
+
+        init() {
+            timestamp.timeZone = zone
+            timestamp.dateFormat = "MM-dd HH:mm"
+            day.timeZone = zone
+            day.dateFormat = "MM-dd"
+            count.numberStyle = .decimal
+            count.groupingSeparator = ","
+            count.usesGroupingSeparator = true
+        }
+    }
+
+    private let lock = NSLock()
+    private var formats: Formats?
+
+    private init() {
+        // A change to the user's hour-cycle preference can leave the locale identifier unchanged.
+        _ = NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification,
+                                                   object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.formats = nil
+            self.lock.unlock()
+        }
+    }
+
+    func current() -> Formats {
+        lock.lock()
+        defer { lock.unlock() }
+        if let formats, formats.zone == NSTimeZone.default,
+           formats.locale == .current, formats.calendar == .current { return formats }
+        let current = Formats()
+        formats = current
+        return current
+    }
+}
+
 enum Fmt {
     static func credits(_ n: Double) -> String {
         if abs(n.rounded() - n) < 0.000_001 {
@@ -1505,33 +1572,22 @@ enum Fmt {
 
     /// 千分位精确写法，如 234,567,890。分隔符固定为逗号，不随语言环境变化。
     static func grouped(_ n: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.groupingSeparator = ","
-        formatter.usesGroupingSeparator = true
-        return formatter.string(from: NSNumber(value: n)) ?? String(n)
+        PanelLabelFormatters.shared.current().count.string(from: NSNumber(value: n)) ?? String(n)
     }
 
     static func reset(_ epoch: Int?) -> String {
         guard let e = epoch else { return "?" }
-        let d = Date(timeIntervalSince1970: TimeInterval(e))
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: d)
+        return localTime(e)
     }
 
     static func day(_ epoch: Int?) -> String {
         guard let e = epoch else { return "?" }
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(e)))
+        return PanelLabelFormatters.shared.current().day.string(from: Date(timeIntervalSince1970: TimeInterval(e)))
     }
 
     /// 按系统时区显示时刻（Codex 重置卡到期时间等），和额度行的重置时间一致。
     static func localTime(_ epoch: Int) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+        PanelLabelFormatters.shared.current().timestamp.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
     }
 
     /// 重置卡到期列表上的时区说明，如「本地 · GMT+8」。
@@ -1591,11 +1647,8 @@ enum Fmt {
         return Array(sundayFirst[1...]) + [sundayFirst[0]]
     }
 
-    static func relativeDate(_ iso: String) -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        guard let d = f.date(from: iso) else { return iso }
-        let days = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: d),
-                                                    to: Calendar.current.startOfDay(for: Date())).day ?? 0
+    static func relativeDate(_ iso: String, days: Int?) -> String {
+        guard let days else { return iso }
         if days == 0 { return L("今天") }
         if days == 1 { return L("昨天") }
         if days <= 7 { return L("%@天前", days) }

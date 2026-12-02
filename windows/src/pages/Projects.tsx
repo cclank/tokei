@@ -1,12 +1,14 @@
 // 项目足迹（Mac 版 ProjectTrailView）：按最近活跃把用过 AI 工具的项目目录分组列出，
 // 可搜索、置顶；点一行在资源管理器里显示，右键菜单复制路径。数据来自采集脚本 `--projects`。
+import { createPortal } from "react-dom";
 import { CircleX, Folder, Search, Star } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
 import { collectJSON, inTauri } from "../lib/collector";
 import * as Fmt from "../lib/fmt";
 import { data, L } from "../lib/i18n";
 import { openExternal } from "../lib/native";
 import { usePref } from "../lib/prefs";
+import { ProgressiveList } from "../ui/ProgressiveList";
 import { Icon } from "../ui/Icon";
 import { fill, fs, rgba, T, Theme, type RGB } from "../ui/theme";
 
@@ -30,21 +32,48 @@ type Group = "pinned" | "today" | "week" | "earlier" | "dormant";
 const GROUPS: Group[] = ["pinned", "today", "week", "earlier", "dormant"];
 
 // Mac 版把列表存在 PanelView 的 @State 里，关掉再打开页面不用重新跑脚本；这里放在模块里，效果一样。
-let trailCache: TrailProject[] | null = null;
-let trailLoading: Promise<TrailProject[]> | null = null;
+interface ProjectSnapshot {
+  projects: TrailProject[] | null;
+  loading: boolean;
+  failed: boolean;
+}
+let snapshot: ProjectSnapshot = { projects: null, loading: false, failed: false };
+const listeners = new Set<() => void>();
+let loadingCached = false;
+let refreshPending = false;
 
-function fetchProjects(): Promise<TrailProject[]> {
-  if (!trailLoading) {
-    trailLoading = collectJSON<TrailProject[]>(["--projects"])
-      .then((list) => (Array.isArray(list) ? list : []))
-      .catch(() => [] as TrailProject[])
-      .then((list) => {
-        trailCache = list;
-        trailLoading = null;
-        return list;
-      });
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+function publish(next: ProjectSnapshot) {
+  snapshot = next;
+  listeners.forEach((listener) => listener());
+}
+
+async function loadProjects(preferCache: boolean) {
+  if (snapshot.loading) {
+    if (loadingCached && !preferCache) refreshPending = true;
+    return;
   }
-  return trailLoading;
+  loadingCached = preferCache;
+  publish({ ...snapshot, loading: true, failed: false });
+  let projects = snapshot.projects;
+  let failed = false;
+  try {
+    const args = preferCache ? ["--projects", "--prefer-cache"] : ["--projects"];
+    const list = await collectJSON<TrailProject[]>(args);
+    if (!Array.isArray(list)) throw new Error("Invalid project list");
+    projects = list;
+  } catch {
+    failed = true;
+  }
+  publish({ projects, failed, loading: false });
+  if (refreshPending) {
+    refreshPending = false;
+    void loadProjects(false);
+  }
 }
 
 // ---- 路径：Windows 上是 C:\Users\me\repo，分隔符两种都要认 ----
@@ -139,11 +168,9 @@ function startOfDay(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
-function groupFor(p: TrailProject, pinned: Set<string>): Group {
-  if (pinned.has(p.path)) return "pinned";
-  const d = parseDate(p.last_active);
-  if (!d) return "dormant";
-  const days = Math.round((startOfDay(new Date()).getTime() - startOfDay(d).getTime()) / 86_400_000);
+function ageGroup(date: Date | null, today: number): Group {
+  if (!date) return "dormant";
+  const days = Math.round((today - date.getTime()) / 86_400_000);
   if (days === 0) return "today";
   if (days <= 7) return "week";
   if (days > 14) return "dormant";
@@ -391,19 +418,22 @@ function ContextMenu({ menu, onClose }: { menu: MenuState; onClose: () => void }
   useEffect(() => {
     const close = () => onClose();
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("blur", close);
     window.addEventListener("resize", close);
     window.addEventListener("wheel", close, { passive: true });
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("mousedown", close);
       window.removeEventListener("blur", close);
       window.removeEventListener("resize", close);
       window.removeEventListener("wheel", close);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [onClose]);
   const items: { label: string; action: () => void }[] = [
@@ -452,8 +482,7 @@ function ContextMenu({ menu, onClose }: { menu: MenuState; onClose: () => void }
 }
 
 export default function ProjectsPage() {
-  const [projects, setProjects] = useState<TrailProject[] | null>(trailCache);
-  const [loading, setLoading] = useState(false);
+  const { projects, loading, failed } = useSyncExternalStore(subscribe, () => snapshot);
   const [query, setQuery] = useState("");
   const [home, setHome] = useState<string | null>(homeCache);
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -461,18 +490,10 @@ export default function ProjectsPage() {
 
   const pinned = useMemo(() => new Set(pinnedRaw.split("\n").filter(Boolean)), [pinnedRaw]);
 
-  const loadData = useCallback(() => {
-    setLoading(true);
-    void fetchProjects().then((list) => {
-      setProjects(list);
-      setLoading(false);
-    });
-  }, []);
-
   useEffect(() => {
-    if (trailCache === null) loadData();
+    if (snapshot.projects === null) void loadProjects(true);
     void resolveHome().then(setHome);
-  }, [loadData]);
+  }, []);
 
   const togglePin = (path: string) => {
     const next = new Set(pinned);
@@ -481,33 +502,39 @@ export default function ProjectsPage() {
     setPinnedRaw([...next].sort().join("\n"));
   };
 
-  const list = projects ?? [];
-  const filtered = useMemo(() => {
-    const q = query.toLowerCase();
-    const matches = q ? list.filter((p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) : list;
-    return [...matches].sort((a, b) => {
-      const ap = pinned.has(a.path);
-      const bp = pinned.has(b.path);
-      if (ap !== bp) return ap ? -1 : 1;
-      return a.last_active > b.last_active ? -1 : a.last_active < b.last_active ? 1 : 0;
+  const today = startOfDay(new Date()).getTime();
+  const { entries, earliest } = useMemo(() => {
+    const list = [...(projects ?? [])].sort((a, b) =>
+      a.last_active > b.last_active ? -1 : a.last_active < b.last_active ? 1 : 0);
+    let first = Infinity;
+    const groups = new Map<string, Group>();
+    const entries = list.map((project) => {
+      let group = groups.get(project.last_active);
+      if (!group) {
+        const date = parseDate(project.last_active);
+        group = ageGroup(date, today);
+        groups.set(project.last_active, group);
+        if (date) first = Math.min(first, date.getTime());
+      }
+      return { project, group, name: project.name.toLowerCase(), path: project.path.toLowerCase() };
     });
-  }, [list, query, pinned]);
+    const date = new Date(first);
+    const earliest = Number.isFinite(first) ? `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}` : "?";
+    return { entries, earliest };
+  }, [projects, today]);
 
   const grouped = useMemo(() => {
-    const map = new Map<Group, TrailProject[]>();
-    for (const p of filtered) {
-      const g = groupFor(p, pinned);
-      map.set(g, [...(map.get(g) ?? []), p]);
+    const q = query.toLowerCase();
+    const groups = new Map<Group, TrailProject[]>();
+    for (const { project, group, name, path } of entries) {
+      if (q && !name.includes(q) && !path.includes(q)) continue;
+      const key = pinned.has(project.path) ? "pinned" : group;
+      const items = groups.get(key);
+      if (items) items.push(project);
+      else groups.set(key, [project]);
     }
-    return map;
-  }, [filtered, pinned]);
-
-  const earliest = useMemo(() => {
-    const dates = list.map((p) => parseDate(p.last_active)).filter((d): d is Date => d !== null);
-    if (!dates.length) return "?";
-    const min = new Date(Math.min(...dates.map((d) => d.getTime())));
-    return `${min.getFullYear()}-${pad2(min.getMonth() + 1)}-${pad2(min.getDate())}`;
-  }, [list]);
+    return groups;
+  }, [entries, query, pinned]);
 
   const closeMenu = useCallback(() => setMenu(null), []);
 
@@ -515,15 +542,16 @@ export default function ProjectsPage() {
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
         <SearchBar query={query} setQuery={setQuery} />
-        <button className="circle-button" title={L("刷新")} onClick={loadData} style={{ color: T.tertiary }}>
-          <Icon name="arrow.clockwise" size={fs(10)} strokeWidth={2.2} />
+        <button className="circle-button" title={L("刷新")} onClick={() => void loadProjects(false)} style={{ color: T.tertiary }}>
+          {loading && projects !== null ? <span className="spinner" /> : <Icon name="arrow.clockwise" size={fs(10)} strokeWidth={2.2} />}
         </button>
       </div>
-      {loading || projects === null ? (
+      {failed && <div style={{ color: T.tertiary }}>{L("加载失败")}</div>}
+      {projects === null ? !failed && (
         <div style={{ height: 120, display: "grid", placeItems: "center" }}>
           <span className="spinner" />
         </div>
-      ) : filtered.length === 0 ? (
+      ) : grouped.size === 0 ? (
         <div style={{ height: 80, display: "grid", placeItems: "center", fontSize: fs(11), color: T.tertiary }}>{L("无匹配项目")}</div>
       ) : (
         <>
@@ -533,7 +561,7 @@ export default function ProjectsPage() {
             return (
               <div key={g} style={{ display: "contents" }}>
                 <SectionHeader title={groupLabel(g)} dormant={g === "dormant"} />
-                {items.map((p) => (
+                <ProgressiveList key={query} items={items} renderItem={p => (
                   <ProjectRow
                     key={p.path}
                     p={p}
@@ -545,16 +573,16 @@ export default function ProjectsPage() {
                       setMenu({ x: event.clientX, y: event.clientY, path: p.path });
                     }}
                   />
-                ))}
+                )} />
               </div>
             );
           })}
           <div style={{ fontSize: fs(9), color: T.tertiary, textAlign: "center", paddingTop: 4 }}>
-            {L("共 %@ 个项目 · 最远 %@", list.length, earliest)}
+            {L("共 %@ 个项目 · 最远 %@", entries.length, earliest)}
           </div>
         </>
       )}
-      {menu && <ContextMenu menu={menu} onClose={closeMenu} />}
+      {menu && createPortal(<ContextMenu menu={menu} onClose={closeMenu} />, document.body)}
     </div>
   );
 }

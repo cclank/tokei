@@ -1,0 +1,115 @@
+name: macOS performance
+
+on:
+  push:
+    # A fresh benchmark tag can retry the identical revision after a hosted runner outage.
+    tags: ['bench-macos/**']
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard macOS ARM64 runner
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      SRC: Tokei/Sources/Tokei
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Record runner and revision
+        run: |
+          mkdir -p "$RUNNER_TEMP/measurements"
+          {
+            git rev-parse HEAD
+            sysctl -n machdep.cpu.brand_string
+            uname -m
+            sw_vers
+            swiftc --version
+            python --version
+          } | tee "$RUNNER_TEMP/measurements/runner.txt"
+      - name: Project summaries and Gemini CLI journal time and allocations
+        run: python scripts/benchmark_project_and_journal.py | tee "$RUNNER_TEMP/measurements/project-journal.txt"
+      - name: Local collection and subscription detail with 50,000 retained events
+        run: |
+          python scripts/benchmark_collector_pages.py --baseline 5ff13e3 --samples 30 \
+            --events-per-session 8 --antigravity-history 50000 | tee "$RUNNER_TEMP/measurements/collector.txt"
+      - name: Check window aggregation and compare cold week queries on the same runner
+        if: ${{ !cancelled() }}
+        run: |
+          python -m unittest discover -s tests -p test_quota_history.py
+          git show "503b7b4:$SRC/QuotaHistoryProjection.swift" > "$RUNNER_TEMP/PreviousProjection.swift"
+          for version in previous current; do
+            if [[ "$version" == previous ]]; then
+              projection="$RUNNER_TEMP/PreviousProjection.swift"
+            else
+              projection="$SRC/QuotaHistoryProjection.swift"
+            fi
+            swiftc -O "$SRC/QuotaHistoryPoint.swift" "$projection" scripts/benchmark_swift_quota_history.swift -o "$RUNNER_TEMP/$version"
+          done
+          python scripts/compare_swift_quota_benchmarks.py "$RUNNER_TEMP/previous" "$RUNNER_TEMP/current" | tee "$RUNNER_TEMP/measurements/week.txt"
+      - name: Monthly and annual token chart preparation
+        if: ${{ !cancelled() }}
+        run: |
+          swiftc -O "$SRC/QuotaDailyCharts.swift" tests/swift/QuotaDailyChartsCheck.swift -o "$RUNNER_TEMP/daily"
+          "$RUNNER_TEMP/daily" --benchmark | tee "$RUNNER_TEMP/measurements/daily.txt"
+      - name: Native panel layout
+        if: ${{ !cancelled() }}
+        run: |
+          swiftc -O -target "$(uname -m)-apple-macosx13.0" "$SRC/PanelPlacement.swift" \
+            "$SRC/CardGridRows.swift" "$SRC/EqualHeightGrid.swift" tests/swift/PopoverPlacementCheck.swift -o "$RUNNER_TEMP/panel"
+          "$RUNNER_TEMP/panel" --benchmark | tee "$RUNNER_TEMP/measurements/panel.txt"
+      - name: SwiftUI heatmap offscreen rendering
+        if: ${{ !cancelled() }}
+        run: |
+          swiftc -O -target "$(uname -m)-apple-macosx13.0" "$SRC/HeatmapGridLayout.swift" \
+            "$SRC/HeatmapFill.swift" scripts/benchmark_heatmap_render.swift -o "$RUNNER_TEMP/render"
+          "$RUNNER_TEMP/render" | tee "$RUNNER_TEMP/measurements/heatmap.txt"
+      - name: Build the integrated macOS app
+        if: ${{ !cancelled() }}
+        run: |
+          if ! swift build --package-path Tokei -c release --product Tokei > "$RUNNER_TEMP/build.log" 2>&1; then
+            awk '/error:/ && !seen[$0]++ && n++ < 10 {print "::error::" $0}' "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
+      - name: Publish measurements in the run summary
+        if: always()
+        run: |
+          shopt -s nullglob
+          for file in "$RUNNER_TEMP"/measurements/*.txt; do
+            printf '### %s\n\n```text\n' "$(basename "$file" .txt)" >> "$GITHUB_STEP_SUMMARY"
+            cat "$file" >> "$GITHUB_STEP_SUMMARY"
+            printf '```\n\n' >> "$GITHUB_STEP_SUMMARY"
+          done
+          # Keep the key measurements accessible from the Checks API as well as the artifact.
+          python - "$RUNNER_TEMP/measurements" <<'PYTHON'
+          import sys
+          from pathlib import Path
+          for name in ("runner", "panel", "week"):
+              report = Path(sys.argv[1], name + ".txt")
+              if report.is_file():
+                  message = report.read_text().strip().replace("%", "%25").replace("\n", "%0A")
+                  print(f"::notice title={name}::{message}")
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-performance
+          path: ${{ runner.temp }}/measurements
+          retention-days: 7

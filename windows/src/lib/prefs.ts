@@ -5,11 +5,18 @@ import { useCallback, useSyncExternalStore } from "react";
 type Listener = () => void;
 const listeners = new Set<Listener>();
 let version = 0;
+let globalVersion = 0;
+const keyVersions = new Map<string, number>();
+const values = new Map<string, unknown>();
 
 function read(key: string): unknown {
+  if (values.has(key)) return values.get(key);
   try {
     const raw = localStorage.getItem(key);
-    return raw === null ? undefined : JSON.parse(raw);
+    const value = raw === null ? undefined : JSON.parse(raw);
+    // Preserve fresh object values for callers that modify arrays or objects.
+    if (value === null || typeof value !== "object") values.set(key, value);
+    return value;
   } catch {
     return undefined;
   }
@@ -26,12 +33,20 @@ export function setPref<T>(key: string, value: T) {
   } catch {
     // 存不下就只在本次会话生效
   }
-  invalidatePrefs();
+  invalidatePrefs(key);
 }
 
 /** Refresh derived preferences after a local dependency (such as a language table) finishes loading. */
-export function invalidatePrefs() {
+export function invalidatePrefs(key?: string | null) {
   version++;
+  if (key == null) {
+    values.clear();
+    keyVersions.clear();
+    globalVersion = version;
+  } else {
+    values.delete(key);
+    keyVersions.set(key, version);
+  }
   listeners.forEach((listener) => listener());
 }
 
@@ -41,8 +56,11 @@ function subscribe(listener: Listener) {
 }
 
 /** 任一偏好变化都会让订阅的组件重渲染（换语言、字号时整块界面都要重算）。 */
-export function usePrefsVersion(): number {
-  return useSyncExternalStore(subscribe, () => version);
+export function usePrefsVersion(keys?: readonly string[]): number {
+  const snapshot = () => keys
+    ? keys.reduce((latest, key) => Math.max(latest, keyVersions.get(key) ?? 0), globalVersion)
+    : version;
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 export function usePref<T>(key: string, fallback: T): [T, (value: T) => void] {
@@ -53,6 +71,6 @@ export function usePref<T>(key: string, fallback: T): [T, (value: T) => void] {
 }
 
 // 其他窗口（例如将来的独立设置窗口）改了偏好，也同步过来。
-window.addEventListener("storage", () => {
-  invalidatePrefs();
+window.addEventListener("storage", event => {
+  invalidatePrefs(event.key);
 });

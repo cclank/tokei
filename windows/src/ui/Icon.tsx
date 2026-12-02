@@ -1,5 +1,5 @@
 // Mac 版用 SF Symbols；这里将同名符号映射到跨平台的 lucide SVG。
-import type { CSSProperties } from "react";
+import { memo, type CSSProperties } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -139,7 +139,7 @@ const MAP: Record<string, LucideIcon> = {
   "waveform.path.ecg": Activity,
 };
 
-export function Icon({
+export const Icon = memo(function Icon({
   name,
   size = 12,
   color,
@@ -154,4 +154,4 @@ export function Icon({
 }) {
   const Component = MAP[name] ?? Info;
   return <Component className="icon" size={size} color={color ?? "currentColor"} strokeWidth={strokeWidth} aria-hidden="true" focusable="false" style={{ flexShrink: 0, ...style }} />;
-}
+});

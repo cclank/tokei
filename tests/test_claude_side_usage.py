@@ -8,6 +8,7 @@
 import json
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -259,6 +260,27 @@ class ClaudeSideUsageTests(unittest.TestCase):
         self.assertEqual(usage["models"][HAIKU]["in"], 1400)
         self.assertEqual(usage["models"][OPUS]["in"], 300)
         self.assertEqual(len(self.cache["claude"][str(path)]["costs"]), 2)
+
+    def test_unchanged_parent_is_recounted_when_subagent_appears_or_disappears(self):
+        self.write("project/parent.jsonl", [
+            assistant("p", self.now, inp=10),
+            cost_state("parent", {OPUS: {"in": 10}, HAIKU: {"in": 200}}),
+        ])
+        self.scan()
+        self.write("other.jsonl", [assistant("other", self.now, inp=15)])
+        with mock.patch.object(USAGE, "_claude_side_events", wraps=USAGE._claude_side_events) as sides:
+            self.scan()
+            self.assertNotIn("parent.jsonl", [Path(call.args[0]).name for call in sides.call_args_list])
+        child = self.write("project/parent/subagents/agent.jsonl", [assistant("sub", self.now, model=HAIKU, inp=150)])
+        self.scan()
+        def quota():
+            view = USAGE._quota_claude_events(self.cache)
+            self.assertEqual(view, USAGE._quota_claude_events({"claude": self.cache["claude"]}))
+            return sorted(row[2] for row in view)
+        self.assertEqual(quota(), [10, 15, 50, 150])
+        child.unlink()
+        self.scan()
+        self.assertEqual(quota(), [10, 15, 200])
 
     def test_quota_events_include_side_usage(self):
         self.write("project/s10.jsonl", [

@@ -1,9 +1,10 @@
 // 「按模型」展开列表与每个模型的明细标签行（PanelView 的 modelDisclosure /
 // tokenModelDisclosure / modelDetailRow）。
-import { useState, type ReactNode } from "react";
+import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import * as Fmt from "../lib/fmt";
 import { data, L } from "../lib/i18n";
 import { modelPerf, type PerfModelStat, type PerfStat, type TokenModelStat } from "../lib/types";
+import { ProgressiveList } from "./ProgressiveList";
 import { Icon } from "./Icon";
 import { Disclosure, HStack, Spacer } from "./kit";
 import { fill, fs, rgba, T, type RGB } from "./theme";
@@ -142,116 +143,130 @@ export function ModelDetailRow({ row, tint }: { row: ModelRow; tint: RGB }) {
 }
 
 /** 「按模型 (N)」开关 + 展开后的模型列表。 */
-export function ModelDisclosure({
-  rows,
-  tint,
-  periodLabel,
-  defaultOpen = false,
-  alwaysShowCost = false,
-}: {
-  rows: ModelRow[];
+type ModelDisclosureProps = {
+  rows: ModelRow[] | { count: number; build: () => ModelRow[] };
   tint: RGB;
   periodLabel: string;
   defaultOpen?: boolean;
   /** Mac 的 modelDisclosure（Claude、Gemini）总是写 $0.00；tokenModelDisclosure 为 0 时不写。 */
   alwaysShowCost?: boolean;
-}) {
+};
+
+export function ModelDisclosure(props: ModelDisclosureProps) {
+  return <ModelDisclosureBody key={props.periodLabel} {...props} />;
+}
+
+function ModelDisclosureBody({
+  rows,
+  tint,
+  periodLabel,
+  defaultOpen = false,
+  alwaysShowCost = false,
+}: ModelDisclosureProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const toggle = (id: string) =>
+  const visibleRows = useMemo(() => open ? (Array.isArray(rows) ? rows : rows.build()) : [], [open, rows]);
+  const toggle = useCallback((id: string) =>
     setExpanded((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
-    });
+    }), []);
   return (
     <>
-      <Disclosure open={open} onToggle={() => setOpen((v) => !v)} label={L("按模型 (%@)", rows.length)} tint={tint} />
+      <Disclosure open={open} onToggle={() => setOpen(!open)} label={L("按模型 (%@)", Array.isArray(rows) ? rows.length : rows.count)} tint={tint} />
       {open && (
         <div style={{ padding: 10, borderRadius: 7, background: fill(0.05), display: "flex", flexDirection: "column", gap: 6 }}>
           <span style={{ fontSize: fs(11), fontWeight: 600, color: T.secondary }}>{L("按模型 · %@", periodLabel)}</span>
-          {rows.map((row) => {
-            const isExpanded = expanded.has(row.id);
-            const webSearches = row.webSearches ?? 0;
-            const webFetches = row.webFetches ?? 0;
-            const hasWebTools = webSearches > 0 || webFetches > 0;
-            const name = data(row.name);
-            const compactWebTools = name.length > 18 || (webSearches > 0 && webFetches > 0);
-            return (
-              <div key={row.id} style={{ display: "flex", flexDirection: "column" }}>
-                <button
-                  className="plain"
-                  onClick={() => row.hasBreakdown && toggle(row.id)}
-                  style={{
-                    display: "flex", alignItems: hasWebTools ? "center" : "flex-start",
-                    gap: 7, width: "100%", cursor: row.hasBreakdown ? "pointer" : "default",
-                  }}
-                >
-                  <span style={{ width: 8, height: 16, display: "grid", placeItems: "center", flex: "none" }}>
-                    {row.hasBreakdown && (
-                      <Icon name={isExpanded ? "chevron.down" : "chevron.right"} size={fs(8)} color={T.tertiary} strokeWidth={3} />
-                    )}
-                  </span>
-                  <span style={{ width: 5, height: 5, borderRadius: 3, background: rgba(tint, 0.7), marginTop: hasWebTools ? 0 : 6, flex: "none" }} />
-                  <span style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: hasWebTools ? "1 1 0" : undefined }}>
-                    <span
-                      title={hasWebTools ? name : undefined}
-                      style={{
-                        fontSize: fs(11.5), color: T.primary, textAlign: "left", minWidth: 0,
-                        ...(hasWebTools ? { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } : { overflowWrap: "anywhere" }),
-                      }}
-                    >
-                      {name}
-                    </span>
-                    {hasWebTools && (
-                      <span style={{ display: "flex", flex: "none", gap: 4, fontSize: fs(9), color: T.secondary, whiteSpace: "nowrap" }}>
-                        {webSearches > 0 && (
-                          <WebToolBadge label={L("搜索 ×%@", webSearches)} count={webSearches}
-                            icon={compactWebTools ? "magnifyingglass" : undefined} tint={tint} />
-                        )}
-                        {webFetches > 0 && (
-                          <WebToolBadge label={L("网页读取 ×%@", webFetches)} count={webFetches}
-                            icon={compactWebTools ? "doc.text" : undefined} tint={tint} />
-                        )}
-                      </span>
-                    )}
-                  </span>
-                  {!hasWebTools && <Spacer />}
-                  <HStack gap={6} style={{ flex: "none" }}>
-                    {row.total > 0 && <span style={{ fontSize: fs(9.5), fontFamily: MONO, color: T.secondary }}>{Fmt.human(row.total)}</span>}
-                    {row.hit > 0 && (
-                      <span
-                        style={{ fontSize: fs(9.5), fontFamily: MONO, color: T.secondary, padding: "1px 4px", borderRadius: 999, background: fill(0.06) }}
-                      >
-                        {row.hit.toFixed(0)}%
-                      </span>
-                    )}
-                    {alwaysShowCost ? (
-                      <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>
-                        ${row.cost.toFixed(2)}
-                      </span>
-                    ) : (row.cost > 0 || (row.costCny ?? 0) > 0) && (
-                      <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>
-                        {Fmt.nativeMoney(row.cost, row.costCny)}
-                      </span>
-                    )}
-                    {(row.credits ?? 0) > 0 && (
-                      <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>
-                        {Fmt.credits(row.credits ?? 0)} C
-                      </span>
-                    )}
-                  </HStack>
-                </button>
-                {isExpanded && row.hasBreakdown && <ModelDetailRow row={row} tint={tint} />}
-              </div>
-            );
-          })}
+          <ProgressiveList items={visibleRows} initiallyAll={defaultOpen} renderItem={row => (
+            <ModelListRow key={row.id} row={row} tint={tint} alwaysShowCost={alwaysShowCost}
+              isExpanded={expanded.has(row.id)} toggle={toggle} />
+          )} />
         </div>
       )}
     </>
   );
 }
+
+const ModelListRow = memo(function ModelListRow({row, tint, alwaysShowCost, isExpanded, toggle}: {
+  row: ModelRow; tint: RGB; alwaysShowCost: boolean; isExpanded: boolean; toggle: (id: string) => void;
+}) {
+  const webSearches = row.webSearches ?? 0;
+  const webFetches = row.webFetches ?? 0;
+  const hasWebTools = webSearches > 0 || webFetches > 0;
+  const name = data(row.name);
+  const compactWebTools = name.length > 18 || (webSearches > 0 && webFetches > 0);
+  return (
+    <div style={{ display: "flex", flexDirection: "column" }}>
+      <button
+        className="plain"
+        aria-expanded={row.hasBreakdown ? isExpanded : undefined}
+        onClick={() => row.hasBreakdown && toggle(row.id)}
+        style={{
+          display: "flex", alignItems: hasWebTools ? "center" : "flex-start",
+          gap: 7, width: "100%", cursor: row.hasBreakdown ? "pointer" : "default",
+        }}
+      >
+        <span style={{ width: 8, height: 16, display: "grid", placeItems: "center", flex: "none" }}>
+          {row.hasBreakdown && (
+            <Icon name={isExpanded ? "chevron.down" : "chevron.right"} size={fs(8)} color={T.tertiary} strokeWidth={3} />
+          )}
+        </span>
+        <span style={{ width: 5, height: 5, borderRadius: 3, background: rgba(tint, 0.7), marginTop: hasWebTools ? 0 : 6, flex: "none" }} />
+        <span style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: hasWebTools ? "1 1 0" : undefined }}>
+          <span
+            title={hasWebTools ? name : undefined}
+            style={{
+              fontSize: fs(11.5), color: T.primary, textAlign: "left", minWidth: 0,
+              ...(hasWebTools ? { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } : { overflowWrap: "anywhere" }),
+            }}
+          >
+            {name}
+          </span>
+          {hasWebTools && (
+            <span style={{ display: "flex", flex: "none", gap: 4, fontSize: fs(9), color: T.secondary, whiteSpace: "nowrap" }}>
+              {webSearches > 0 && (
+                <WebToolBadge label={L("搜索 ×%@", webSearches)} count={webSearches}
+                  icon={compactWebTools ? "magnifyingglass" : undefined} tint={tint} />
+              )}
+              {webFetches > 0 && (
+                <WebToolBadge label={L("网页读取 ×%@", webFetches)} count={webFetches}
+                  icon={compactWebTools ? "doc.text" : undefined} tint={tint} />
+              )}
+            </span>
+          )}
+        </span>
+        {!hasWebTools && <Spacer />}
+        <HStack gap={6} style={{ flex: "none" }}>
+          {row.total > 0 && <span style={{ fontSize: fs(9.5), fontFamily: MONO, color: T.secondary }}>{Fmt.human(row.total)}</span>}
+          {row.hit > 0 && (
+            <span
+              style={{ fontSize: fs(9.5), fontFamily: MONO, color: T.secondary, padding: "1px 4px", borderRadius: 999, background: fill(0.06) }}
+            >
+              {row.hit.toFixed(0)}%
+            </span>
+          )}
+          {alwaysShowCost ? (
+            <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>
+              ${row.cost.toFixed(2)}
+            </span>
+          ) : (row.cost > 0 || (row.costCny ?? 0) > 0) && (
+            <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>
+              {Fmt.nativeMoney(row.cost, row.costCny)}
+            </span>
+          )}
+          {(row.credits ?? 0) > 0 && (
+            <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>
+              {Fmt.credits(row.credits ?? 0)} C
+            </span>
+          )}
+        </HStack>
+      </button>
+      {isExpanded && row.hasBreakdown && <ModelDetailRow row={row} tint={tint} />}
+    </div>
+  );
+});
 
 export function tokenModelHit(m: TokenModelStat): number {
   const denom = (m.cr ?? 0) + (m.cw ?? 0) + m.in;

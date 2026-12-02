@@ -8,6 +8,31 @@ from test_codex_limits import USAGE
 
 
 class WindowsPathDiscoveryTests(unittest.TestCase):
+    def test_desktop_launcher_preserves_arguments_and_caches_outside_resources(self):
+        import subprocess
+        import sys
+        launcher = (Path(__file__).resolve().parents[1] /
+                    "windows/src-tauri/src/collector_main.py").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "resources" / "usage.30s.py"
+            script.parent.mkdir()
+            script.write_text("import sys\nprint(__name__, sys.argv[1], sys.stdin.read())")
+            env = dict(os.environ, TOKEI_WINDOWS_STATE_DIR=str(root / "state"))
+            for _ in range(2):
+                result = subprocess.run([sys.executable, "-c", launcher, str(script), "--json"],
+                                        input="input", text=True, capture_output=True, env=env, check=True)
+                self.assertEqual(result.stdout.strip(), "__main__ --json input")
+            stat = script.stat()
+            script.write_text(script.read_text().replace("print(__name__", "print('edited'"))
+            os.utime(script, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(script.stat().st_size, stat.st_size)
+            result = subprocess.run([sys.executable, "-c", launcher, str(script), "--json"],
+                                    input="input", text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(result.stdout.strip(), "edited --json input")
+            self.assertEqual(list(script.parent.iterdir()), [script])
+            self.assertEqual(len(list((root / "state").rglob("usage.30s.*.pyc"))), 1)
+
     def test_configured_candidates_are_expanded_prioritized_and_deduped(self):
         with tempfile.TemporaryDirectory() as tmp:
             first = Path(tmp) / "first"

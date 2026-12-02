@@ -95,3 +95,80 @@ test("persisted legacy history, same-minute partial updates and independent quot
   assert.ok(projection.QUOTA_HISTORY_TOOLS.includes("Antigravity"));
   assert.ok(projection.ANTIGRAVITY_WINDOWS.every(window => window.id.endsWith("-weekly")));
 });
+
+test("cached hours survive retention, clock rollback, queued merges and a failed save", async (t) => {
+  const isolated = await testRuntime();
+  t.after(() => isolated.close());
+  const start = new RealDate(2026, 10, 18, 9).getTime() / 1000;
+  const point = timestamp => ({
+    timestamp, codexWeekRemaining: 65, claudeActivity: [],
+    codexActivity: [{ model: 'quoted "model" 🎛', tokenDelta: 4 }],
+  });
+  const initial = Array.from({ length: 240 }, (_, i) => point(start + i * 60))
+    .filter(p => p.timestamp !== start + 25 * 60);
+  initial.unshift(point(start - 604800));
+  let content = JSON.stringify({ ...legacy, points: initial.reverse() });
+  let failNext = false;
+  window.__TAURI_INTERNALS__ = {
+    invoke: async (command, args) => {
+      if (command === "read_tokei_file") return content;
+      assert.equal(command, "write_tokei_file");
+      if (failNext) { failNext = false; throw Error("fixture write failure"); }
+      content = args.content;
+    },
+  };
+  const store = await isolated.load("src/lib/quotaHistory.ts");
+  const sample = (used, total = 20) => ({
+    codex: { pw: used, ranges: { today: { models: [{ name: "new", in: total }] } } },
+  });
+  clock = (start + 240 * 60) * 1000;
+  await store.recordQuotaHistory(sample(10));
+  const before = store.quotaHistoryPoints();
+  assert.equal(before[0].timestamp, start);
+  assert.equal(JSON.parse(content).points[0].codexActivity[0].model, 'quoted "model" 🎛');
+
+  clock = (start + 18 * 60) * 1000;
+  await Promise.all([store.recordQuotaHistory(sample(20, 24)), store.recordQuotaHistory(sample(30, 27))]);
+  let stored = JSON.parse(content).points;
+  assert.equal(stored[18].codexWeekRemaining, 70);
+  assert.equal(stored[18].codexActivity.find(item => item.model === "new").tokenDelta, 7);
+  assert.equal(before[18].codexWeekRemaining, 65);
+  clock = (start + 25 * 60) * 1000;
+  await store.recordQuotaHistory(sample(40, 27));
+  stored = JSON.parse(content).points;
+  assert.equal(stored.length, 241);
+  assert.ok(stored.every((p, i) => p.timestamp === start + i * 60));
+  const visible = store.quotaHistoryPoints();
+  assert.deepEqual(store.quotaHistoryPointsSince(visible, start + 239 * 60 + 1), visible.slice(-1));
+
+  await store.recordQuotaHistory(sample(undefined, 10));
+  assert.equal(store.quotaHistoryPoints(), visible, "baseline-only change preserves the published snapshot");
+  assert.deepEqual(JSON.parse(content).lastCodexModelTotals, { new: 10 });
+
+  const logged = t.mock.method(console, "error", () => {});
+  failNext = true;
+  await store.recordQuotaHistory(sample(50, 10));
+  assert.equal(logged.mock.callCount(), 1);
+  assert.equal(JSON.parse(content).points[25].codexWeekRemaining, 60);
+  const updated = store.quotaHistoryPoints();
+  await store.recordQuotaHistory(sample(50, 10));
+  assert.equal(JSON.parse(content).points[25].codexWeekRemaining, 50);
+  assert.equal(store.quotaHistoryPoints(), updated);
+});
+
+test("reopening a quota curve reuses only the same visible samples and window", () => {
+  const points = [60, 180, 240].map(timestamp => ({
+    timestamp, antigravityRemaining: { [gemini]: 50, [argon]: 10 },
+    codexWeekRemaining: 25, claudeActivity: [], codexActivity: [],
+  }));
+  const curve = (snapshot, start, tool = "Antigravity", window = "Gemini 周") =>
+    projection.recentQuotaProjection(snapshot, start, tool, window);
+  const first = curve(points, 61);
+  assert.equal(curve(points, 180), first);
+  assert.deepEqual(first, projection.projectQuotaHistory(points.slice(1), "Antigravity", "Gemini 周"));
+  assert.deepEqual(curve(points, 181).points.map(p => p.timestamp), [240]);
+  assert.equal(curve(points, 181, "Antigravity", "Gemini 4 Argon 周").latestValues.get("Gemini 4 Argon 周"), 10);
+  assert.equal(curve(points, 181, "Codex", "周").latestValues.get("周"), 25);
+  const changed = [...points.slice(0, -1), { ...points.at(-1), codexWeekRemaining: 17 }];
+  assert.equal(curve(changed, 181, "Codex", "周").latestValues.get("周"), 17);
+});

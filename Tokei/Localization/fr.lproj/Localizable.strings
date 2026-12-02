@@ -596,3 +596,5 @@
 "托盘显示" = "Affichage de la zone de notification";
 "Windows 通过托盘悬停提示展示所选数据。" = "Windows affiche les données sélectionnées dans l’infobulle de la zone de notification.";
 "Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Le cache de quota Devin a expiré. Ouvrez l’application Devin pour l’actualiser.";
+
+"未归属" = "Non attribué";

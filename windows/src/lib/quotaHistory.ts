@@ -149,36 +149,48 @@ function decodeState(text: string | null): QuotaHistoryState {
   };
 }
 
-const encodeActivity = (list: QuotaModelActivity[]) =>
-  list.map((item) => ({ model: item.model, tokenDelta: Math.trunc(item.tokenDelta) }));
+// A new minute only changes the two ends of the seven-day history. Keep serialized
+// complete hours while their immutable points are alive; recheck contents on clock rollback.
+const encodedHours = new WeakMap<QuotaHistoryPoint, { points: QuotaHistoryPoint[]; json: string }>();
 
-const encodeTotals = (totals: Map<string, number>) =>
-  Object.fromEntries([...totals].map(([model, total]) => [model, Math.trunc(total)]));
+function encodeWithCachedHours(metadata: string, points: QuotaHistoryPoint[]): string {
+  const parts = [metadata.slice(0, -1), ',"points":['];
+  for (let start = 0; start < points.length;) {
+    if (start > 0) parts.push(",");
+    const first = points[start];
+    const cached = encodedHours.get(first);
+    if (cached && cached.points.every((point, i) => point === points[start + i])) {
+      parts.push(cached.json);
+      start += cached.points.length;
+      continue;
+    }
+    const hourEnd = (Math.floor(first.timestamp / 3600) + 1) * 3600;
+    let end = start + 1;
+    while (end < points.length && points[end].timestamp < hourEnd) end++;
+    const block = points.slice(start, end);
+    const json = JSON.stringify(block).slice(1, -1);
+    if (end < points.length) encodedHours.set(first, { points: block, json });
+    parts.push(json);
+    start = end;
+  }
+  parts.push("]}");
+  return parts.join("");
+}
 
-/**
- * 写成 Swift JSONEncoder 能解的样子：非可选字段（含空数组、空字典、false）一律写出，
- * 可选值没有就整个键不写；整数字段保证是整数（Swift 的 Int 不收 1.5）。
- */
+/** Both decoding and capture normalize integer fields before points enter the store. */
 function encodeState(state: QuotaHistoryState): string {
-  return JSON.stringify({
+  const metadata = {
     version: 1,
-    points: state.points.map((point) => ({
-      timestamp: Math.trunc(point.timestamp),
-      claudeFiveHourRemaining: point.claudeFiveHourRemaining,
-      claudeWeekRemaining: point.claudeWeekRemaining,
-      claudeFableWeekRemaining: point.claudeFableWeekRemaining,
-      codexWeekRemaining: point.codexWeekRemaining,
-      claudeActivity: encodeActivity(point.claudeActivity),
-      codexActivity: encodeActivity(point.codexActivity),
-      antigravityRemaining: point.antigravityRemaining,
-    })),
-    lastClaudeModelTotals: encodeTotals(state.lastClaudeModelTotals),
-    lastCodexModelTotals: encodeTotals(state.lastCodexModelTotals),
+    lastClaudeModelTotals: Object.fromEntries(state.lastClaudeModelTotals),
+    lastCodexModelTotals: Object.fromEntries(state.lastCodexModelTotals),
     hasClaudeBaseline: state.hasClaudeBaseline,
     hasCodexBaseline: state.hasCodexBaseline,
     claudeBaselineDay: state.claudeBaselineDay,
     codexBaselineDay: state.codexBaselineDay,
-  });
+  };
+  // Small histories fit in a single inexpensive serialization.
+  if (state.points.length <= 180) return JSON.stringify({ ...metadata, points: state.points });
+  return encodeWithCachedHours(JSON.stringify(metadata), state.points);
 }
 
 // ---------- 内存里的单例（QuotaHistoryStore.shared） ----------
@@ -186,6 +198,7 @@ function encodeState(state: QuotaHistoryState): string {
 let state: QuotaHistoryState | null = null;
 let loading: Promise<QuotaHistoryState> | null = null;
 let published: QuotaHistoryPoint[] = [];
+let needsSave = false;
 let queue: Promise<void> = Promise.resolve();
 const listeners = new Set<() => void>();
 
@@ -213,12 +226,6 @@ function ensureLoaded(): Promise<QuotaHistoryState> {
       });
   }
   return loading;
-}
-
-function save(current: QuotaHistoryState): Promise<void> {
-  return writeTokeiFile(FILE_NAME, encodeState(current)).catch((err) => {
-    console.error("Tokei quota history write failed:", err);
-  });
 }
 
 /** 本地时区当天零点的 Unix 秒（Calendar.current.startOfDay）。 */
@@ -318,9 +325,8 @@ function record(current: QuotaHistoryState, capture: QuotaCapture, date: Date): 
   const cutoff = minute - RETENTION_SECONDS;
   let changed = false;
 
-  const retained = current.points.filter((point) => point.timestamp >= cutoff);
-  if (retained.length !== current.points.length) {
-    current.points = retained;
+  if (current.points.length && current.points[0].timestamp < cutoff) {
+    current.points = current.points.slice(firstAtOrAfter(current.points, cutoff));
     changed = true;
   }
 
@@ -359,16 +365,26 @@ function record(current: QuotaHistoryState, capture: QuotaCapture, date: Date): 
     incoming.codexActivity.length > 0;
 
   if (hasUsefulData) {
-    const lastIndex = current.points.length - 1;
-    if (lastIndex >= 0 && current.points[lastIndex].timestamp === minute) {
-      const merged = merge(current.points[lastIndex], incoming);
-      if (!samePoint(merged, current.points[lastIndex])) {
-        current.points = [...current.points.slice(0, lastIndex), merged];
+    const points = current.points;
+    const last = points[points.length - 1];
+    // Normally append or replace the last minute. Keep the timeline sorted if the clock moves back.
+    if (!last || last.timestamp < minute) {
+      current.points = [...points, incoming];
+      changed = true;
+    } else {
+      const index = last.timestamp === minute ? points.length - 1 : firstAtOrAfter(points, minute);
+      const existing = points[index];
+      if (existing.timestamp === minute) {
+        const merged = merge(existing, incoming);
+        if (!samePoint(merged, existing)) {
+          current.points = points.slice();
+          current.points[index] = merged;
+          changed = true;
+        }
+      } else {
+        current.points = [...points.slice(0, index), incoming, ...points.slice(index)];
         changed = true;
       }
-    } else {
-      current.points = [...current.points, incoming];
-      changed = true;
     }
   }
 
@@ -391,7 +407,7 @@ export function quotaCapture(usage: Usage, now = Date.now() / 1000): QuotaCaptur
   const codex = usage.codex;
   const quota = usage.antigravity as ProviderQuotaStat | undefined;
   const antigravityRemaining: Record<string, number> = {};
-  if (quota?.available && !quota.stale) {
+  if (quota?.available && !quota.stale && (quota.accounts?.length ?? 0) < 2) {
     for (const window of quota.windows ?? []) {
       const used = finite(window.used_pct);
       const reset = finite(window.reset);
@@ -439,9 +455,14 @@ export function recordQuotaHistory(usage: Usage): Promise<void> {
   queue = queue
     .then(async () => {
       const current = await ensureLoaded();
+      const previous = current.points;
       if (record(current, capture, at)) {
-        publish();
-        await save(current);
+        needsSave = true;
+        if (current.points !== previous) publish();
+      }
+      if (needsSave) {
+        await writeTokeiFile(FILE_NAME, encodeState(current));
+        needsSave = false;
       }
     })
     .catch((err) => {
@@ -463,9 +484,21 @@ export function quotaHistoryPoints(): QuotaHistoryPoint[] {
   return published;
 }
 
+export function firstAtOrAfter(points: QuotaHistoryPoint[], since: number): number {
+  let low = 0;
+  let high = points.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (points[mid].timestamp < since) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 /** QuotaHistoryStore.points(since:)：since 为 Unix 秒。 */
 export function quotaHistoryPointsSince(points: QuotaHistoryPoint[], since: number): QuotaHistoryPoint[] {
-  return points.filter((point) => point.timestamp >= since);
+  if (points !== published || Number.isNaN(since)) return points.filter(point => point.timestamp >= since);
+  return points.slice(firstAtOrAfter(points, since));
 }
 
 export function subscribeQuotaHistory(listener: () => void): () => void {

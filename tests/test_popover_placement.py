@@ -1,5 +1,7 @@
-import sys
+import platform
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PopoverPlacementTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
+    def test_bounded_card_grid_preserves_visible_height(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp, "grid-rows")
+            subprocess.run(["swiftc", "-O", "-module-cache-path", str(Path(tmp, "modules")),
+                            str(ROOT / "Tokei/Sources/Tokei/CardGridRows.swift"),
+                            str(ROOT / "tests/swift/CardGridRowsCheck.swift"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_anchor_screen_takes_precedence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -17,9 +28,12 @@ class PopoverPlacementTests(unittest.TestCase):
                 [
                     "swiftc",
                     "-parse-as-library",
+                    "-target", f"{platform.machine()}-apple-macosx13.0",
                     "-module-cache-path", str(Path(tmp) / "module-cache"),
                     "-framework", "AppKit",
                     str(ROOT / "Tokei/Sources/Tokei/PanelPlacement.swift"),
+                    str(ROOT / "Tokei/Sources/Tokei/CardGridRows.swift"),
+                    str(ROOT / "Tokei/Sources/Tokei/EqualHeightGrid.swift"),
                     str(ROOT / "tests/swift/PopoverPlacementCheck.swift"),
                     "-o", str(binary),
                 ],

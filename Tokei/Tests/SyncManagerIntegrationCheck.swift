@@ -387,11 +387,14 @@ private enum SyncManagerIntegrationCheck {
         let first = ResultBox()
         let firstManager = manager(repo: repo, deviceID: "device-a")
 
-        firstManager.synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":1}' > device-a.json"],
-            supervisorExecutable: "/usr/bin/python3"
-        )) { first.value = $0 }
+        firstManager.synchronize(makeSnapshotCommand: { _, _ in
+            precondition(!Thread.isMainThread)
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":1}' > device-a.json"],
+                supervisorExecutable: "/usr/bin/python3"
+            )
+        }) { first.value = $0 }
         try waitForFile(started)
 
         let second = try synchronize(
@@ -417,11 +420,14 @@ private enum SyncManagerIntegrationCheck {
         let first = ResultBox()
         let managerA = manager(repo: clientA, deviceID: "device-a")
 
-        managerA.synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":2}' > device-a.json"],
-            supervisorExecutable: "/usr/bin/python3"
-        )) { first.value = $0 }
+        managerA.synchronize(makeSnapshotCommand: { _, _ in
+            precondition(!Thread.isMainThread)
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", "touch \(quote(started.path)); while [ ! -f \(quote(release.path)) ]; do sleep 0.05; done; printf '{\"_device\":\"device-a\",\"_ts\":2}' > device-a.json"],
+                supervisorExecutable: "/usr/bin/python3"
+            )
+        }) { first.value = $0 }
         try waitForFile(started)
 
         try Data("{\"_device\":\"device-b\",\"_ts\":3}".utf8)
@@ -599,12 +605,14 @@ private enum SyncManagerIntegrationCheck {
         """
         let box = ResultBox()
         let startedAt = Date()
-        manager(repo: repo, deviceID: "device-a").synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", shell],
-            supervisorExecutable: "/usr/bin/python3",
-            transactionTimeout: 5
-        )) { box.value = $0 }
+        manager(repo: repo, deviceID: "device-a").synchronize(makeSnapshotCommand: { _, _ in
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", shell],
+                supervisorExecutable: "/usr/bin/python3",
+                transactionTimeout: 5
+            )
+        }) { box.value = $0 }
         let result = try waitForResult(box, timeout: 18)
 
         try expect(result.code == .timedOut,
@@ -873,12 +881,14 @@ private enum SyncManagerIntegrationCheck {
         wait "$grandchild"
         """
         let box = ResultBox()
-        manager(repo: repo, deviceID: "device-orphan").synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", shell],
-            supervisorExecutable: "/usr/bin/python3",
-            transactionTimeout: 5
-        )) { box.value = $0 }
+        manager(repo: repo, deviceID: "device-orphan").synchronize(makeSnapshotCommand: { _, _ in
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", shell],
+                supervisorExecutable: "/usr/bin/python3",
+                transactionTimeout: 5
+            )
+        }) { box.value = $0 }
         let result = try waitForResult(box, timeout: 18)
 
         try expect(result.code == .timedOut,
@@ -1062,11 +1072,13 @@ private enum SyncManagerIntegrationCheck {
 
     private static func synchronize(repo: URL, deviceID: String, shell: String) throws -> GitSyncResult {
         let box = ResultBox()
-        manager(repo: repo, deviceID: deviceID).synchronize(snapshotCommand: SyncCommand(
-            executable: "/bin/sh",
-            arguments: ["-c", shell],
-            supervisorExecutable: "/usr/bin/python3"
-        )) { box.value = $0 }
+        manager(repo: repo, deviceID: deviceID).synchronize(makeSnapshotCommand: { _, _ in
+            return SyncCommand(
+                executable: "/bin/sh",
+                arguments: ["-c", shell],
+                supervisorExecutable: "/usr/bin/python3"
+            )
+        }) { box.value = $0 }
         return try waitForResult(box, timeout: 20)
     }
 

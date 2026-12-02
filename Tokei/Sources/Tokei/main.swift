@@ -1,11 +1,14 @@
 import AppKit
 import SwiftUI
 import Combine
+import os
 import GrokBotBridge
 import ServiceManagement
 
 final class Store: ObservableObject {
-    @Published var usage: Usage?
+    private(set) var usageRevision: UInt64 = 0
+    @Published var usage: Usage? { didSet { usageRevision &+= 1 } }
+    let antigravityUpdates = AntigravityRefreshState()
     @Published var localUsage: Usage?
     @Published var allDevicesUsage: Usage?
     @Published var lastUpdated: String = L("加载中…")
@@ -63,21 +66,39 @@ final class Store: ObservableObject {
     }
 
     func primeCachedUsage() {
-        guard !offline else { return }
-        guard usage == nil, let local = DataLoader.loadCachedUsage() else { return }
-        localUsage = local
-        var allDevices = local
-        if syncEnabled {
-            let report = syncManager.loadPeers()
-            peers = report.peers
-            peerLoadIssues = report.issues
-            if !peers.isEmpty {
-                allDevices = SyncManager.merge(local: local, peers: peers)
+        guard !offline, usage == nil else { return }
+        let includePeers = syncEnabled
+        let config = syncManager.config
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let local = DataLoader.loadCachedUsage() else { return }
+            let report = includePeers ? SyncManager.loadPeers(config: config)
+                : PeerLoadReport(peers: [], issues: [])
+            let merged = report.peers.isEmpty ? local : SyncManager.merge(local: local, peers: report.peers)
+            DispatchQueue.main.async {
+                // A live refresh or a change of sync directory may have won the race.
+                guard let self, self.usage == nil else { return }
+                self.localUsage = local
+                if self.syncEnabled && self.syncManager.config == config && includePeers {
+                    self.peers = report.peers
+                    self.peerLoadIssues = report.issues
+                    self.allDevicesUsage = merged
+                } else {
+                    self.allDevicesUsage = local
+                }
+                self.applyDisplayMode()
+                self.lastUpdated = L("缓存数据 · 后台更新中")
             }
         }
-        allDevicesUsage = allDevices
-        applyDisplayMode()
-        lastUpdated = L("缓存数据 · 后台更新中")
+    }
+
+    func refreshForPanel() {
+        if refreshInFlight {
+            quotaDetailPrewarmPending = true
+        } else if Date().timeIntervalSince(lastRefreshStartedAt) >= AppDelegate.visibleRefreshInterval {
+            refresh(prewarmQuotaDetail: true)
+        } else {
+            QuotaDetailRepository.shared.load()
+        }
     }
 
     func refresh(prewarmQuotaDetail: Bool = false) {
@@ -108,9 +129,12 @@ final class Store: ObservableObject {
     private func performRefresh() {
         lastRefreshStartedAt = Date()
         let startedAt = lastRefreshStartedAt
-        DataLoader.load { [weak self] u in
+        DataLoader.load(onAntigravity: { [weak self] quota in
+            self?.antigravityUpdates.quota = quota
+        }) { [weak self] u in
             guard let self = self else { return }
             guard let local = u else {
+                self.antigravityUpdates.markStale()
                 let hadPendingRefresh = self.refreshPending
                 let willRetry = self.usage == nil && self.retryCount < 3
                 if willRetry {
@@ -166,10 +190,12 @@ final class Store: ObservableObject {
         lastRefreshDuration = Date().timeIntervalSince(startedAt)
         retryCount = 0
         loadError = nil
+        if antigravityUpdates.quota != nil { antigravityUpdates.quota = nil }
         localUsage = local
         peers = report.peers
         peerLoadIssues = report.issues
         allDevicesUsage = allDevices
+        DashboardRepository.shared.sourceDidRefresh()
         recordQuotaHistory(local, claudeQuotaSource: allDevices)
         applyDisplayMode(updateStatusTitle: false)
         let formatter = DateFormatter()
@@ -178,7 +204,7 @@ final class Store: ObservableObject {
         (NSApp.delegate as? AppDelegate)?.updateStatusTitle()
         if !refreshPending && !dashboardPrewarmStarted {
             dashboardPrewarmStarted = true
-            DashboardRepository.shared.load(.all, force: true)
+            DashboardRepository.shared.load(.all)
         }
         prewarmQuotaDetailIfReady()
         finishRefresh()
@@ -234,7 +260,7 @@ final class Store: ObservableObject {
     func doSync() {
         guard !offline else { return }
         guard syncEnabled, !syncing else { return }
-        guard let cfg = syncManager.config else {
+        guard syncManager.config != nil else {
             syncStatus = L("同步配置不可用")
             syncSucceeded = false
             syncDetail = L("请先完成多设备同步配置")
@@ -244,10 +270,7 @@ final class Store: ObservableObject {
         syncStatus = L("正在同步")
         syncSucceeded = nil
         syncDetail = ""
-        let deviceID = SyncManager.normalizedDeviceID(cfg.device_id)
-        let syncDir = SyncManager.resolvedSyncDir(cfg)
-        let snapshotCommand = DataLoader.syncSnapshotCommand(deviceID: deviceID, syncDir: syncDir)
-        syncManager.synchronize(snapshotCommand: snapshotCommand) { [weak self] result in
+        syncManager.synchronize(makeSnapshotCommand: DataLoader.syncSnapshotCommand) { [weak self] result in
             guard let self else { return }
             self.syncing = false
             self.syncDetail = L10n.syncOutput(result.output)
@@ -274,9 +297,11 @@ final class Store: ObservableObject {
 
     func startAutoSync(minutes: Int) {
         guard !offline else { return }
+        guard syncEnabled else { stopAutoSync(); return }
+        let interval = TimeInterval(minutes) * 60
+        if let timer = autoSyncTimer, timer.isValid, timer.timeInterval == interval { return }
         stopAutoSync()
-        guard syncEnabled else { return }
-        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60),
+        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: interval,
                                              repeats: true) { [weak self] _ in self?.doSync() }
         let startupWorkItem = DispatchWorkItem { [weak self] in
             self?.autoSyncStartupWorkItem = nil
@@ -318,6 +343,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var anchorWindowObservers: [NSObjectProtocol] = []
     private var anchorSpaceObserver: NSObjectProtocol?
     private var menuBarCycleObserver: AnyCancellable?
+    private var measurementObservers = Set<AnyCancellable>()
+    private var tallestCardRange: RangeKey = .year
+    private var cardsMeasurement: (revision: UInt64, ceiling: CGFloat, size: CGSize)?
+
 
     // 菜单栏额度颜色(与面板 Theme.claude/codex/grok 一致)。
     static let claudeColor = NSColor(red: 0.92, green: 0.52, blue: 0.40, alpha: 1)
@@ -400,6 +429,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 store.startAutoSync(minutes: interval)
             }
         }
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.cardsMeasurement = nil }
+            .store(in: &measurementObservers)
+        QuotaDetailRepository.shared.$payload.dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.cardsMeasurement = nil }
+            .store(in: &measurementObservers)
+        store.antigravityUpdates.$quota.dropFirst()
+            .sink { [weak self] _ in self?.cardsMeasurement = nil }
+            .store(in: &measurementObservers)
         store.primeCachedUsage()
         store.refresh()
         store.sitReminder.updateRunning()
@@ -416,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let wanted = self.store.popoverVisible
                 ? Self.visibleRefreshInterval : Self.idleRefreshInterval
             let due = max(wanted, self.store.lastRefreshDuration * 2)
-            guard Date().timeIntervalSince(self.store.lastRefreshStartedAt) >= due else { return }
+            guard !self.store.isRefreshing, Date().timeIntervalSince(self.store.lastRefreshStartedAt) >= due else { return }
             self.store.refresh()
         }
         RunLoop.main.add(tick, forMode: .common)
@@ -593,7 +633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    @objc func handleStatusItemClick(_ sender: NSStatusBarButton) {
+    @MainActor @objc func handleStatusItemClick(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp,
            let event = NSApp.currentEvent {
             if popover.isShown { popover.performClose(nil) }
@@ -608,18 +648,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.terminate(nil)
     }
 
-    @objc func togglePopover() {
+    @MainActor @objc func togglePopover() {
         guard let b = statusItem.button else { return }
         popoverAnchorButton = b
         togglePopover(anchorButton: b)
     }
 
-    private func togglePopover(anchorButton b: NSStatusBarButton) {
+    @MainActor private func togglePopover(anchorButton b: NSStatusBarButton) {
         if popover.isShown {
             popover.performClose(nil)
         } else {
             guard popoverAnchor.update(from: b), let anchorView = popoverAnchor.view else { return }
-            store.refresh(prewarmQuotaDetail: true)
+            store.refreshForPanel()
             updatePanelLayout(for: b)
             popover.contentSize = panelLayout.contentSize
             popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
@@ -633,7 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     ///
     /// 只有 PanelLayoutContext 判断宽度真的变了才会走到这里；切页签、刷新数据、宽版用户
     /// 换页都不经过这里，画布照旧固定，不会重新挑选屏幕和锚点（issue #97）。
-    private func refitPanelForPage() {
+    @MainActor private func refitPanelForPage() {
         guard popover.isShown, let button = popoverAnchorButton ?? statusItem.button,
               let anchorView = popoverAnchor.view else { return }
         updatePanelLayout(for: button)
@@ -642,7 +682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         followAnchorWindow(of: button)
     }
 
-    private func updatePanelLayout(for button: NSStatusBarButton) {
+    @MainActor private func updatePanelLayout(for button: NSStatusBarButton) {
         let ceiling = PanelPlacement.maximumHeight(
             anchorVisibleFrame: button.window?.screen?.visibleFrame,
             fallbackVisibleFrame: NSScreen.screens.first?.visibleFrame)
@@ -659,32 +699,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 滚动视图、也不把自己钉到 layout 的尺寸上，所以报出来的就是内容本身要多大。
     /// 直接问正在显示的 host 是问不出来的：它被固定画布钉死，只会回答画布的尺寸。
     ///
-    /// 只在打开之前调用，开着的时候绝不重量——见 `PanelPlacement.contentSize`。
-    private func measuredPanelSize(ceiling: CGFloat) -> CGSize {
+    /// 打开前和切换到不同宽度的页面时测量。
+    @MainActor private func measuredPanelSize(ceiling: CGFloat) -> CGSize {
         // 按面板当前停留的页面量：关掉时停在设置页，重开时也得按设置页的宽度来（issue #105）。
-        let previous = PanelView.initialMode
-        let previousRange = PanelView.initialRange
-        PanelView.initialMode = PanelView.PanelMode(rawValue: panelLayout.page) ?? .cards
-        defer {
-            PanelView.initialMode = previous
-            PanelView.initialRange = previousRange
+        let cacheable = panelLayout.page == PanelView.PanelMode.cards.rawValue && store.usage != nil
+        if cacheable, let saved = cardsMeasurement, saved.revision == store.usageRevision,
+           saved.size.height < saved.ceiling || saved.size.height >= ceiling {
+            // Either every range was measured, or a known range already fills this screen.
+            return saved.size
         }
-        // 首页高度随页签变：「今日」卡片少、「本年」卡片多，而面板开着时切页签不改尺寸
-        // （issue #97）。只按「今日」量，切到长的页签就只能在矮面板里滚。所以挨个页签量、
-        // 取最高的；顶到屏幕比例上限就不再量（通常「本年」一次就够）。
-        let ranges: [RangeKey] = PanelView.initialMode == .cards
-            ? [.year, .month, .week, .lastWeek, .yesterday, .today] : [.today]
-        var best = CGSize.zero
-        for range in ranges {
-            PanelView.initialRange = range
-            let probe = NSHostingController(
-                rootView: PanelView(store: store, layout: panelLayout, scrollable: false))
-            probe.view.layoutSubtreeIfNeeded()
-            let size = probe.sizeThatFits(in: CGSize(width: CGFloat.greatestFiniteMagnitude,
-                                                     height: CGFloat.greatestFiniteMagnitude))
-            guard size.width > 0 && size.height > 0 else { continue }
-            best = CGSize(width: max(best.width, size.width), height: max(best.height, size.height))
-            if best.height >= ceiling { break }
+        let mode = PanelView.PanelMode(rawValue: panelLayout.page) ?? .cards
+        let log = PanelPlacement.sizingLog
+        let interval = log.beginInterval("Measure panel", id: log.makeSignpostID(),
+                                         "page=\(mode.rawValue, privacy: .public) ceiling=\(Double(ceiling))")
+        defer { log.endInterval("Measure panel", interval) }
+        if mode == .settings {
+            return PanelPlacement.measure([SettingsColumn.leading, .trailing], ceiling: ceiling,
+                                          layoutBeforeFitting: false) { column in
+                PanelView(store: store, layout: panelLayout, scrollable: false, measuring: .today,
+                          mode: .settings, settingsColumn: column)
+            }
+        }
+        if mode != .cards {
+            return PanelPlacement.measure([RangeKey.today], ceiling: ceiling) { range in
+                PanelView(store: store, layout: panelLayout, scrollable: false, measuring: range, mode: mode)
+            }
+        }
+        // Previous measurements only determine probe order. Every tab still competes on a taller screen.
+        let ranges = cacheable ? [tallestCardRange] + RangeKey.displayCases.reversed().filter { $0 != tallestCardRange }
+                               : [.today]
+        let best = PanelPlacement.measureCards(ranges, ceiling: ceiling, onTaller: { range in
+            if cacheable { self.tallestCardRange = range }
+        }) { range, probe in
+            PanelView(store: store, layout: panelLayout, scrollable: false, measuring: range, mode: mode,
+                      gridMeasurementCeiling: ceiling, cardPrefixProbe: probe)
+        }
+        if cacheable && best != .zero {
+            cardsMeasurement = (store.usageRevision, ceiling, best)
         }
         return best
     }
@@ -721,8 +772,8 @@ enum Shot {
     }
 
     @MainActor static let offlineLoginItem = LoginItemManager(
-        service: OfflineLoginItemService(),
-        defaults: UserDefaults(suiteName: "com.tokei.offline-shot.\(UUID().uuidString)")!
+        defaults: UserDefaults(suiteName: "com.tokei.offline-shot.\(UUID().uuidString)")!,
+        makeService: { OfflineLoginItemService() }
     )
 
     static func loadUsage() -> Usage? {

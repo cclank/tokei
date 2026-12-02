@@ -3,12 +3,12 @@ import { inTauri } from "../../lib/collector";
 import { connectDoubaoQuota, DOUBAO_QUOTA_PREF, doubaoQuotaConnection, refreshDoubaoQuota, setDoubaoQuotaEnabled, type DoubaoQuotaConnection } from "../../lib/doubaoworkQuotaNative";
 import { L } from "../../lib/i18n";
 import { getPref, setPref, usePrefsVersion } from "../../lib/prefs";
-import { useUsageStore } from "../../lib/store";
+import { useRefreshUsage } from "../../lib/store";
 import { ActionButton, Note, SettingsSection, ToggleRow } from "./controls";
 
 export function DoubaoWorkQuotaSection() {
   usePrefsVersion();
-  const { refresh } = useUsageStore();
+  const refresh = useRefreshUsage();
   const enabled = getPref(DOUBAO_QUOTA_PREF, false);
   const [connection, setConnection] = useState<DoubaoQuotaConnection | null>(null);
   const [busy, setBusy] = useState(false);

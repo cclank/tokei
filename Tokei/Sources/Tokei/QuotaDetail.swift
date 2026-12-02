@@ -1,17 +1,6 @@
 import Combine
 import Foundation
 
-/// 一天的 token 消耗(来自账本,权威;旧 session 被 CLI 清理也不缩水)。
-struct QuotaDailyPoint: Codable, Identifiable {
-    var d: String
-    var c: Int
-    var x: Int
-    var g: Int
-
-    var id: String { d }
-    var total: Int { c + x + g }
-}
-
 /// 一个额度周期 = 两次「余量 100%」之间。token 已合并所有设备。
 struct QuotaCycle: Codable, Identifiable {
     var tool: String
@@ -34,7 +23,7 @@ struct QuotaCycle: Codable, Identifiable {
     var isMonthly: Bool { window == "month" }
 
     /// 重锚会把周期截短,月窗口也有长短 —— 照实标出来。
-    var durationDays: Double { Double(end - start) / 86400 }
+    var durationDays: Double { (Double(end) - Double(start)) / 86400 }
 
     private var projectionUsage: Double? {
         guard projection_available != false, let used = used_pct, used.isFinite,
@@ -70,21 +59,97 @@ struct QuotaCycle: Codable, Identifiable {
     }
 }
 
+struct QuotaCycleGroup {
+    var current: QuotaCycle?
+    var completed: [QuotaCycle] = []
+    var peakTokens = 1
+    var hasShortWeek = false
+
+    mutating func add(_ cycle: QuotaCycle) {
+        if cycle.current {
+            if current == nil { current = cycle }
+        } else {
+            completed.append(cycle)
+            peakTokens = max(peakTokens, cycle.tokens)
+            hasShortWeek = hasShortWeek || (!cycle.isMonthly && cycle.durationDays < 6.5)
+        }
+    }
+}
+
+struct QuotaCycleIndex {
+    private struct Key: Hashable {
+        let tool: String
+        let window: String?
+    }
+
+    let tools: [String]
+    private(set) var antigravityWindows: Set<String> = []
+    private var groups: [Key: QuotaCycleGroup] = [:]
+    private var live: [String: [QuotaCycle]] = [:]
+
+    init(_ cycles: [QuotaCycle]) {
+        var present = Set<String>()
+        for cycle in cycles {
+            present.insert(cycle.tool)
+            let window = cycle.tool == "antigravity" ? cycle.window_id : nil
+            if let window { antigravityWindows.insert(window) }
+            let key = Key(tool: cycle.tool, window: window)
+            groups[key, default: QuotaCycleGroup()].add(cycle)
+            if cycle.current { live[cycle.tool, default: []].append(cycle) }
+        }
+        tools = ["antigravity", "claude", "codex", "grok"].filter(present.contains)
+        for key in Array(groups.keys) {
+            groups[key]?.completed.sort { $0.start > $1.start }
+        }
+    }
+
+    func group(for tool: String, window: String? = nil) -> QuotaCycleGroup? {
+        groups[Key(tool: tool, window: window)]
+    }
+
+    func current(for tool: String, window: String?, reset: Int, now: Int) -> QuotaCycle? {
+        live[tool]?.first {
+            (window == nil || $0.window_id == window) && $0.start <= now && $0.end > now &&
+                abs(Double($0.end) - Double(reset)) <= 120
+        }
+    }
+}
+
 struct QuotaDetailPayload: Codable {
-    var daily: [QuotaDailyPoint]
-    var cycles: [QuotaCycle]
+    let daily: [QuotaDailyPoint]
+    let dailyCharts: QuotaDailyCharts
+    let cycles: [QuotaCycle]
     var devices: [String]
     var missing: [String]
     var now: Int
+    let cycleIndex: QuotaCycleIndex
+
+    private enum CodingKeys: String, CodingKey { case daily, cycles, devices, missing, now }
+
+    init(daily: [QuotaDailyPoint], cycles: [QuotaCycle], devices: [String], missing: [String], now: Int) {
+        self.daily = daily
+        dailyCharts = QuotaDailyCharts(daily)
+        self.cycles = cycles
+        self.devices = devices
+        self.missing = missing
+        self.now = now
+        cycleIndex = QuotaCycleIndex(cycles)
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(daily: values.decode([QuotaDailyPoint].self, forKey: .daily),
+                      cycles: values.decode([QuotaCycle].self, forKey: .cycles),
+                      devices: values.decode([String].self, forKey: .devices),
+                      missing: values.decode([String].self, forKey: .missing),
+                      now: values.decode(Int.self, forKey: .now))
+    }
 
     /// 与采集器的 120 秒重置抖动容差一致；过期周期仍然不能配到新读数。
-    func currentCycle(for tool: String, endingAt reset: Int?,
+    func currentCycle(for tool: String, endingAt reset: Int?, window: String? = nil,
                       at now: Int = Int(Date().timeIntervalSince1970)) -> QuotaCycle? {
         guard let reset, reset > now else { return nil }
-        return cycles.first {
-            $0.tool == tool && $0.current && $0.start <= now && $0.end > now &&
-                abs(Double($0.end) - Double(reset)) <= 120
-        }
+        return cycleIndex.current(for: tool, window: window, reset: reset, now: now)
     }
 }
 
@@ -115,9 +180,20 @@ final class QuotaDetailRepository: ObservableObject {
             .appendingPathComponent(".tokei/quota_detail.json"), readOnly: Bool = false) {
         self.fileURL = fileURL
         self.readOnly = readOnly
-        // 脚本要跑 1~3 秒,先把上次的结果摆出来,别让人对着空面板等。
-        payload = (try? Data(contentsOf: fileURL))
-            .flatMap { try? JSONDecoder().decode(QuotaDetailPayload.self, from: $0) }
+        if readOnly {
+            payload = Self.readCached(fileURL)
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let cached = Self.readCached(fileURL) else { return }
+                DispatchQueue.main.async {
+                    if self.payload == nil { self.payload = cached }
+                }
+            }
+        }
+    }
+
+    private static func readCached(_ url: URL) -> QuotaDetailPayload? {
+        (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(QuotaDetailPayload.self, from: $0) }
     }
 
     func load(force: Bool = false) {
@@ -133,7 +209,7 @@ final class QuotaDetailRepository: ObservableObject {
 
         DispatchQueue.global(qos: .utility).async {
             let result = DataLoader.runScriptRaw(args: ["--quota-detail"], timeout: 30)
-            let data = Data(result.stdout.utf8)
+            let data = result.stdoutData
             let decoded = result.exitCode == 0 && !result.timedOut
                 ? try? JSONDecoder().decode(QuotaDetailPayload.self, from: data)
                 : nil

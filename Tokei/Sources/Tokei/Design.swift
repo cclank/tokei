@@ -80,6 +80,7 @@ enum Theme {
     static let minimax = Color(red: 0.91, green: 0.25, blue: 0.40)  // MiniMax 玫红
 
     static let panelWidth: CGFloat = 322
+    static let cardPadding: CGFloat = 13
     static let cardRadius: CGFloat = 16
     static let outerPad: CGFloat = 15
 
@@ -108,7 +109,7 @@ struct Card<Content: View>: View {
     var body: some View {
         content()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(13)
+            .padding(Theme.cardPadding)
             .background(
                 RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                     .fill(Color.black.opacity(0.26))
@@ -135,59 +136,6 @@ struct Card<Content: View>: View {
             .scaleEffect(hover ? 1.012 : 1)
             .onHover { if liftsOnHover { hover = $0 } }
             .animation(.easeOut(duration: 0.18), value: hover)
-    }
-}
-
-struct EqualHeightGrid: Layout {
-    var columns = 2
-    var hSpacing: CGFloat = 13
-    var vSpacing: CGFloat = 13
-
-    struct Cache {
-        var columnWidth: CGFloat? = nil
-        var rowHeights: [CGFloat] = []
-    }
-
-    // SwiftUI recreates the cache when the layout or its subviews change.
-    func makeCache(subviews: Subviews) -> Cache { Cache() }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
-        let width = proposal.width ?? 600
-        let colW = colWidth(in: width)
-        let heights = measureRows(at: colW, subviews: subviews)
-        cache = Cache(columnWidth: colW, rowHeights: heights)
-        guard !heights.isEmpty else { return .zero }
-        let height = heights.reduce(0, +) + CGFloat(heights.count - 1) * vSpacing
-        return CGSize(width: width, height: height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
-        let colW = colWidth(in: bounds.width)
-        let heights = cache.columnWidth == colW ? cache.rowHeights : measureRows(at: colW, subviews: subviews)
-        var y = bounds.minY
-        for (rowIndex, rh) in heights.enumerated() {
-            let row = rowIndex * columns
-            for i in row..<min(row + columns, subviews.count) {
-                let x = bounds.minX + CGFloat(i - row) * (colW + hSpacing)
-                subviews[i].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
-                                  proposal: .init(width: colW, height: rh))
-            }
-            y += rh + vSpacing
-        }
-    }
-
-    private func colWidth(in total: CGFloat) -> CGFloat {
-        (total - hSpacing * CGFloat(columns - 1)) / CGFloat(columns)
-    }
-
-    private func measureRows(at columnWidth: CGFloat, subviews: Subviews) -> [CGFloat] {
-        stride(from: 0, to: subviews.count, by: columns).map { row in
-            var height: CGFloat = 0
-            for index in row..<min(row + columns, subviews.count) {
-                height = max(height, subviews[index].sizeThatFits(.init(width: columnWidth, height: nil)).height)
-            }
-            return height
-        }
     }
 }
 

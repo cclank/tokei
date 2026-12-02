@@ -9,6 +9,14 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String) thr
     if !condition() { throw TestFailure.assertion(message) }
 }
 
+private extension QuotaDetailPayload {
+    mutating func updateCycles(_ change: (inout [QuotaCycle]) -> Void) {
+        var updated = cycles
+        change(&updated)
+        self = QuotaDetailPayload(daily: daily, cycles: updated, devices: devices, missing: missing, now: now)
+    }
+}
+
 /// main.swift 有顶层语句，无法 -parse-as-library 编入；这里只补 MenuBarStyle 用到的颜色常量。
 final class AppDelegate {
     static let claudeColor = NSColor(red: 0.92, green: 0.52, blue: 0.40, alpha: 1)
@@ -18,7 +26,7 @@ final class AppDelegate {
 }
 
 enum DataLoader {
-    static func runScriptRaw(args: [String], timeout: Double) -> (stdout: String, exitCode: Int32, timedOut: Bool) {
+    static func runScriptRaw(args: [String], timeout: Double) -> (stdoutData: Data, exitCode: Int32, timedOut: Bool) {
         fatalError("Menu bar model checks must never invoke the collector")
     }
 }
@@ -88,16 +96,18 @@ struct MenuBarQuotaSourceCheck {
         try expect(current(detail).tokens == 300 && current(detail, all: true).tokens == 1000, "cycle respects local/all-device scope")
         try expect(current(nil).value == "—" && !current(nil).accessibilitySummary.contains("已重置"), "missing cycles never masquerade as zero or quota reset")
         try expect(current(detail, at: 2000).tokens == nil, "expired cycle cannot leak into a new period")
-        detail.cycles[0].end = 2120
+        detail.updateCycles { $0[0].end = 2120 }
         try expect(current(detail).tokens == 300, "120-second reset jitter accepted")
-        detail.cycles[0].end = 2121
+        detail.updateCycles { $0[0].end = 2121 }
         try expect(current(detail).tokens == nil, "different reset rejected")
-        detail.cycles[0].end = 2000
-        detail.cycles[0].approx = true
+        detail.updateCycles {
+            $0[0].end = 2000
+            $0[0].approx = true
+        }
         try expect(current(detail).value == "≈300", "approximate period counts are labeled")
-        detail.cycles[0].devices = ["peer": 1000]
+        detail.updateCycles { $0[0].devices = ["peer": 1000] }
         try expect(current(detail).tokens == 0, "zero local usage remains zero")
-        detail.cycles[0].devices = [:]
+        detail.updateCycles { $0[0].devices = [:] }
         try expect(current(detail).tokens == nil, "legacy unknown scope cannot use all-device count")
 
         usage.antigravity = try JSONDecoder().decode(ProviderQuotaStat.self, from: Data(#"{"windows":[{"id":"antigravity-gemini-weekly","reset":2000},{"id":"antigravity-3p-weekly","reset":2500},{"id":"antigravity-gemini-5h","reset":1100}]}"#.utf8))
@@ -105,7 +115,7 @@ struct MenuBarQuotaSourceCheck {
         var agDetail = try JSONDecoder().decode(QuotaDetailPayload.self, from: Data(ag.utf8))
         let agMetric = MenuBarTokenSource.antigravity.metric(in: usage, period: .cycle, detail: agDetail, allDevices: true, at: 1000)
         try expect(agMetric.tokens == 300 && agMetric.approximate, "Antigravity sums weekly pools once, never the 5h window")
-        agDetail.cycles.remove(at: 1)
+        agDetail.updateCycles { $0.remove(at: 1) }
         try expect(MenuBarTokenSource.antigravity.metric(in: usage, period: .cycle, detail: agDetail, allDevices: false, at: 1000).tokens == nil,
                    "missing Antigravity pool cannot silently undercount the tool")
     }

@@ -1,4 +1,6 @@
+import json
 import unittest
+from unittest import mock
 
 from test_codex_limits import USAGE
 
@@ -9,6 +11,59 @@ class ProjectSourceRegistryTests(unittest.TestCase):
     项目足迹页与 Wrapped 的每日项目必须来自同一个流——历史上两边各写各的，
     结果 pi 只出现在项目足迹、WorkBuddy 的回顾页项目名还是会话时间戳目录。
     """
+
+    def test_local_ports_match_the_deepest_project_at_a_directory_boundary(self):
+        projects = {"/home", "/home/me", "/home/me/web", "/home/me/web/app", "/home/me/we"}
+        ports = "p1\nn*:8000\np2\nn*:8001\np3\nn*:8000\np4\nn*:8002\np5\nn*:9000"
+        paths = ("p1\nn/home/me/web/app/src\np2\nn/home/me/web\np3\nn/home/me/web/app"
+                 "\np4\nn/home/me/web-other\np5\nn/home/me")
+        with mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+             mock.patch.object(USAGE.os.path, "expanduser", return_value="/home/me"), \
+             mock.patch("subprocess.check_output", side_effect=[ports, paths]) as lsof:
+            self.assertEqual(USAGE._detect_local_servers(projects), {
+                "/home/me/web/app": {8000}, "/home/me/web": {8001}, "/home": {8002},
+            })
+            self.assertEqual(lsof.call_count, 2)
+            self.assertEqual(USAGE._detect_local_servers({"/home/me"}), {})
+            self.assertEqual(USAGE._detect_local_servers(set()), {})
+            self.assertEqual(lsof.call_count, 2)
+
+    def test_project_rows_are_flushed_before_port_discovery(self):
+        hit = {"path": "/项目", "tokens": 4, "cost": 0.5, "cost_cny": 0, "models": {},
+               "tool": "codex", "day": "2026-01-01", "session": "a"}
+        with mock.patch.object(USAGE, "_scan_usage", return_value={}), \
+             mock.patch.object(USAGE, "_project_contributions", return_value=[hit]), \
+             mock.patch("builtins.print") as output:
+            def discover(paths):
+                self.assertEqual(list(paths), [hit["path"]])
+                self.assertEqual(output.call_count, 1)
+                self.assertEqual(output.call_args.kwargs, {"flush": True})
+                return {hit["path"]: {8010, 8000}}
+            with mock.patch.object(USAGE, "_detect_local_servers", side_effect=discover):
+                USAGE.projects(stream_ports=True)
+            rows, ports = [json.loads(call.args[0]) for call in output.call_args_list]
+            self.assertNotIn("ports", rows[0])
+            rows[0]["ports"] = ports[hit["path"]]
+            with mock.patch.object(USAGE, "_detect_local_servers", return_value={hit["path"]: {8010, 8000}}):
+                USAGE.projects()
+            self.assertEqual(json.loads(output.call_args.args[0]), rows)
+
+    def test_only_automatic_loads_can_reuse_a_recent_project_scan(self):
+        for prefer, view, scans in ((True, {}, 0), (True, None, 1), (False, None, 1)):
+            with self.subTest(prefer=prefer, scans=scans), mock.patch.object(
+                USAGE, "_read_scan_view", return_value=view
+            ) as read, mock.patch.object(USAGE, "_scan_usage", return_value={}) as scan, mock.patch("builtins.print") as output:
+                USAGE.projects(prefer_cache=prefer)
+                if scans:
+                    scan.assert_called_once_with(local_only=True, project_cache_only=True)
+                else:
+                    scan.assert_not_called()
+                if prefer:
+                    self.assertIn("deepseek_harness", read.call_args.args[0])
+                    self.assertEqual(read.call_args.kwargs, {"max_age": 60, "day_summaries": True})
+                else:
+                    read.assert_not_called()
+                output.assert_called_once_with("[]")
 
     def test_both_dimensions_read_the_same_source(self):
         source = USAGE.projects.__doc__ or ""
@@ -85,7 +140,8 @@ class ProjectAggregationTests(unittest.TestCase):
                 self.assertTrue(name.endswith(f"({hit['label']})"), name)
 
     def test_wrapped_day_names_use_the_same_projects(self):
-        names = USAGE._project_day_names(self._cache())
+        with mock.patch.object(USAGE, "nice_model", side_effect=AssertionError("unexpected model formatting")):
+            names = USAGE._project_day_names(self._cache())
         self.assertEqual(names.get("2026-09-20"), {"alpha"})
         self.assertEqual(names.get("2026-09-21"), {"alpha", "beta"})
 

@@ -287,13 +287,17 @@ final class SyncManager {
         return setConfigValue(enabled, forKey: "\(provider)_quota_enabled")
     }
 
-    static func providerSetting(_ key: String) -> String? {
-        guard providerSettingKeys.contains(key),
-              let data = try? Data(contentsOf: configPath),
-              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let value = dictionary[key] as? String else { return nil }
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+    static func providerSettings() -> [String: String] {
+        guard let data = try? Data(contentsOf: configPath),
+              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var settings: [String: String] = [:]
+        for key in providerSettingKeys {
+            if let value = dictionary[key] as? String {
+                let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { settings[key] = cleaned }
+            }
+        }
+        return settings
     }
 
     @discardableResult
@@ -1267,7 +1271,7 @@ final class SyncManager {
         }
     }
 
-    func synchronize(snapshotCommand: SyncCommand,
+    func synchronize(makeSnapshotCommand: @escaping (String, String) -> SyncCommand,
                      completion: @escaping (GitSyncResult) -> Void) {
         guard let cfg = config else {
             completion(GitSyncResult(code: .invalidConfiguration, output: L("同步配置不可用")))
@@ -1279,19 +1283,23 @@ final class SyncManager {
         }
         let dir = Self.resolvedSyncDir(cfg)
         let gitDirectory = (dir as NSString).appendingPathComponent(".git")
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            completion(GitSyncResult(
-                code: .invalidRepository,
-                output: L("同步目录不是普通 Git 仓库：%@", dir)
-            ))
-            return
-        }
-        let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
-        let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
-        let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
         DispatchQueue.global(qos: .utility).async {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                DispatchQueue.main.async {
+                    completion(GitSyncResult(
+                        code: .invalidRepository,
+                        output: L("同步目录不是普通 Git 仓库：%@", dir)
+                    ))
+                }
+                return
+            }
+            // Preparing the snapshot can enumerate the Claude desktop quota cache.
+            let snapshotCommand = makeSnapshotCommand(deviceID, dir)
+            let lockPath = (gitDirectory as NSString).appendingPathComponent("tokei-sync.lock")
+            let script = Self.transactionScript(snapshotCommand: snapshotCommand, deviceID: deviceID)
+            let transactionTimeout = String(Int(max(1, min(snapshotCommand.transactionTimeout, 3600))))
             let proc = Process()
             let outputPipe = Pipe()
             if let supervisorExecutable = snapshotCommand.supervisorExecutable {

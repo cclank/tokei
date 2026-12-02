@@ -30,14 +30,23 @@ export interface PerfStat extends PerfModelStat {
   models?: Record<string, PerfModelStat> | null;
 }
 
+const perfModelsByKey = new WeakMap<Record<string, PerfModelStat>, Map<string, PerfModelStat>>();
+
 /** 按模型行的显示名找这一行的速度；对不上时只比字母和数字（GLM-5.3 / glm 5.3）。 */
 export function modelPerf(perf: PerfStat | null | undefined, name: string): PerfModelStat | undefined {
   const models = perf?.models;
   if (!models) return undefined;
   if (models[name]) return models[name];
-  const key = matchKey(name);
-  const hit = Object.entries(models).find(([k]) => matchKey(k) === key);
-  return hit?.[1];
+  let index = perfModelsByKey.get(models);
+  if (!index) {
+    index = new Map();
+    for (const [label, value] of Object.entries(models)) {
+      const key = matchKey(label);
+      if (!index.has(key)) index.set(key, value);
+    }
+    perfModelsByKey.set(models, index);
+  }
+  return index.get(matchKey(name));
 }
 
 export function matchKey(name: string): string {

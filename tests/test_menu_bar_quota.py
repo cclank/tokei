@@ -34,6 +34,7 @@ class MenuBarQuotaSourceTests(unittest.TestCase):
                     str(TOKEI_SRC / "Design.swift"),
                     str(TOKEI_SRC / "PanelTypography.swift"),
                     str(TOKEI_SRC / "SubscriptionQuotaState.swift"),
+                    str(TOKEI_SRC / "QuotaDailyCharts.swift"),
                     str(TOKEI_SRC / "QuotaDetail.swift"),
                     str(TOKEI_SRC / "MenuBarTokens.swift"),
                     str(TOKEI_SRC / "MenuBarStyle.swift"),

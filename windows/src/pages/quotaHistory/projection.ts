@@ -1,6 +1,6 @@
 // 额度曲线的数据加工：对应 Mac 版 QuotaHistoryProjection.swift（已提交的版本）。
 // 时间一律用 Unix 秒。
-import type { QuotaHistoryPoint, QuotaModelActivity } from "../../lib/quotaHistory";
+import { firstAtOrAfter, type QuotaHistoryPoint, type QuotaModelActivity } from "../../lib/quotaHistory";
 
 export type QuotaHistoryTool = "Claude Code" | "Codex" | "Antigravity";
 
@@ -108,6 +108,22 @@ function windowValue(window: string, point: QuotaHistoryPoint, tool: QuotaHistor
     return undefined;
   }
   return window === WINDOW_CODEX_WEEK ? point.codexWeekRemaining : undefined;
+}
+
+// A published snapshot is sorted and immutable. Retain one plotted range across page visits.
+const lastCurve = new WeakMap<QuotaHistoryPoint[], {
+  first: number; tool: QuotaHistoryTool; window?: string; projection: QuotaHistoryProjection;
+}>();
+
+export function recentQuotaProjection(points: QuotaHistoryPoint[], since: number, tool: QuotaHistoryTool, window?: string) {
+  const first = firstAtOrAfter(points, since);
+  const cached = lastCurve.get(points);
+  if (cached && cached.first === first && cached.tool === tool && cached.window === window) {
+    return cached.projection;
+  }
+  const projection = projectQuotaHistory(points.slice(first), tool, window);
+  lastCurve.set(points, { first, tool, window, projection });
+  return projection;
 }
 
 /** 平台期压缩：保留每次数值变化的前后两点和首尾两点，阶梯线画出来完全一样，点数少很多。 */
@@ -265,10 +281,14 @@ export function dailyConsumption(
   }
   const windows = windowNames(tool);
   const days = new Map<string, Map<number, Day>>();
-  const previous = new Map<string, { value: number; timestamp: number }>();
+  const previous = new Map<string, { value: number; timestamp: number; day: number }>();
   const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
+  let today = -Infinity, tomorrow = -Infinity;
   for (const point of sorted) {
-    const today = localDayStart(point.timestamp);
+    if (point.timestamp >= tomorrow) {
+      today = localDayStart(point.timestamp);
+      tomorrow = nextDayStart(today);
+    }
     for (const window of windows) {
       const remaining = windowValue(window, point, tool);
       if (remaining === undefined) continue;
@@ -288,7 +308,7 @@ export function dailyConsumption(
       if (prior) {
         if (remaining < prior.value) {
           day.consumed += prior.value - remaining;
-          const priorDay = localDayStart(prior.timestamp);
+          const priorDay = prior.day;
           if (priorDay !== today) {
             // 这次下降跨过了零点：离当天开头太远，可能有一部分属于前一天
             if (point.timestamp - today > edgeTolerance) day.uncertain = true;
@@ -301,7 +321,7 @@ export function dailyConsumption(
           day.refills += 1;
         }
       }
-      previous.set(window, { value: remaining, timestamp: point.timestamp });
+      previous.set(window, { value: remaining, timestamp: point.timestamp, day: today });
     }
   }
 

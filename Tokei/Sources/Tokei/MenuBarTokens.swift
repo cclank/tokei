@@ -100,11 +100,8 @@ enum MenuBarTokenSource: String, CaseIterable, Identifiable {
             var result: [QuotaCycle] = []
             var seen = Set<String>()
             for window in windows where seen.insert(window.id).inserted {
-                guard let reset = window.reset, reset > now,
-                      let cycle = detail.cycles.first(where: {
-                          $0.tool == "antigravity" && $0.window_id == window.id && $0.current &&
-                          $0.start <= now && $0.end > now && abs(Double($0.end) - Double(reset)) <= 120
-                      }) else { return nil }
+                guard let cycle = detail.currentCycle(for: "antigravity", endingAt: window.reset,
+                                                      window: window.id, at: now) else { return nil }
                 result.append(cycle)
             }
             return result

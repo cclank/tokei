@@ -2,14 +2,164 @@ import SwiftUI
 import AppKit
 import TokeiUpdateSecurity
 
+final class AntigravityRefreshState: ObservableObject {
+    @Published var quota: ProviderQuotaStat?
+
+    func markStale() {
+        guard var last = quota, !last.stale else { return }
+        last.stale = true
+        last.accounts = last.accounts?.map { account in
+            var cached = account
+            cached.stale = true
+            return cached
+        }
+        quota = last
+    }
+}
+
+private struct AntigravityRefreshView<Content: View>: View {
+    @ObservedObject var state: AntigravityRefreshState
+    @ViewBuilder var content: (ProviderQuotaStat?) -> Content
+
+    var body: some View { content(state.quota) }
+}
+
+/// 额度行下面的「从上次重置到现在花了多少」。数据来自额度曲线页同一份周期统计，
+/// 已合并所有设备；周期已经翻篇（还没刷到新周期）时不显示，免得算上旧周期的钱。
+private struct CycleSpendRow: View {
+    let tool: String
+    let reset: Int?
+    @ObservedObject private var cycleDetail = QuotaDetailRepository.shared
+
+    var body: some View {
+        if let cycle = cycleDetail.payload?.currentCycle(for: tool, endingAt: reset),
+           let cost = cycle.costLabel {
+            HStack(spacing: 5) {
+                Text(L("本周期已花"))
+                    .font(.system(size: Theme.fontSize(11)))
+                    .foregroundStyle(Theme.tSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                Text(L("自 %@", Fmt.day(cycle.start)))
+                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                    .foregroundStyle(Theme.tTertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                // 金额和 token 数不许折行，窄的时候让「自 xx-xx」去截断
+                Text("≈ \(cost)")
+                    .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.tPrimary)
+                    .fixedSize()
+                Text("· \(cycle.approx ? "≈" : "")\(Fmt.human(cycle.tokens))")
+                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize()
+            }
+            .help(Fmt.reset(cycle.start) + " → " + L("上次额度重置到现在，所有设备合计，按 API 价折算"))
+        }
+    }
+}
+
+private struct ObservedControls<Model: ObservableObject, Content: View>: View {
+    @ObservedObject var model: Model
+    @ViewBuilder var content: (Model) -> Content
+
+    var body: some View { content(model) }
+}
+
+private struct UpdatePill: View {
+    let visible: Bool
+    @ObservedObject private var updater = Updater.shared
+    @State private var updateSpin = false
+
+    private var updateRing: some View {
+        Circle()
+            .strokeBorder(
+                AngularGradient(colors: [.cyan, .blue, .purple, .cyan],
+                               center: .center),
+                lineWidth: 2
+            )
+            .frame(width: 26, height: 26)
+    }
+
+    @ViewBuilder
+    var body: some View {
+        switch updater.state {
+        case .available(let tag, _, _):
+            Button { updater.performUpdate() } label: {
+                ZStack {
+                    // 面板关着时退化成静态圆环。这棵视图树永不释放,
+                    // repeatForever 会一直驱动 CoreAnimation 显示周期空烧 CPU。
+                    if visible {
+                        updateRing
+                            .rotationEffect(.degrees(updateSpin ? 360 : 0))
+                            .onAppear {
+                                withAnimation(.linear(duration: 2.5).repeatForever(autoreverses: false)) {
+                                    updateSpin = true
+                                }
+                            }
+                            .onDisappear { updateSpin = false }
+                    } else {
+                        updateRing
+                    }
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: Theme.fontSize(10), weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .buttonStyle(.plain)
+            .tip(L("升级 %@", tag))
+        case .downloading(let p):
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.1), lineWidth: 2)
+                    .frame(width: 26, height: 26)
+                Circle()
+                    .trim(from: 0, to: p)
+                    .stroke(Color.cyan, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .frame(width: 26, height: 26)
+                    .rotationEffect(.degrees(-90))
+                Text("\(Int(p * 100))")
+                    .font(.system(size: Theme.fontSize(7), weight: .bold, design: .monospaced))
+                    .foregroundStyle(Theme.tSecondary)
+            }
+        case .installing:
+            ZStack {
+                Circle()
+                    .strokeBorder(
+                        AngularGradient(colors: [.clear, Theme.claude], center: .center),
+                        lineWidth: 2
+                    )
+                    .frame(width: 26, height: 26)
+                    .rotationEffect(.degrees(updateSpin ? 360 : 0))
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: Theme.fontSize(9), weight: .bold))
+                    .foregroundStyle(Theme.claude)
+            }
+        case .failed:
+            Button { updater.checkForUpdate(userInitiated: true) } label: {
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: Theme.fontSize(11), weight: .medium))
+                    .foregroundStyle(.red)
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .tip(L("重试"))
+        default:
+            EmptyView()
+        }
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var store: Store
-    @ObservedObject var layout: PanelLayoutContext = PanelLayoutContext()
-    @ObservedObject private var cycleDetail = QuotaDetailRepository.shared
-    var scrollable = true
-    /// 一次性量尺寸的 probe 从哪个页签画起；平时的面板总是从「今日」开始。
-    static var initialRange: RangeKey = .today
-    @State private var sel: RangeKey = PanelView.initialRange
+    @ObservedObject var layout: PanelLayoutContext
+    let scrollable: Bool
+    private let measuring: Bool
+    private let gridMeasurementCeiling: CGFloat?
+    private let cardPrefixProbe: CardGridPrefixProbe?
+    private let measuringSettingsColumn: SettingsColumn?
+    @State private var sel: RangeKey
     @State private var claudeModelsOpen = false
     @State private var codexModelsOpen = false
     @State private var codexReserveModelsOpen = false
@@ -39,14 +189,29 @@ struct PanelView: View {
     @State private var miniMaxModelsOpen = false
     @State private var openClawModelsOpen = false
     @State private var expandedModels: Set<String> = []
-    /// 新建的面板从哪一页开始。打开前量尺寸时按面板当前停留的页面临时设置（issue #105），
-    /// 离屏截图检查各页面也用它（Tokei --shot out.png --mode settings）；平时恒为卡片页。
+    /// 离屏截图指定的起始页面，平时为卡片页。
     static var initialMode: PanelMode = .cards
     /// 离屏截图（--expand-models）时把按模型列表全部展开，方便检查明细行。
     static var expandModelsForShot = false
-    @State private var mode: PanelMode = PanelView.initialMode
-    @State private var trailProjects: [TrailProject]?
+    @State private var mode: PanelMode
+    @StateObject private var projectTrail = ProjectTrailStore()
     enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
+
+    init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
+         measuring range: RangeKey? = nil, mode: PanelMode? = nil,
+         gridMeasurementCeiling: CGFloat? = nil, cardPrefixProbe: CardGridPrefixProbe? = nil,
+         settingsColumn: SettingsColumn? = nil) {
+        self.store = store
+        self.layout = layout
+        self.scrollable = scrollable
+        measuring = range != nil
+        self.cardPrefixProbe = range == nil ? nil : cardPrefixProbe
+        self.gridMeasurementCeiling = range == nil ? nil : gridMeasurementCeiling
+        measuringSettingsColumn = range == nil ? nil : settingsColumn
+        _sel = State(initialValue: range ?? .today)
+        _mode = State(initialValue: mode ?? Self.initialMode)
+    }
+
     private enum ToolCardPresentation: Equatable {
         case standard
         case compactStatus
@@ -177,7 +342,7 @@ struct PanelView: View {
     }
 
     private var projectPanelHeight: CGFloat {
-        let visibleRows = min(trailProjects?.count ?? 5, 7)
+        let visibleRows = min(projectTrail.index?.count ?? 5, 7)
         return min(maxPanelHeight, min(720, max(360, 150 + CGFloat(visibleRows) * 84)))
     }
 
@@ -248,7 +413,7 @@ struct PanelView: View {
                             Color.black
                         }
                     }
-            } else {
+            } else if !measuring {
                 Theme.bg.background(VisualEffect())
             }
         }
@@ -262,7 +427,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 13) {
             header
             ScrollView(.vertical, showsIndicators: true) {
-                ProjectTrailView(cached: $trailProjects)
+                ProjectTrailView(store: projectTrail, measuring: measuring)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             footer
@@ -274,33 +439,17 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 13) {
             header
             if mode == .quotaHistory {
-                QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail)
+                QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail, measuring: measuring)
             } else if mode == .dashboard {
-                DashboardView(store: store)
+                DashboardView(store: store, measuring: measuring)
             } else if mode == .projects {
-                ProjectTrailView(cached: $trailProjects)
+                ProjectTrailView(store: projectTrail, measuring: measuring)
             } else if mode == .settings {
                 settingsContent
-            } else if let u = store.usage {
-                let cards = toolCards(for: u)
-                SegmentedTabs(sel: $sel)
-                toolCardsLayout(cards.filter { $0.visible && $0.active }, usage: u)
-                inactiveToolsLine(cards)
             } else {
-                HStack(spacing: 8) {
-                    Spacer()
-                    if let error = store.loadError {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(Theme.claude)
-                        Text(error)
-                            .font(.system(size: Theme.fontSize(12), weight: .medium))
-                            .foregroundStyle(Theme.tSecondary)
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                    Spacer()
+                AntigravityRefreshView(state: store.antigravityUpdates) { quota in
+                    usageCards(preview: quota)
                 }
-                .frame(height: 90)
             }
             // 内容比面板短时由上面撑满画布，空出来的高度都给这个 Spacer，页脚贴到底边；
             // 内容长时它高度为 0，页脚照旧跟在内容末尾。量尺寸时不撑，不影响自然高度。
@@ -356,7 +505,7 @@ struct PanelView: View {
             }
             .buttonStyle(.plain)
             .tip(L("主页"))
-            updatePill
+            UpdatePill(visible: store.popoverVisible)
             if store.syncFailStreak >= 3 {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: Theme.fontSize(11)))
@@ -433,6 +582,45 @@ struct PanelView: View {
         .tip(L("数据范围"))
     }
 
+    private func displayUsage(with preview: ProviderQuotaStat?) -> Usage? {
+        guard let preview, var snapshot = store.usage else { return store.usage }
+        snapshot.antigravity = preview
+        return snapshot
+    }
+
+    @ViewBuilder
+    private func usageCards(preview quota: ProviderQuotaStat?) -> some View {
+        if let u = displayUsage(with: quota) {
+            let cards = toolCards(for: u)
+            SegmentedTabs(sel: $sel)
+            toolCardsLayout(cards.filter { $0.visible && $0.active }, usage: u)
+            inactiveToolsLine(cards)
+        } else {
+            if showGemini, let quota {
+                Card(tint: Theme.gemini, liftsOnHover: false) {
+                    VStack(alignment: .leading, spacing: 11) {
+                        cardHead("Gemini / Antigravity", tint: Theme.gemini, toolID: "gemini")
+                        geminiQuotaAccounts(quota)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                if let error = store.loadError {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.claude)
+                    Text(error)
+                        .font(.system(size: Theme.fontSize(12), weight: .medium))
+                        .foregroundStyle(Theme.tSecondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Spacer()
+            }
+            .frame(height: 90)
+        }
+    }
+
     private func toolCards(for u: Usage) -> [ToolCardItem] {
         let cr = u.claude.ranges.get(sel), xr = u.codex.ranges.get(sel)
         let geminiRange = u.gemini.ranges.get(sel)
@@ -483,9 +671,9 @@ struct PanelView: View {
                              (u.codex.reset_cards?.count ?? 0) > 0,
                          tint: Theme.codex, content: AnyView(codexBlock(u.codex, xr))),
             ToolCardItem(id: "gemini", name: "Gemini", visible: showGemini,
-                         active: geminiRange.hasUsage,
+                         active: geminiRange.hasUsage || u.antigravity.available || u.antigravity.status != nil,
                          tint: Theme.gemini,
-                         content: AnyView(geminiBlock(geminiRange, quota: u.antigravity))),
+                         content: AnyView(geminiBlock(geminiRange, profiles: u.gemini.profiles ?? [], quota: u.antigravity))),
             ToolCardItem(id: "cursor", name: "Cursor", visible: showCursor,
                          active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0,
                          tint: Theme.cursor,
@@ -629,11 +817,10 @@ struct PanelView: View {
             UsageCardOrdering.tokens(for: $0.id, usage: usage, range: sel)
         }
         if useWide {
-            EqualHeightGrid(columns: ordered.count == 1 ? 1 : 2) {
-                ForEach(ordered) { item in
+            EqualHeightGrid(columns: ordered.count == 1 ? 1 : 2, measurementCeiling: gridMeasurementCeiling)
+                .cards(ordered, id: \.id, padding: Theme.cardPadding, probe: cardPrefixProbe) { item in
                     toolCard(item)
                 }
-            }
         } else {
             VStack(spacing: 13) {
                 ForEach(ordered) { item in
@@ -674,17 +861,17 @@ struct PanelView: View {
                     .init("bolt.fill", L("缓存读"), Fmt.human(r.cr)),
                     .init("square.stack.3d.up.fill", L("缓存写"), Fmt.human(r.cw)),
                 ] + perfMetrics(r.perf), tint: Theme.claude)
-                let claudeRows = r.models.filter { $0.name != "合成" }.map { m in // l10n-ignore
-                    let denom = m.cr + m.cw + m.in
-                    let hit = denom > 0 ? Double(m.cr) / Double(denom) * 100 : 0
-                    return ModelRow(name: m.name, pin: m.pin, pout: m.pout, pcr: m.pcr ?? 0,
-                                   cost: m.cost, total: m.total, hit: hit,
-                                   tokIn: m.in, tokOut: m.out, tokCR: m.cr, tokCW: m.cw,
-                                   perf: r.perf?.model(named: m.name),
-                                   webSearches: m.web_searches ?? 0, webFetches: m.web_fetches ?? 0)
-                }
-                if !claudeRows.isEmpty {
-                    modelDisclosure(claudeRows, open: $claudeModelsOpen, tint: Theme.claude)
+                let models = r.models.filter { $0.name != "合成" } // l10n-ignore
+                if !models.isEmpty {
+                    modelDisclosure(models, open: $claudeModelsOpen, tint: Theme.claude) { m in
+                        let denom = m.cr + m.cw + m.in
+                        let hit = denom > 0 ? Double(m.cr) / Double(denom) * 100 : 0
+                        return ModelRow(name: m.name, pin: m.pin, pout: m.pout, pcr: m.pcr ?? 0,
+                                       cost: m.cost, total: m.total, hit: hit,
+                                       tokIn: m.in, tokOut: m.out, tokCR: m.cr, tokCW: m.cw,
+                                       perf: r.perf?.model(named: m.name),
+                                       webSearches: m.web_searches ?? 0, webFetches: m.web_fetches ?? 0)
+                    }
                 }
             } else if quotaState != .unavailable {
                 usageEmptyHint(recent: recentUsageHint { key in
@@ -702,7 +889,7 @@ struct PanelView: View {
                 if let q7 = c.q7 {
                     quotaRow(title: L("周 · 全部剩余"), pct: 100 - q7, reset: c.q7_reset,
                              tint: Theme.claude, stale: c.q7_stale == true, dimWhenStale: false)
-                    cycleSpendRow("claude", reset: c.q7_reset)
+                    CycleSpendRow(tool: "claude", reset: c.q7_reset)
                 }
                 if let qf = c.qf {
                     quotaRow(title: L("周 · Fable 剩余"), pct: 100 - qf, reset: c.qf_reset,
@@ -763,7 +950,7 @@ struct PanelView: View {
             if let pw = x.pw {
                 quotaRow(title: L("周剩余"), pct: 100 - pw, reset: x.rw,
                          tint: Theme.codex, stale: x.pw_stale == true)
-                cycleSpendRow("codex", reset: x.rw)
+                CycleSpendRow(tool: "codex", reset: x.rw)
             }
             // Reserve 常驻:额度行跟 5h/周排在一起;按模型紧跟额度行,不跟重置卡/plan隔开。
             if let q = x.reserveQuota, let pct = q.usedPercent {
@@ -960,13 +1147,14 @@ struct PanelView: View {
     @ViewBuilder
     func geminiBlock(
         _ r: GeminiRange,
+        profiles: [GeminiProfileUsage],
         quota: ProviderQuotaStat
     ) -> some View {
         let usageLabel = sel.label
         VStack(alignment: .leading, spacing: 11) {
+            cardHead("Gemini / Antigravity", tint: Theme.gemini, sessions: r.sessions,
+                     toolID: "gemini")
             if r.hasUsage {
-                cardHead("Gemini / Antigravity", tint: Theme.gemini, sessions: r.sessions,
-                         toolID: "gemini")
                 CostHeadline(value: Fmt.human(r.totalTokens), caption: L("%@ 总量", usageLabel), tint: Theme.gemini)
                 metricGrid([.init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost))],
                     hit: r.hit, extra: {
@@ -979,7 +1167,8 @@ struct PanelView: View {
                     return items + perfMetrics(r.perf)
                 }(), tint: Theme.gemini)
                 if !r.models.isEmpty {
-                    let geminiRows = r.models.map { m in
+                    modelDisclosure(r.models, open: $geminiModelsOpen, tint: Theme.gemini,
+                                    periodLabel: usageLabel) { m in
                         let total = m.in + m.out + m.cached + m.thoughts
                         let denom = m.cached + m.in
                         let hit = denom > 0 ? Double(m.cached) / Double(denom) * 100 : 0
@@ -988,13 +1177,25 @@ struct PanelView: View {
                                         tokIn: m.in, tokOut: m.out, tokCR: m.cached, tokReason: m.thoughts,
                                         perf: r.perf?.model(named: m.name))
                     }
-                    modelDisclosure(geminiRows, open: $geminiModelsOpen, tint: Theme.gemini,
-                                    periodLabel: usageLabel)
                 }
-                if quota.available {
-                    thinDivider
-                    providerQuotaContent(quota, tint: Theme.gemini)
+            }
+            ForEach(profiles, id: \.label) { profile in
+                if let tokens = profile.tokens[sel.rawValue], tokens > 0 {
+                    LabeledContent(profile.label ?? L("未归属"), value: "\(Fmt.human(tokens)) Token")
+                        .font(.system(size: Theme.fontSize(10)))
                 }
+            }
+            geminiQuotaAccounts(quota)
+        }
+    }
+
+    private func geminiQuotaAccounts(_ quota: ProviderQuotaStat) -> some View {
+        ForEach(quota.accounts ?? [quota], id: \.account_id) { account in
+            if account.available {
+                thinDivider
+                providerQuotaContent(account, tint: Theme.gemini)
+            } else if account.status == "unavailable" {
+                Text(L("暂时无法读取")).foregroundStyle(Theme.tTertiary)
             }
         }
     }
@@ -1551,7 +1752,7 @@ struct PanelView: View {
                 // 总剩余：同一周额度池。分产品 usagePercent 是该产品在池内的占用占比，不是独立额度剩余。
                 quotaRow(title: title, pct: 100 - pct, reset: g.reset,
                          tint: Theme.grok, stale: g.stale == true)
-                cycleSpendRow("grok", reset: g.reset)
+                CycleSpendRow(tool: "grok", reset: g.reset)
                 // 周期结束后，分产品占比说的是上一个周期，不再列出
                 ForEach(periodEnded ? [] : g.products.filter { $0.pct != nil }) { product in
                     if let used = product.pct {
@@ -2546,11 +2747,12 @@ struct PanelView: View {
     }
 
     @ViewBuilder
-    func modelDisclosure(
-        _ models: [ModelRow],
+    func modelDisclosure<Model: Identifiable>(
+        _ models: [Model],
         open: Binding<Bool>,
         tint: Color,
-        periodLabel: String? = nil
+        periodLabel: String? = nil,
+        row: @escaping (Model) -> ModelRow
     ) -> some View {
         Button {
             open.wrappedValue.toggle()
@@ -2574,7 +2776,8 @@ struct PanelView: View {
                 Text(L("按模型 · %@", periodLabel ?? sel.label))
                     .font(.system(size: Theme.fontSize(11), weight: .semibold))
                     .foregroundStyle(Theme.tSecondary)
-                ForEach(models) { m in
+                ForEach(models) { model in
+                    let m = row(model)
                     let isExpanded = expandedModels.contains(m.id) || Self.expandModelsForShot
                     let hasWebTools = m.webSearches > 0 || m.webFetches > 0
                     let name = L10n.data(m.name)
@@ -2767,46 +2970,23 @@ struct PanelView: View {
 
     struct FlowLayout: Layout {
         var spacing: CGFloat = 4
-        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            let rows = computeRows(proposal: proposal, subviews: subviews)
-            let height = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
-                let rowHeight = pair.element.map { $0.size.height }.max() ?? 0
-                return acc + rowHeight + (pair.offset > 0 ? spacing : 0)
-            }
-            return CGSize(width: proposal.width ?? 0, height: height)
+        func makeCache(subviews: Subviews) -> ChipFlowLayoutCache {
+            ChipFlowLayoutCache(sizes: subviews.map { $0.sizeThatFits(.unspecified) })
         }
-        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-            let rows = computeRows(proposal: proposal, subviews: subviews)
-            var y = bounds.minY
-            for row in rows {
-                let rowHeight = row.map { $0.size.height }.max() ?? 0
-                var x = bounds.minX
-                for item in row {
-                    item.subview.place(at: CGPoint(x: x, y: y + (rowHeight - item.size.height) / 2),
-                                       proposal: ProposedViewSize(item.size))
-                    x += item.size.width + spacing
-                }
-                y += rowHeight + spacing
-            }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ChipFlowLayoutCache) -> CGSize {
+            cache.arrange(width: proposal.width, spacing: spacing)
+            return CGSize(width: proposal.width ?? 0, height: cache.height)
         }
-        private struct RowItem {
-            let subview: LayoutSubview
-            let size: CGSize
-        }
-        private func computeRows(proposal: ProposedViewSize, subviews: Subviews) -> [[RowItem]] {
-            let maxW = proposal.width ?? .infinity
-            var rows: [[RowItem]] = [[]]
-            var x: CGFloat = 0
-            for sv in subviews {
-                let size = sv.sizeThatFits(.unspecified)
-                if !rows[rows.count - 1].isEmpty && x + size.width > maxW {
-                    rows.append([])
-                    x = 0
-                }
-                rows[rows.count - 1].append(RowItem(subview: sv, size: size))
-                x += size.width + spacing
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews,
+                           cache: inout ChipFlowLayoutCache) {
+            cache.arrange(width: proposal.width, spacing: spacing)
+            for index in subviews.indices {
+                let origin = cache.origins[index]
+                subviews[index].place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
+                                      proposal: ProposedViewSize(cache.sizes[index]))
             }
-            return rows
         }
     }
 
@@ -2860,37 +3040,6 @@ struct PanelView: View {
               ? L("窗口已在 %@ 重置，还没读到新窗口的额度", Fmt.reset(reset))
               : stale ? L("上次读到的额度，尚未刷新")
                       : (reset != nil ? L("%@ 后重置", Fmt.countdown(reset)) : ""))
-    }
-
-    /// 额度行下面的「从上次重置到现在花了多少」。数据来自额度曲线页同一份周期统计，
-    /// 已合并所有设备；周期已经翻篇（还没刷到新周期）时不显示，免得算上旧周期的钱。
-    @ViewBuilder
-    func cycleSpendRow(_ tool: String, reset: Int?) -> some View {
-        if let cycle = cycleDetail.payload?.currentCycle(for: tool, endingAt: reset),
-           let cost = cycle.costLabel {
-            HStack(spacing: 5) {
-                Text(L("本周期已花"))
-                    .font(.system(size: Theme.fontSize(11)))
-                    .foregroundStyle(Theme.tSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-                Text(L("自 %@", Fmt.day(cycle.start)))
-                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-                    .foregroundStyle(Theme.tTertiary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                // 金额和 token 数不许折行，窄的时候让「自 xx-xx」去截断
-                Text("≈ \(cost)")
-                    .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.tPrimary)
-                    .fixedSize()
-                Text("· \(cycle.approx ? "≈" : "")\(Fmt.human(cycle.tokens))")
-                    .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-                    .foregroundStyle(Theme.tTertiary)
-                    .fixedSize()
-            }
-            .help(Fmt.reset(cycle.start) + " → " + L("上次额度重置到现在，所有设备合计，按 API 价折算"))
-        }
     }
 
     @ViewBuilder
@@ -2981,88 +3130,7 @@ struct PanelView: View {
         }
     }
 
-    @State private var updateSpin = false
-
-    private var updateRing: some View {
-        Circle()
-            .strokeBorder(
-                AngularGradient(colors: [.cyan, .blue, .purple, .cyan],
-                               center: .center),
-                lineWidth: 2
-            )
-            .frame(width: 26, height: 26)
-    }
-
-    @ViewBuilder
-    private var updatePill: some View {
-        switch updater.state {
-        case .available(let tag, _, _):
-            Button { updater.performUpdate() } label: {
-                ZStack {
-                    // 面板关着时退化成静态圆环。这棵视图树永不释放,
-                    // repeatForever 会一直驱动 CoreAnimation 显示周期空烧 CPU。
-                    if store.popoverVisible {
-                        updateRing
-                            .rotationEffect(.degrees(updateSpin ? 360 : 0))
-                            .onAppear {
-                                withAnimation(.linear(duration: 2.5).repeatForever(autoreverses: false)) {
-                                    updateSpin = true
-                                }
-                            }
-                            .onDisappear { updateSpin = false }
-                    } else {
-                        updateRing
-                    }
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: Theme.fontSize(10), weight: .bold))
-                        .foregroundStyle(.white)
-                }
-            }
-            .buttonStyle(.plain)
-            .tip(L("升级 %@", tag))
-        case .downloading(let p):
-            ZStack {
-                Circle()
-                    .stroke(Color.primary.opacity(0.1), lineWidth: 2)
-                    .frame(width: 26, height: 26)
-                Circle()
-                    .trim(from: 0, to: p)
-                    .stroke(Color.cyan, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .frame(width: 26, height: 26)
-                    .rotationEffect(.degrees(-90))
-                Text("\(Int(p * 100))")
-                    .font(.system(size: Theme.fontSize(7), weight: .bold, design: .monospaced))
-                    .foregroundStyle(Theme.tSecondary)
-            }
-        case .installing:
-            ZStack {
-                Circle()
-                    .strokeBorder(
-                        AngularGradient(colors: [.clear, Theme.claude], center: .center),
-                        lineWidth: 2
-                    )
-                    .frame(width: 26, height: 26)
-                    .rotationEffect(.degrees(updateSpin ? 360 : 0))
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: Theme.fontSize(9), weight: .bold))
-                    .foregroundStyle(Theme.claude)
-            }
-        case .failed:
-            Button { updater.checkForUpdate(userInitiated: true) } label: {
-                Image(systemName: "exclamationmark.circle")
-                    .font(.system(size: Theme.fontSize(11), weight: .medium))
-                    .foregroundStyle(.red)
-                    .frame(width: 26, height: 26)
-            }
-            .buttonStyle(.plain)
-            .tip(L("重试"))
-        default:
-            EmptyView()
-        }
-    }
-
-    @ObservedObject private var updater = Updater.shared
-    @ObservedObject private var loginItem = Shot.isOffline ? Shot.offlineLoginItem : LoginItemManager.shared
+    private var loginItem: LoginItemManager { Shot.isOffline ? Shot.offlineLoginItem : .shared }
     @State private var priceUpdating = false
     @State private var priceResult = ""
     @State private var debugRunning = false
@@ -3078,6 +3146,9 @@ struct PanelView: View {
     @State private var miniMaxKey = ""
     @State private var miniMaxKeyStored = false
     @State private var providerSettingsResult = ""
+    @State private var providerReadID = UUID()
+    @State private var providerReadPending = false
+    @State private var providerConfigPending = false
     @State private var openCodeGoSettingsError = ""
     @State private var grokBotAuthorizing = false
     @State private var grokBotAuthorizationResult = ""
@@ -3106,15 +3177,14 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 12) {
             settingsHeader
 
-            HStack(alignment: .top, spacing: 11) {
+            SettingsColumns(width: settingsColumnWidth, measuring: measuringSettingsColumn) {
                 VStack(alignment: .leading, spacing: 11) {
                     settingsAgentsSection
                     settingsProviderQuotaSection
                     settingsDiagnosticsSection
                     settingsPricingSection
                 }
-                .frame(width: settingsColumnWidth, alignment: .top)
-
+            } trailing: {
                 VStack(alignment: .leading, spacing: 11) {
                     settingsAppearanceSection
                     settingsMenuBarSection
@@ -3125,46 +3195,54 @@ struct PanelView: View {
                     settingsSyncSection
                     if !store.syncEnabled { settingsRemoteHintSection }
                 }
-                .frame(width: settingsColumnWidth, alignment: .top)
             }
-
         }
         .onAppear {
-            guard !Shot.isOffline else { return }
-            loginItem.refresh()
-            loadProviderSettings()
-            if let cfg = SyncManager.loadConfig() {
-                if let persistedID = Self.validSyncDeviceID(cfg.device_id) {
-                    configuredDeviceID = persistedID
-                    deviceName = persistedID
-                    store.syncManager.config = cfg
-                }
-                if syncDir.isEmpty && !cfg.sync_dir.isEmpty {
-                    let expanded = (cfg.sync_dir as NSString).expandingTildeInPath
-                    if FileManager.default.fileExists(atPath: expanded) {
-                        syncDir = expanded
-                    }
-                }
-                if UserDefaults.standard.object(forKey: "syncEnabled") == nil,
-                   !cfg.sync_dir.isEmpty {
-                    let expanded = (cfg.sync_dir as NSString).expandingTildeInPath
-                    if FileManager.default.fileExists(atPath: expanded) {
-                        store.syncEnabled = true
-                    }
-                }
-                if let auto = cfg.auto_sync { autoSync = auto }
-                syncInterval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
-                if store.syncEnabled && autoSync {
-                    store.startAutoSync(minutes: syncInterval)
-                }
-            }
-            if !syncDir.isEmpty {
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let url = Self.gitRemoteUrl(syncDir)
-                    DispatchQueue.main.async { cachedRemoteUrl = url }
-                }
-            }
+            guard !measuring, !Shot.isOffline else { return }
+            Task { await loginItem.refreshInBackground() }
+            loadProviderSettings(inBackground: true)
         }
+        .task {
+            guard !measuring, !Shot.isOffline else { return }
+            await restoreSyncSettings()
+        }
+        .task(id: store.syncEnabled ? syncDir : "") {
+            guard !measuring, !Shot.isOffline else { return }
+            cachedRemoteUrl = ""
+            let dir = syncDir
+            guard store.syncEnabled, !dir.isEmpty else { return }
+            let url = await Task.detached(priority: .utility) { Self.gitRemoteUrl(dir) }.value
+            if !Task.isCancelled, syncDir == dir, store.syncEnabled { cachedRemoteUrl = url }
+        }
+    }
+
+    @MainActor
+    private func restoreSyncSettings() async {
+        let original = (deviceName, syncDir, autoSync, syncInterval, store.syncEnabled)
+        let originalConfig = store.syncManager.config
+        let needsDirectory = syncDir.isEmpty || UserDefaults.standard.object(forKey: "syncEnabled") == nil
+        let result = await Task.detached(priority: .utility) { () -> (SyncConfig, String?)? in
+            guard let cfg = SyncManager.loadConfig() else { return nil }
+            let dir = (cfg.sync_dir as NSString).expandingTildeInPath
+            let exists = needsDirectory && !dir.isEmpty && FileManager.default.fileExists(atPath: dir)
+            return (cfg, exists ? dir : nil)
+        }.value
+        guard let (cfg, directory) = result, !Task.isCancelled,
+              original == (deviceName, syncDir, autoSync, syncInterval, store.syncEnabled),
+              originalConfig == store.syncManager.config else { return }
+        if let persistedID = Self.validSyncDeviceID(cfg.device_id) {
+            if configuredDeviceID != persistedID { configuredDeviceID = persistedID }
+            if deviceName != persistedID { deviceName = persistedID }
+            if store.syncManager.config != cfg { store.syncManager.config = cfg }
+        }
+        if let directory {
+            if syncDir.isEmpty { syncDir = directory }
+            if UserDefaults.standard.object(forKey: "syncEnabled") == nil { store.syncEnabled = true }
+        }
+        if let auto = cfg.auto_sync, autoSync != auto { autoSync = auto }
+        let interval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
+        if syncInterval != interval { syncInterval = interval }
+        if store.syncEnabled && autoSync { store.startAutoSync(minutes: syncInterval) }
     }
 
     /// 窗口 → 开关的唯一映射。@AppStorage 只能是独立属性，所有读写都从这里走。
@@ -3379,7 +3457,7 @@ struct PanelView: View {
                         .foregroundStyle(Theme.tTertiary)
                 }
                 Spacer()
-                Group {
+                ObservedControls(model: Updater.shared) { updater in
                     switch updater.state {
                     case .idle:
                         settingsActionButton(icon: "arrow.triangle.2.circlepath", title: L("检查更新")) {
@@ -3433,29 +3511,31 @@ struct PanelView: View {
 
     var settingsSystemSection: some View {
         settingsSection("gearshape.2", L("系统")) {
-            settingsToggleRow(
-                L("登录时启动"),
-                isOn: Binding(
-                    get: { loginItem.enabled },
-                    set: { loginItem.setEnabled($0) }
+            ObservedControls(model: loginItem) { loginItem in
+                settingsToggleRow(
+                    L("登录时启动"),
+                    isOn: Binding(
+                        get: { loginItem.enabled },
+                        set: { loginItem.setEnabled($0) }
+                    )
                 )
-            )
 
-            if loginItem.requiresApproval {
-                HStack(spacing: 7) {
-                    Text(L("需要在系统设置中允许"))
-                        .font(.system(size: Theme.fontSize(8.5)))
-                        .foregroundStyle(Theme.tTertiary)
-                    Spacer()
-                    settingsActionButton(icon: "gear", title: L("打开设置")) {
-                        loginItem.openSystemSettings()
+                if loginItem.requiresApproval {
+                    HStack(spacing: 7) {
+                        Text(L("需要在系统设置中允许"))
+                            .font(.system(size: Theme.fontSize(8.5)))
+                            .foregroundStyle(Theme.tTertiary)
+                        Spacer()
+                        settingsActionButton(icon: "gear", title: L("打开设置")) {
+                            loginItem.openSystemSettings()
+                        }
                     }
+                } else if let error = loginItem.errorMessage {
+                    Text(error)
+                        .font(.system(size: Theme.fontSize(8.5)))
+                        .foregroundStyle(.red.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-            } else if let error = loginItem.errorMessage {
-                Text(error)
-                    .font(.system(size: Theme.fontSize(8.5)))
-                    .foregroundStyle(.red.opacity(0.85))
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -3511,7 +3591,8 @@ struct PanelView: View {
             store.refresh()
         }
         .onChange(of: showMiniMax) { enabled in
-            Self.setProviderQuotaEnabled("minimax", enabled && miniMaxKeyStored)
+            Self.setProviderQuotaEnabled("minimax", enabled && (providerReadPending
+                ? ProviderCredentialStore.token(for: .minimax) != nil : miniMaxKeyStored))
             store.refresh()
         }
         .onChange(of: showCursor) { enabled in
@@ -3644,6 +3725,7 @@ struct PanelView: View {
                 settingsActionButton(icon: "checkmark.circle", title: L("保存 Provider 设置")) {
                     saveProviderSettings()
                 }
+                .disabled(providerConfigPending)
                 Spacer()
                 if !providerSettingsResult.isEmpty {
                     Text(providerSettingsResult)
@@ -3684,12 +3766,40 @@ struct PanelView: View {
         }
     }
 
-    private func loadProviderSettings() {
-        sub2APIBaseURL = SyncManager.providerSetting("sub2api_base_url") ?? ""
-        zaiRegion = SyncManager.providerSetting("zai_region") ?? "global"
-        sub2APIKeyStored = ProviderCredentialStore.token(for: .sub2api) != nil
-        zaiKeyStored = ProviderCredentialStore.token(for: .zai) != nil
-        miniMaxKeyStored = ProviderCredentialStore.token(for: .minimax) != nil
+    private func loadProviderSettings(inBackground: Bool = false) {
+        let id = UUID()
+        providerReadID = id
+        providerReadPending = inBackground
+        providerConfigPending = inBackground
+        let originalURL = sub2APIBaseURL
+        let originalRegion = zaiRegion
+        let applySettings: ([String: String]) -> Void = { settings in
+            guard providerReadID == id else { return }
+            if sub2APIBaseURL == originalURL { sub2APIBaseURL = settings["sub2api_base_url"] ?? "" }
+            if zaiRegion == originalRegion { zaiRegion = settings["zai_region"] ?? "global" }
+            providerConfigPending = false
+        }
+        let read = {
+            (ProviderCredentialStore.token(for: .sub2api) != nil,
+             ProviderCredentialStore.token(for: .zai) != nil,
+             ProviderCredentialStore.token(for: .minimax) != nil)
+        }
+        let apply: ((Bool, Bool, Bool)) -> Void = { flags in
+            guard providerReadID == id else { return }
+            (sub2APIKeyStored, zaiKeyStored, miniMaxKeyStored) = flags
+            providerReadPending = false
+        }
+        if inBackground {
+            DispatchQueue.global(qos: .utility).async {
+                let settings = SyncManager.providerSettings()
+                DispatchQueue.main.async { applySettings(settings) }
+                let flags = read()
+                DispatchQueue.main.async { apply(flags) }
+            }
+        } else {
+            applySettings(SyncManager.providerSettings())
+            apply(read())
+        }
     }
 
     private func saveProviderSettings() {
@@ -4392,44 +4502,46 @@ struct PanelView: View {
     /// 本地验证版不会自动检查，但用户手动点了照样查、照样能升级。
     @ViewBuilder
     private var headerUpdateControl: some View {
-        let font = Font.system(size: Theme.fontSize(9), weight: .semibold)
-        switch updater.state {
-        case .idle:
-            headerUpdateButton(L("检查更新"), icon: "arrow.triangle.2.circlepath", tint: Theme.tSecondary) {
-                updater.checkForUpdate(userInitiated: true)
-            }
-            .tip(Updater.isLocalBuild ? L("本地验证版不自动检查，可手动检查") : L("启动时自动检查，也可在这里手动检查"))
-        case .checking:
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini)
-                Text(L("正在检查"))
-            }
-            .font(font)
-            .foregroundStyle(Theme.tTertiary)
-        case .upToDate:
-            Label(L("已是最新版本"), systemImage: "checkmark.circle.fill")
+        ObservedControls(model: Updater.shared) { updater in
+            let font = Font.system(size: Theme.fontSize(9), weight: .semibold)
+            switch updater.state {
+            case .idle:
+                headerUpdateButton(L("检查更新"), icon: "arrow.triangle.2.circlepath", tint: Theme.tSecondary) {
+                    updater.checkForUpdate(userInitiated: true)
+                }
+                .tip(Updater.isLocalBuild ? L("本地验证版不自动检查，可手动检查") : L("启动时自动检查，也可在这里手动检查"))
+            case .checking:
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(L("正在检查"))
+                }
                 .font(font)
-                .foregroundStyle(.green)
-        case .available(let tag, _, _):
-            headerUpdateButton(L("升级到 %@", tag), icon: "arrow.down.circle.fill", tint: .cyan) {
-                updater.performUpdate()
-            }
-        case .downloading(let progress):
-            Text(L("下载中 %@%%", Int(progress * 100)))
-                .font(.system(size: Theme.fontSize(9), weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.tTertiary)
+            case .upToDate:
+                Label(L("已是最新版本"), systemImage: "checkmark.circle.fill")
+                    .font(font)
+                    .foregroundStyle(.green)
+            case .available(let tag, _, _):
+                headerUpdateButton(L("升级到 %@", tag), icon: "arrow.down.circle.fill", tint: .cyan) {
+                    updater.performUpdate()
+                }
+            case .downloading(let progress):
+                Text(L("下载中 %@%%", Int(progress * 100)))
+                    .font(.system(size: Theme.fontSize(9), weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.tSecondary)
+            case .installing:
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(L("正在安装"))
+                }
+                .font(font)
                 .foregroundStyle(Theme.tSecondary)
-        case .installing:
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini)
-                Text(L("正在安装"))
+            case .failed(let message):
+                headerUpdateButton(L("重试"), icon: "exclamationmark.triangle.fill", tint: .orange) {
+                    updater.checkForUpdate(userInitiated: true)
+                }
+                .tip(message)
             }
-            .font(font)
-            .foregroundStyle(Theme.tSecondary)
-        case .failed(let message):
-            headerUpdateButton(L("重试"), icon: "exclamationmark.triangle.fill", tint: .orange) {
-                updater.checkForUpdate(userInitiated: true)
-            }
-            .tip(message)
         }
     }
 
@@ -4739,11 +4851,10 @@ struct PanelView: View {
             "exists: \(exists) size: \(size)B",
             String(format: "exit: %d timeout: %@ elapsed: %.2fs",
                    result.exitCode, result.timedOut ? "yes" : "no", result.elapsed),
-            "stdout: \(result.stdout.count)B stderr: \(result.stderr.count)B",
+            "stdout: \(result.stdoutData.count)B stderr: \(result.stderr.utf8.count)B",
         ]
 
-        if let data = result.stdout.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let json = try? JSONSerialization.jsonObject(with: result.stdoutData) as? [String: Any] {
             let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed",
                          "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
@@ -4766,9 +4877,10 @@ struct PanelView: View {
             } else {
                 lines.append("errors: none")
             }
-        } else if !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        } else if let output = String(data: result.stdoutData, encoding: .utf8),
+                  !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("json: invalid")
-            lines.append(result.stdout.prefix(600).description)
+            lines.append(String(output.prefix(600)))
         }
 
         if !result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -4786,15 +4898,15 @@ struct PanelView: View {
         return "https://raw.githubusercontent.com/cclank/tokei/main/skills/tokei-setup.md"
     }
 
-    static func gitRemoteUrl(_ dir: String) -> String {
+    nonisolated static func gitRemoteUrl(_ dir: String) -> String {
         let expanded = (dir as NSString).expandingTildeInPath
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         proc.arguments = ["-C", expanded, "remote", "get-url", "origin"]
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
-        try? proc.run()
+        proc.standardError = FileHandle.nullDevice
+        do { try proc.run() } catch { return L("<未配置 git remote>") }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         let url = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

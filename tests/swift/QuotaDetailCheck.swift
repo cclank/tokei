@@ -50,7 +50,12 @@ struct QuotaDetailCheck {
         expect(antigravity.window == "week" && antigravity.projectedTotal == 400,
                "Antigravity uses the same weekly projection as the other tools")
         expect(antigravity.projectedCost == 50, "Antigravity price projection uses the same quota denominator")
-        let agRoundTrip = try JSONDecoder().decode(QuotaCycle.self, from: JSONEncoder().encode(antigravity))
+        var cached = antigravity
+        cached.cached_reading_at = 980
+        let agRoundTrip = try JSONDecoder().decode(QuotaCycle.self, from: JSONEncoder().encode(cached))
+        expect(agRoundTrip.cached_reading_at == 980 && agRoundTrip.used_pct == 25 &&
+               agRoundTrip.projectedTotal == nil && agRoundTrip.projectedCost == nil,
+               "last confirmed quota retains its timestamp and cannot drive a live forecast")
         expect(agRoundTrip.window_id == antigravity.window_id && agRoundTrip.usage_scope == "local",
                "pool identity and source scope survive cache reload")
         antigravity.projection_available = false
@@ -90,6 +95,11 @@ struct QuotaDetailCheck {
         expect(p.currentCycle(for: "codex", endingAt: 1100, at: 1000) == nil, "other tool")
         let url = URL(fileURLWithPath: CommandLine.arguments[1])
         let before = try Data(contentsOf: url)
+        let restored = QuotaDetailRepository(fileURL: url)
+        expect(restored.payload?.cycles.first?.used_pct == nil,
+               "a legacy cached peak is not shown as a current reading")
+        expect(restored.payload?.cycles.first?.tokens == 100,
+               "restoring the cache keeps recorded usage")
         QuotaDetailRepository.fixtureMode = true
         if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "no-fixture" {
             QuotaDetailRepository.fixtureURL = nil

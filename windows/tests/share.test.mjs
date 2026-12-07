@@ -81,6 +81,31 @@ test("Grok Bot shows missing usage separately from authorization and quota", () 
   assert.match(render({}), /授权后显示官方 Token/);
 });
 
+test("Grok Bot keeps dated token details visible during a gap in today's billing data", () => {
+  const ranges = { today: { sessions: 1, calls: 2, turns: 1 } };
+  const latest = { tokens: 3042, in: 100, out: 42, cr: 2900,
+    models: [{ name: "Grok Bot Default", tokens: 3042 }] };
+  const usage_fetch = { status: "partial", latest_day: "2026-12-04", latest_usage: latest };
+  const render = quota => renderToStaticMarkup(grokBotCard.render(ctx({ grok_bot: { ranges, quota } })));
+  const quota = { available: true, source: "grok-bot-api", usage_fetch,
+    windows: [{ title: "本周期额度", used_pct: 10 }] };
+  const partial = render(quota);
+  assert.match(partial, /2026-12-04 账号总量/);
+  assert.match(partial, /缓存读/);
+  assert.match(partial, /按模型/);
+  assert.match(partial, /今日 Token 明细待更新/);
+  assert.match(partial, /今日本地记录 · 1 条消息 · 2 次响应/);
+  assert.match(partial, /90%/);
+  assert.doesNotMatch(partial, /今日 账号总量/);
+
+  const fresh = render({ ...quota, usage: { ranges: { today: r } } });
+  assert.match(fresh, /今日 账号总量/);
+  assert.doesNotMatch(fresh, /2026-12-04|今日 Token 明细待更新/);
+  const complete = render({ ...quota, usage_fetch: { ...usage_fetch, status: "complete" } });
+  assert.doesNotMatch(complete, /2026-12-04|今日 Token 明细待更新/);
+  assert.match(complete, /今日 响应/);
+});
+
 test("quota-only providers stay compact; token or request usage stays standard/copyable", () => {
   assert.equal(cursorCard.presentation(ctx({ cursor: { available: true } })), "compact");
   assert.equal(cursorCard.copyable(ctx({ cursor: { available: true } })), false);

@@ -1,7 +1,7 @@
 {
  "_meta": {
-  "active_count": 435,
-  "count": 548,
+  "active_count": 438,
+  "count": 551,
   "retained_count": 113,
   "source": "openrouter/api/v1/models",
   "updated_at": "2026-10-27 07:49:57+0800"
@@ -1060,12 +1060,12 @@
    "out": 1.875
   },
   "google/gemini-4-argon": {
-   "cache_read": 0.1,
-   "cache_write": 0.1875,
+   "cache_read": 0.2,
+   "cache_write": 0.0,
    "canonical_slug": "google/gemini-4-argon-20261013",
-   "in": 2.0,
+   "in": 4.0,
    "name": "Google: Gemini 4 Argon",
-   "out": 10.0
+   "out": 20.0
   },
   "google/gemini-4-argon:batch": {
    "cache_read": 0.05,
@@ -1074,6 +1074,30 @@
    "in": 1.0,
    "name": "Google: Gemini 4 Argon (batch)",
    "out": 5.0
+  },
+  "google/gemini-4-carbon": {
+   "cache_read": 0.2,
+   "cache_write": 0.0,
+   "canonical_slug": "google/gemini-4-carbon",
+   "in": 4.0,
+   "name": "Google: Gemini 4 Carbon",
+   "out": 20.0
+  },
+  "google/gemini-4-hydrogen": {
+   "cache_read": 0.075,
+   "cache_write": 0.0,
+   "canonical_slug": "google/gemini-4-hydrogen",
+   "in": 1.5,
+   "name": "Google: Gemini 4 Hydrogen",
+   "out": 7.5
+  },
+  "google/gemini-4-neon": {
+   "cache_read": 0.15,
+   "cache_write": 0.0,
+   "canonical_slug": "google/gemini-4-neon",
+   "in": 3.0,
+   "name": "Google: Gemini 4 Neon",
+   "out": 15.0
   },
   "google/gemini-nano-banana-2.1": {
    "cache_read": 0.0,

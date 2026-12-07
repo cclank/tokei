@@ -13,6 +13,12 @@ interface OpenCodeStat extends Partial<TokenUsageStat> {
   quota?: OpenCodeQuota | null;
 }
 
+const REMAINING_TITLES = new Map([
+  ["opencode-go-5h", "5h 剩余"], // l10n-ignore
+  ["opencode-go-weekly", "周剩余"], // l10n-ignore
+  ["opencode-go-monthly", "月剩余"], // l10n-ignore
+]);
+
 function openCodeRange({ usage, range }: CardContext) {
   const stat = usage.opencode as OpenCodeStat | undefined;
   return getRange(stat?.ranges, range, EMPTY_TOKEN_RANGE);
@@ -51,8 +57,18 @@ function OpenCodeCard({ ctx }: { ctx: CardContext }) {
           {hasUsage && <ThinDivider />}
           {quota.available ? (
             <>
-              <span style={{ fontSize: fs(10), fontWeight: 600, color: T.secondary }}>{L("OpenCode Go / Go Plus 额度")}</span>
-              <ProviderQuotaContent quota={quota} tint={tint} showUsed />
+              <span style={{ fontSize: fs(10), fontWeight: 600, color: T.secondary }}>{L("订阅额度")}</span>
+              <ProviderQuotaContent
+                quota={{
+                  ...quota,
+                  windows: quota.windows?.map((window) => ({
+                    ...window,
+                    title: REMAINING_TITLES.get(window.id ?? "") ?? window.title,
+                  })),
+                }}
+                tint={tint}
+                expiresAtReset
+              />
             </>
           ) : (
             <QuotaStateNotice title={L("暂未获取到额度数据")} detail={quotaIssue(quota.status)}

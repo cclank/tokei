@@ -39,6 +39,10 @@ struct UsageCardOrderingCheck {
                 throw CheckFailure.mismatch("\(test.range): \(actual), expected \(test.expected)")
             }
         }
+        let retained = fixture.usage.codex.ranges.get(.today)
+        guard retained.sessions == 0, retained.hasUsage, !CodexRange().hasUsage else {
+            throw CheckFailure.mismatch("Codex ledger tokens must be visible without live session metadata")
+        }
         print("usage card ordering checks passed (\(fixture.cases.count) totals, \(fixture.orders.count) orders)")
     }
 }

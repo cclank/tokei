@@ -135,6 +135,24 @@ test("settings expose both modes and periods without mixing quota and token swit
   assert.match(html, /Windows 通过托盘悬停提示/);
 });
 
+test("Antigravity quota shares the tray with Codex and only offers the reported Argon window", () => {
+  const sample = usage();
+  sample.antigravity = { available: true, windows: [
+    { id: "antigravity-gemini-weekly", used_pct: 25 },
+  ] };
+  runtime.pref("menuBarQuotaAntigravityGeminiWeek", true);
+  const text = quota.trayQuotaTooltip(sample);
+  assert.match(text, /Codex 周 65%/);
+  assert.match(text, /Antigravity Gemini 周 75%/);
+  let html = renderToStaticMarkup(createElement(TrayQuotaSection, { usage: sample }));
+  assert.match(html, /Antigravity/);
+  assert.match(html, /Gemini 5h/);
+  assert.doesNotMatch(html, /Gemini 4 Argon/);
+  sample.antigravity.windows.push({ id: "antigravity-gemini-argon-weekly", used_pct: 40 });
+  html = renderToStaticMarkup(createElement(TrayQuotaSection, { usage: sample }));
+  assert.match(html, /Gemini 4 Argon/);
+});
+
 test("token tooltip labels use the shared language tables", async () => {
   mode("cycle");
   for (const [lang, period] of [["en", "Current cycle"], ["fr", "Cycle en cours"], ["ja", "現在のサイクル"], ["ko", "현재 주기"]]) {

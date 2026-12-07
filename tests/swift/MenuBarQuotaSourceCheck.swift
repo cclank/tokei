@@ -138,6 +138,13 @@ struct MenuBarQuotaSourceCheck {
                               "Antigravity Claude/GPT 5h", "Antigravity Gemini 4 Argon 周"],
                    "window labels changed: \(labels)")
 
+        let antigravitySettingsLabels = MenuBarQuotaSource.allCases
+            .filter { $0.antigravityWindowID != nil }
+            .map(\.settingsLabel)
+        try expect(antigravitySettingsLabels == ["Gemini 周", "Gemini 5h", "Claude/GPT 周",
+                                                  "Claude/GPT 5h", "Gemini 4 Argon 周"],
+                   "grouped settings labels must identify every model and quota window")
+
         let defaultOn = MenuBarQuotaSource.allCases.filter(\.defaultEnabled).map(\.rawValue)
         try expect(defaultOn == ["claude5h", "codexWeek"],
                    "only the two historically-on windows may default on: \(defaultOn)")
@@ -241,6 +248,11 @@ struct MenuBarQuotaSourceCheck {
         ud.set(true, forKey: gemini.defaultsKey)
 
         var usage = try decodeFixture(fixtureJSON)
+        try expect(MenuBarQuotaSource.settingsSources(in: usage).contains(.antigravityArgonWeek),
+                   "keep the standalone Argon setting while the account has that window")
+        usage.antigravity.windows.removeAll { $0.id == MenuBarQuotaSource.antigravityArgonWeek.antigravityWindowID }
+        try expect(!MenuBarQuotaSource.settingsSources(in: usage).contains(.antigravityArgonWeek),
+                   "current shared pools should not show an absent standalone Argon setting")
         let metrics = MenuBarQuotaSource.metrics(in: usage)
         let displayed = MenuBarTitleRenderer.metricsForDisplay(metrics, density: .full)
         try expect(displayed.map(\.kind.displayName) == ["Codex 周", "Antigravity Gemini 周"]

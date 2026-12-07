@@ -1,14 +1,13 @@
 /* Tokei · Français。key 是中文原文，见 Tokei/Sources/Tokei/L10n.swift。 */
 
 /* OpenCode Go quota */
-"OpenCode Go / Go Plus 额度" = "Quota OpenCode Go / Go Plus";
+"订阅额度" = "Quota de l’abonnement";
 "OpenCode Go / Go Plus 额度查询" = "Consulter le quota OpenCode Go / Go Plus";
 "开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。" = "Une fois activée, la consultation utilise votre session OpenCode ou une clé Go déjà configurée dans OpenCode.";
 "请打开已登录的 OpenCode。" = "Ouvrez OpenCode et vérifiez que vous êtes connecté.";
 "OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。" = "La clé OpenCode Go n’a pas pu être vérifiée. Vérifiez la clé Go configurée dans OpenCode.";
 "此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "Cette clé ne permet pas de consulter le quota OpenCode Go. Vérifiez les autorisations de la clé et l’état de votre abonnement Go ou Go Plus.";
 "暂时无法查询 OpenCode Go 额度。" = "Le quota OpenCode Go est temporairement indisponible.";
-"重置于 %@" = "Réinit. le %@";
 
 /* 法、日、韩缺的词条会回退英文；新增界面文案至少补上英文（tests/test_localization.py 会检查）。 */
 
@@ -386,7 +385,8 @@
 "清除 Sub2API 密钥" = "Effacer la clé Sub2API";
 "清除 z.ai 密钥" = "Effacer la clé z.ai";
 "清除失败" = "Échec de l'effacement";
-"照这个用法，整个周期约" = "À ce rythme, le cycle complet ≈";
+"用满额度约" = "Quota épuisé ≈";
+"按本周期已记录用量与额度比例折算，估算随模型组合和设备覆盖变化。" = "L’estimation utilise la consommation enregistrée et la part du quota utilisée. Elle varie selon les modèles et les appareils comptabilisés.";
 "版本与更新" = "Version et mises à jour";
 "用 VS Code 打开" = "Ouvrir dans VS Code";
 "用于了解应用的活跃安装数量，默认开启，可随时关闭。每次启动仅尝试上报一次随机安装 ID、Tokei 版本及系统名称和主次版本。服务端记录首次和最近活跃时间，并保存最近一次来源 IP。不会上传账号、项目、对话、Token、费用或额度。关闭后停止发送，重新开启于下次启动生效；安装 ID 不参与多设备同步。" = "Utilisé pour évaluer le nombre d'installations actives. Activé par défaut, désactivable à tout moment. Envoie un ID aléatoire, version de Tokei et OS. Aucun compte, projet, jeton ou quota n'est téléversé.";
@@ -514,6 +514,7 @@
 "TTFT 中位数" = "TTFT médian";
 "平均响应" = "Réponse moy.";
 "输出 token 总数 ÷ 生成总时长，来自 %@ 个请求；拿不到首字时间的请求按整个请求的耗时算" = "Total des tokens de sortie ÷ durée totale de génération sur %@ requêtes ; les requêtes sans heure du premier token comptent leur durée complète";
+"共 %@ 个有效请求。回复 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。" = "Total des tokens de réponse divisé par la durée totale du flux sur %@ requêtes. Le flux va du premier token à la fin et inclut la réflexion durant cet intervalle. Le TTFT indique l’attente avant le premier token.";
 "首字延迟：从发出请求到收到第一个 token 的时间，%@ 个请求的中位数" = "Délai du premier token : de l'envoi de la requête à la réception du premier token, médiane sur %@ requêtes";
 "平均输出速度来自 %@ 个请求" = "Vitesse de sortie moyenne sur %@ requêtes";
 "平均输出速度来自 %@ 个请求，TTFT 中位数来自其中 %@ 个" = "Vitesse de sortie moyenne sur %@ requêtes ; TTFT médian sur %@ d'entre elles";
@@ -556,6 +557,8 @@
 "正在读取额度周期…" = "Lecture des cycles de quota…";
 "一个额度周期用了多少" = "Quota consommé sur un cycle";
 "Grok 还没有额度卡片：登录一次 grok.com 让 Tokei 抓到额度读数。" = "Aucune carte de quota Grok : connectez-vous sur grok.com une fois pour que Tokei puisse relever le quota.";
+"Gemini 周" = "Gemini - semaine";
+"Claude/GPT 周" = "Claude/GPT - semaine";
 "Gemini 4 Argon 周" = "Gemini 4 Argon - semaine";
 "为避免系统授权弹窗，已暂停后台查询；历史统计保留" = "Les requêtes en arrière-plan sont suspendues pour éviter les invites système. L'historique est conservé.";
 "累计会话" = "Total des conversations";
@@ -596,3 +599,7 @@
 "托盘显示" = "Affichage de la zone de notification";
 "Windows 通过托盘悬停提示展示所选数据。" = "Windows affiche les données sélectionnées dans l’infobulle de la zone de notification.";
 "Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。" = "Le cache de quota Devin a expiré. Ouvrez l’application Devin pour l’actualiser.";
+"最近一笔 Token 明细 · %@" = "Dernier relevé de tokens · %@";
+"今日 Token 明细待更新" = "Le détail des tokens du jour est en attente";
+"今日本地记录 · %@ 条消息 · %@ 次响应" = "Activité locale du jour · %@ messages · %@ réponses";
+"%@ 次调用按客户端思考和输出阶段估算，计入推理 Token，扣除首字等待和工具执行时间。" = "%@ appels estimés à partir des phases de réflexion et de sortie côté client. Les tokens de raisonnement sont inclus. L’attente du premier token et l’exécution des outils sont exclues.";

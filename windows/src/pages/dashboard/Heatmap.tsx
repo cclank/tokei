@@ -64,7 +64,7 @@ function ToolCell({ name, tint, tokens, cost, cny }: { name: string; tint: RGB; 
 export function HeatDetailCard({ day, onClose }: { day: DailyCost; onClose: () => void }) {
   const waTokens = n(day.wa_in) + n(day.wa_out) + n(day.wa_cr) + n(day.wa_cw);
   const dTokens = n(day.d_in) + n(day.d_out) + n(day.d_cr) + n(day.d_cw) + n(day.d_reason);
-  const gTokens = n(day.g_in) + n(day.g_out) + n(day.g_cr) + n(day.g_reason);
+  const gTokens = n(day.g_in) + n(day.g_out) + n(day.g_cr) + n(day.g_cw) + n(day.g_reason);
   const wTokens = n(day.w_in) + n(day.w_out) + n(day.w_cr) + n(day.w_cw);
   const qTokens = n(day.q_in) + n(day.q_out) + n(day.q_cr) + n(day.q_reason);
   const cbTokens = n(day.cb_in) + n(day.cb_out) + n(day.cb_cr) + n(day.cb_cw);

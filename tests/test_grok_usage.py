@@ -261,6 +261,144 @@ class GrokUsageTests(unittest.TestCase):
         self.assertEqual(today["in"] + today["cr"] + today["out"] + today["reason"], 1100)
         self.assertEqual(previous["in"] + previous["cr"] + previous["out"] + previous["reason"], 2200)
 
+    def test_grok_agent_host_persisted_turn_recovers_card_and_dashboard_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".grok"
+            self.configure(root)
+            now = datetime.now().astimezone()
+            project = str(Path(tmp) / "project")
+            sid = "agent-host-session"
+            state = root / "agent-host" / "sessions" / sid
+            state.mkdir(parents=True)
+            write_json(state / "meta.json", {"workspacePaths": [project]})
+            counts = {"inputTokens": 1000, "outputTokens": 200,
+                      "cachedReadTokens": 700, "cacheCreationTokens": 50,
+                      "reasoningTokens": 80, "modelCalls": 4}
+            snapshot = {"sessionId": sid, "session": counts, "turns": [{
+                "turnId": "completed-turn", "endedAt": now.isoformat(), **counts,
+                "costUsdTicks": 2_400_000_000,
+                "modelUsage": {"grok-4.7": counts},
+            }]}
+            write_json(state / "usage.json", snapshot)
+            duplicate = root / "agent-host-daemon" / "sessions" / sid
+            duplicate.mkdir(parents=True)
+            write_json(duplicate / "usage.json", snapshot)
+            # The same logical file can exist in both stores during a migration.
+            result = USAGE.scan_grok(USAGE.range_bounds(), {})
+            live = result["ranges"]["today"]
+            self.assertEqual(tuple(live[key] for key in ("in", "out", "cr", "cw", "reason")),
+                             (250, 120, 700, 50, 80))
+            self.assertEqual((live["usage_calls"], live["turns"]), (4, 1))
+            self.assertNotIn("perf", live)
+            self.assertAlmostEqual(live["cost"], 0.24)
+            day = result["days"][now.date().isoformat()]
+            self.assertEqual(day["tokens"], 1200)
+            self.assertEqual(day["models"]["grok-4.7"]["cw"], 50)
+            cache = {"v": USAGE._SCAN_CACHE_VERSION}
+            USAGE._cache_dashboard_days(cache, USAGE._GROK_DAYS_CACHE_KEY, result["days"])
+            USAGE._save_scan_cache(cache)
+            daily = next(r for r in USAGE.build_daily_costs("all", refresh=False)["daily"]
+                         if r["date"] == now.date().isoformat())
+            self.assertEqual((daily["tokens"], daily["g_cw"]), (1200, 50))
+            (state / "usage.json").unlink()
+            (duplicate / "usage.json").unlink()
+            retained = USAGE.scan_grok(USAGE.range_bounds(), {})["ranges"]["today"]
+            self.assertEqual(retained["cw"], 50)
+            self.assertEqual(retained["usage_calls"], 4)
+
+    def test_saved_turn_speed_pairs_generation_phases_without_tool_or_wait_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".grok"
+            self.configure(root)
+            start = datetime.now().astimezone().replace(microsecond=0) - timedelta(minutes=3)
+            sid = "phase-timing-session"
+            folder = root / "agent-host" / "sessions" / sid
+            folder.mkdir(parents=True)
+            snapshot_path = folder / "usage.json"
+            log = root / "logs" / "unified.jsonl"
+            cache = {}
+
+            def stamp(seconds):
+                return (start + timedelta(seconds=seconds)).isoformat()
+
+            def phase(seconds, before, after, elapsed_ms, pid=17):
+                return {"ts": stamp(seconds), "sid": sid, "pid": pid, "msg": "turn.phase_transition",
+                        "ctx": {"from": before, "to": after, "phase_elapsed_ms": elapsed_ms}}
+
+            def finished(at):
+                return {"ts": stamp(at), "sid": sid, "pid": 17, "msg": "turn.complete",
+                        "ctx": {"elapsed_ms": 30500, "ok": True}}
+
+            counts = {"inputTokens": 1200, "outputTokens": 400,
+                      "reasoningTokens": 250, "modelCalls": 2}
+            turn = {"turnId": "one", "endedAt": stamp(30), **counts,
+                    "modelUsage": {"grok-4.7": counts}}
+            write_json(snapshot_path, {"sessionId": sid, "turns": [turn]})
+            phases = [
+                phase(2, "waiting_model", "thinking", 2000),
+                phase(3, "thinking", "responding", 1000),
+                phase(4, "responding", "tool_running", 1000),
+                phase(10, "waiting_model", "thinking", 7000, pid=18),
+                phase(24, "tool_running", "waiting_model", 20000),
+                phase(27, "waiting_model", "thinking", 3000),
+                phase(28, "thinking", "responding", 1000),
+            ]
+            write_jsonl(log, phases)
+            unfinished = USAGE.scan_grok(USAGE.range_bounds(), cache)["ranges"]["all"]
+            self.assertEqual((unfinished["out"], unfinished["reason"]), (150, 250))
+            self.assertNotIn("perf", unfinished)
+
+            write_jsonl(log, [finished(30.5), finished(30.5)], mode="a")
+            result = USAGE.scan_grok(USAGE.range_bounds(), cache)["ranges"]["all"]
+            perf = USAGE._perf_summary(result["perf"])
+            self.assertEqual(result["usage_calls"], 2)
+            self.assertEqual((perf["o"], perf["g"], perf["n"], perf["tps"]), (400, 5, 2, 80))
+            self.assertEqual((perf["estimated"], perf["en"], perf["tn"]), (2, 0, 0))
+            self.assertEqual(perf["models"]["Grok 4.7"]["tps"], 80)
+
+            log.unlink()
+            retained = USAGE.scan_grok(USAGE.range_bounds(), cache)["ranges"]["all"]
+            self.assertEqual(USAGE._perf_summary(retained["perf"]), perf)
+
+            # The same timeline is unusable if one request is not accounted for.
+            wrong_counts = dict(counts, modelCalls=3)
+            unmatched = dict(turn, **wrong_counts, modelUsage={"grok-4.7": wrong_counts})
+            write_json(snapshot_path, {"sessionId": sid, "turns": [unmatched]})
+            result = USAGE.scan_grok(USAGE.range_bounds(), cache)["ranges"]["all"]
+            self.assertEqual(result["usage_calls"], 3)
+            self.assertNotIn("perf", result)
+
+    def test_grok_phase_duration_must_agree_with_adjacent_events(self):
+        self.assertIsNone(USAGE._grok_complete_timing([
+            (2, "waiting_model", "thinking", 2.0),
+            (3, "thinking", "responding", 16.0),
+        ], 4, 4000))
+
+    def test_saved_turns_fill_missing_calls_without_recounting_legacy_turns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".grok"
+            self.configure(root)
+            midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+            sid = "upgraded-session"
+            log = root / "logs" / "unified.jsonl"
+            write_jsonl(log, [
+                usage_line(sid, (midnight - timedelta(seconds=15)).isoformat(), 1, 1000, 500, 100, 20),
+                usage_line(sid, (midnight + timedelta(seconds=1)).isoformat(), 1, 600, 300, 50, 10),
+            ])
+            state = root / "agent-host" / "sessions" / sid
+            state.mkdir(parents=True)
+            write_json(state / "usage.json", {"sessionId": sid, "turns": [
+                {"turnId": "covered", "endedAt": midnight.isoformat(), "inputTokens": 1000,
+                 "outputTokens": 100, "cachedReadTokens": 500, "modelCalls": 1},
+                {"turnId": "partial", "endedAt": (midnight + timedelta(seconds=2)).isoformat(),
+                 "inputTokens": 1500, "outputTokens": 150, "cachedReadTokens": 700, "modelCalls": 2},
+            ]})
+            stats = USAGE.scan_grok(USAGE.range_bounds(), {})["ranges"]
+            self.assertEqual(stats["yesterday"]["usage_calls"], 1)
+            self.assertEqual(stats["today"]["usage_calls"], 2)
+            self.assertEqual(stats["today"]["in"] + stats["today"]["cr"], 1500)
+            self.assertEqual(stats["all"]["usage_calls"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

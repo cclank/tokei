@@ -17,7 +17,8 @@ import { Note, Segmented, SettingsSection, StackedValue, TintToggleRow, ToggleGr
 import { DiagnosticsSection, PricingSection } from "./settings/MaintenanceSections";
 import { ProviderQuotaSection } from "./settings/ProviderQuotaSection";
 import { DoubaoWorkQuotaSection } from "./settings/DoubaoWorkQuotaSection";
-import { TRAY_QUOTA_SOURCES, trayQuotaEnabled } from "../lib/trayQuota";
+import { antigravityTraySettings, TRAY_QUOTA_SOURCES, trayQuotaEnabled } from "../lib/trayQuota";
+import type { Usage } from "../lib/types";
 import { MENU_BAR_CONTENT_KEY, TOKEN_PERIOD_KEY, tokenPeriod, TRAY_TOKEN_SOURCES, trayContent, trayTokenEnabled } from "../lib/trayTokens";
 import { normalizeTrayClickAction, openQuickPanel, TRAY_CLICK_KEY, type TrayClickAction } from "../lib/surface";
 
@@ -225,7 +226,7 @@ function AppearanceSection() {
  * Mac「菜单栏」的对应配置：Windows 通过托盘悬停提示展示额度或 Token，
  * 共用来源和周期偏好；菜单栏文字样式与信息量仅在 Mac 上提供。
  */
-export function TrayQuotaSection() {
+export function TrayQuotaSection({ usage = null }: { usage?: Usage | null } = {}) {
   const content = trayContent();
   return (
     <SettingsSection icon="menubar.rectangle" title={L("托盘显示")}>
@@ -249,22 +250,28 @@ export function TrayQuotaSection() {
         </StackedValue>
         <Note>{L("今日沿用卡片的统计范围。本周期按实际额度重置时间统计：Claude、Codex 为周周期，Grok 为周/月周期。没有匹配的周期记录时显示「—」。")}</Note>
         {getPref("menuBarTokenAntigravity", false) && <Note>{L("Gemini / Antigravity 的今日用量包含 Gemini CLI；本周期为 Antigravity 各周额度池的本机用量合计。")}</Note>}
-      </> : <ToggleGrid>
-        {TRAY_QUOTA_SOURCES.map((source) => (
-          <TintToggleRow
-            key={source.id}
-            name={source.label()}
-            tint={source.tint}
-            on={trayQuotaEnabled(source)}
-            onChange={(enabled) => {
-              setPref(source.key, enabled);
-            }}
-          />
-        ))}
-      </ToggleGrid>}
+      </> : <>
+        <ToggleGrid>
+          {TRAY_QUOTA_SOURCES.map((source) => (
+            <TintToggleRow key={source.id} name={source.label()} tint={source.tint}
+              on={trayQuotaEnabled(source)} onChange={(enabled) => setPref(source.key, enabled)} />
+          ))}
+        </ToggleGrid>
+        <StackedValue title="Antigravity">
+          {antigravityTraySettings(usage).map((source) => (
+            <TintToggleRow key={source.id} name={source.settingsLabel()} tint={source.tint}
+              on={trayQuotaEnabled(source)} onChange={(enabled) => setPref(source.key, enabled)} />
+          ))}
+        </StackedValue>
+      </>}
       <Note>{L("Windows 通过托盘悬停提示展示所选数据。")}</Note>
     </SettingsSection>
   );
+}
+
+function LiveTrayQuotaSection() {
+  const { usage } = useUsageStore();
+  return <TrayQuotaSection usage={usage} />;
 }
 
 /** 「登录时启动」= Windows 的开机自启（tauri-plugin-autostart）。 */
@@ -319,7 +326,7 @@ export default function SettingsPage({ onClose }: { onClose?: () => void } = {})
         </div>
         <div style={column}>
           <AppearanceSection />
-          <TrayQuotaSection />
+          <LiveTrayQuotaSection />
           <PrivacySection />
           <DoubaoWorkQuotaSection />
           <SystemSection />

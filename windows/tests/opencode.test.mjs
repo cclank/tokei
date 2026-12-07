@@ -42,24 +42,33 @@ test("OpenCode keeps its existing usage card for absent, empty, or disabled quot
     assert.ok(opencodeCard.copyable(ctx));
     const html = render(ctx);
     assert.match(html, /今日 总量/);
-    assert.doesNotMatch(html, /OpenCode Go/);
+    assert.doesNotMatch(html, /订阅额度/);
   }
   assert.equal(opencodeCard.active(context({ ranges: {}, quota: {} })), false);
 });
 
-test("OpenCode shows used percentages and reset times below local usage or on their own", () => {
+test("OpenCode shows remaining percentages and reset times below local usage or on their own", () => {
   const withUsage = render(context({ ranges: localRanges, quota }));
-  assert.match(withUsage, /今日 总量.*OpenCode Go/s);
+  assert.match(withUsage, /今日 总量.*订阅额度/s);
   const ctx = context({ quota });
   assert.ok(opencodeCard.active(ctx));
   assert.equal(opencodeCard.copyable(ctx), false);
   const html = render(ctx);
-  assert.match(html, /OpenCode Go \/ Go Plus 额度/);
-  assert.doesNotMatch(html, /今日 总量|暂无数据/);
-  for (const window of quota.windows) {
-    assert.ok(html.includes(`>${window.title}<`));
-    assert.ok(html.includes(`已用 ${window.used_pct}%`));
+  assert.match(html, /订阅额度/);
+  assert.doesNotMatch(html, /今日 总量|暂无数据|已用 \d/);
+  for (const [index, window] of quota.windows.entries()) {
+    const title = ["5h 剩余", "周剩余", "月剩余"][index];
+    const remaining = 100 - window.used_pct;
+    assert.ok(html.includes(`>${title}<`));
+    assert.ok(html.includes(`>${remaining}%<`));
+    assert.ok(html.includes(`width:max(3px, ${remaining}%)`));
     assert.ok(html.includes(reset(window.reset)));
+  }
+  assert.doesNotMatch(html, />Go(?: Plus)?</);
+  for (const plan of ["Go", "Go Plus"]) {
+    const known = render(context({ quota: { ...quota, plan } }));
+    assert.ok(known.includes(`>${plan}<`));
+    assert.doesNotMatch(known, /Go \/ Go Plus/);
   }
 });
 
@@ -70,7 +79,7 @@ test("OpenCode shows each throughput metric once beside quota", () => {
   assert.equal(html.match(/>TTFT 中位数</g)?.length, 1);
   assert.match(html, /100 tok\/s/);
   assert.match(html, /1\.2s/);
-  assert.match(html, /OpenCode Go \/ Go Plus 额度/);
+  assert.match(html, /订阅额度/);
 });
 
 test("OpenCode keeps stale readings for current windows and hides pre-reset percentages", () => {
@@ -78,8 +87,8 @@ test("OpenCode keeps stale readings for current windows and hides pre-reset perc
   for (const stale of [false, true]) {
     const html = render(context({ quota: { ...quota, windows, stale } }));
     assert.match(html, /已重置/);
-    assert.doesNotMatch(html, /已用 20%/);
-    assert.match(html, /已用 45%/);
+    assert.doesNotMatch(html, />80%</);
+    assert.match(html, />55%</);
     assert.match(html, stale ? /上次读到/ : /额度更新于/);
   }
 });
@@ -96,7 +105,7 @@ test("OpenCode quota failures show a status even when there are no local session
     assert.ok(opencodeCard.active(ctx));
     const html = render(ctx);
     assert.match(html, message);
-    assert.doesNotMatch(html, /已用 \d/);
+    assert.doesNotMatch(html, /订阅额度|>\d+%</);
   }
 });
 

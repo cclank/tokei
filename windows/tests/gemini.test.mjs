@@ -7,7 +7,9 @@ import { testRuntime } from "./runtime.mjs";
 const runtime = await testRuntime();
 after(() => runtime.close());
 const { geminiCard } = await runtime.load("src/cards/gemini.tsx");
+const { codexCard, EMPTY_CODEX_RANGE } = await runtime.load("src/cards/codex.tsx");
 const { ModelDisclosure, ModelDetailRow } = await runtime.load("src/ui/models.tsx");
+const { MetricGrid } = await runtime.load("src/ui/kit.tsx");
 
 test("Gemini model details preserve cache hit and show thinking as reasoning", () => {
   const model = {
@@ -30,4 +32,40 @@ test("Gemini model details preserve cache hit and show thinking as reasoning", (
   assert.match(html, /缓存读/);
   assert.match(html, /推理/);
   assert.doesNotMatch(html, /缓存写/);
+});
+
+test("Gemini uses the range and model rates and explains how streamed thinking is timed", () => {
+  const name = "Gemini 4 Neon";
+  const range = {
+    in: 0, out: 3166, thoughts: 550, cached: 0, cost: 0, sessions: 1,
+    models: [{ name, in: 0, out: 3066, thoughts: 500, cached: 0, cost: 0 }],
+    perf: { n: 2, tps: 54.6, tn: 2, ttft: 10.5, models: { [name]: { n: 1, tps: 53.8 } } },
+  };
+  const ctx = { usage: { gemini: { ranges: { week: range } } }, range: "week", rangeLabel: "本周" };
+  const element = geminiCard.render(ctx);
+  const children = element.type(element.props).props.children;
+  const metrics = children.find(child => child?.type === MetricGrid).props.extra;
+  const speed = metrics.find(m => m.label === "平均输出速度");
+  assert.equal(speed.value, "55 tok/s");
+  assert.match(speed.help, /2 个有效请求/);
+  assert.match(speed.help, /包含流中的思考时间/);
+  assert.equal(children.find(child => child?.type === ModelDisclosure).props.rows[0].perf.tps, 53.8);
+});
+
+test("switching to Antigravity keeps Codex ledger tokens visible after live sessions disappear", () => {
+  const range = { ...EMPTY_CODEX_RANGE, in: 4_000, cached: 321, out: 123, sessions: 0 };
+  const usage = {
+    codex: { ranges: { today: range } },
+    gemini: { ranges: { today: { in: 900, out: 55, cached: 100, thoughts: 7, sessions: 1 } } },
+    antigravity: { available: true, windows: [{ id: "antigravity-gemini-weekly", used_pct: 30 }] },
+  };
+  const ctx = {
+    usage, range: "today", rangeLabel: "今日", refreshing: false,
+    pref: (_key, fallback) => fallback,
+  };
+  assert.equal(codexCard.active(ctx), true);
+  assert.equal(geminiCard.active(ctx), true);
+  const html = renderToStaticMarkup(codexCard.render(ctx));
+  assert.match(html, />4K<.*今日 总量/);
+  assert.match(html, />321<.*输出/);
 });

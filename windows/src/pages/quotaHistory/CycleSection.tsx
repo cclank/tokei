@@ -54,13 +54,18 @@ function CyclePlaceholder({ text }: { text: string }) {
   );
 }
 
-function CycleProgress({ used, tint }: { used: number; tint: RGB }) {
+function CycleProgress({ used, tint, cachedAt }: { used: number; tint: RGB; cachedAt?: number | null }) {
   const ratio = Math.min(Math.max(used, 0), 100) / 100;
   return (
     <HStack gap={8}>
       <div style={{ flex: 1, height: 7, borderRadius: 3.5, background: "rgba(255, 255, 255, 0.08)", position: "relative", overflow: "hidden" }}>
         <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${ratio * 100}%`, borderRadius: 3.5, background: rgba(tint, 0.85) }} />
       </div>
+      {cachedAt != null && (
+        <span style={{ fontSize: fs(9), fontFamily: MONO, color: T.tertiary, whiteSpace: "nowrap" }}>
+          {L("上次读到 · %@", Fmt.reset(cachedAt))}
+        </span>
+      )}
       <span
         style={{
           fontSize: fs(10),
@@ -95,7 +100,9 @@ function CycleCard({ cycle }: { cycle: QuotaCycle }) {
         <Spacer />
         <span style={{ fontSize: fs(9.5), color: T.tertiary, whiteSpace: "nowrap" }}>{L("%@ 后回满", Fmt.countdown(cycle.end))}</span>
       </HStack>
-      {cycle.used_pct != null && <CycleProgress used={cycle.used_pct} tint={tint} />}
+      {cycle.used_pct != null
+        ? <CycleProgress used={cycle.used_pct} tint={tint} cachedAt={cycle.cached_reading_at} />
+        : <span style={{ fontSize: fs(9.5), color: T.tertiary }}>{L("暂未获取到额度数据")}</span>}
       <HStack gap={8} align="baseline">
         <VStack gap={2}>
           <span style={{ fontSize: fs(9.5), color: T.tertiary }}>{L("这个周期已经用了")}</span>
@@ -113,7 +120,8 @@ function CycleCard({ cycle }: { cycle: QuotaCycle }) {
         <Spacer />
         {projected != null && (
           <VStack gap={2} style={{ alignItems: "flex-end" }}>
-            <span style={{ fontSize: fs(9.5), color: T.tertiary, whiteSpace: "nowrap" }}>{L("照这个用法，整个周期约")}</span>
+            <span title={L("按本周期已记录用量与额度比例折算，估算随模型组合和设备覆盖变化。")}
+              style={{ fontSize: fs(9.5), color: T.tertiary, whiteSpace: "nowrap" }}>{L("用满额度约")}</span>
             <span style={{ fontSize: fs(17), fontWeight: 700, fontFamily: ROUNDED, color: T.secondary, whiteSpace: "nowrap" }}>
               {Fmt.human(projected)}
             </span>

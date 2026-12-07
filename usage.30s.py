@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=27
+# TOKEI_COLLECTOR_REVISION=36
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -7,7 +7,7 @@
 # <swiftbar.runInBash>false</swiftbar.runInBash>
 #
 # 数据主要读自本地会话日志,不改动任何 CLI；Codex 额度会短缓存查询官方 live usage。
-# Grok 额度默认只读本地 unified.jsonl billing 日志；实时账单接口需显式开启
+# Grok 额度默认只读本地 unified.jsonl billing 日志；实时查询需显式开启
 # (config grok_live_quota_enabled 或 TOKEI_GROK_LIVE_QUOTA=1)。
 # 千问办公额度同样默认关闭；开启后仅访问官方桌面端的 127.0.0.1 MCP 适配器，
 # 不读取或解密账号凭据 (config qwenwork_quota_enabled 或 TOKEI_QWENWORK_QUOTA=1)。
@@ -367,8 +367,7 @@ _DEFAULT_PRICES = {
     "anthropic/claude-fable-5.2":   {"in": 8.0,   "out": 40.0, "cache_read": 0.20,   "cache_write": 10.0},
     "anthropic/claude-fable-5.1":   {"in": 10.0,  "out": 50.0, "cache_read": 0.25,   "cache_write": 12.5, "write1h": 20.0},
     "anthropic/claude-sonnet-5":    {"in": 2.0,   "out": 10.0, "cache_read": 0.2,    "cache_write": 2.5},
-    # OpenRouter 目录还没收录 Sonnet 5.5；官方价与 Sonnet 5 相同。收录后以目录为准。
-    "anthropic/claude-sonnet-5.5":  {"in": 2.0,   "out": 10.0, "cache_read": 0.2,    "cache_write": 2.5},
+    "anthropic/claude-sonnet-5.5":  {"in": 2.0,   "out": 10.0, "cache_read": 0.1,    "cache_write": 2.5},
     # Anthropic 官方价（2026-10-08 核对）。新一代刚发布时 OpenRouter 目录常常还没收录，
     # 查不到就会沿用上一代的价——Haiku 5.5 会被按 Haiku 4.5 计成 10 倍。收录后以目录为准。
     "anthropic/claude-opus-5.5":    {"in": 4.0,   "out": 20.0, "cache_read": 0.2,    "cache_write": 5.0},
@@ -390,11 +389,10 @@ _DEFAULT_PRICES = {
     "deepseek/deepseek-v4-pro":      {"in": 0.66,  "out": 1.98, "cache_read": 0.022,  "cache_write": 0.0},
     "google/gemini-3.5-flash":       {"in": 1.5,   "out": 9.0,  "cache_read": 0.15,   "cache_write": 0.0833},
     "google/gemini-3.1-pro-preview": {"in": 2.0,   "out": 12.0, "cache_read": 0.2,    "cache_write": 0.375},
-    # Gemini 4 Standard API rates checked 2026-11-17; Carbon/Argon promotional
-    # rates run through November 30. The online catalog supplies later updates.
-    # https://aistudio.google.com/docs/pricing
-    "google/gemini-4-carbon":      {"in": 2.0,   "out": 10.0, "cache_read": 0.1,    "cache_write": 0.0},
-    "google/gemini-4-argon":       {"in": 2.0,   "out": 10.0, "cache_read": 0.1,    "cache_write": 0.0},
+    # Standard API rates verified 2026-12-07: https://aistudio.google.com/docs/pricing
+    "google/gemini-4-neon":        {"in": 3.0,   "out": 15.0, "cache_read": 0.15,   "cache_write": 0.0},
+    "google/gemini-4-carbon":      {"in": 4.0,   "out": 20.0, "cache_read": 0.2,    "cache_write": 0.0},
+    "google/gemini-4-argon":       {"in": 4.0,   "out": 20.0, "cache_read": 0.2,    "cache_write": 0.0},
     "google/gemini-4-hydrogen":    {"in": 1.5,   "out": 7.5,  "cache_read": 0.075,  "cache_write": 0.0},
     "x-ai/grok-4.6":                 {"in": 2.0,   "out": 6.0,  "cache_read": 0.5,    "cache_write": 0.0},
     "x-ai/grok-4.5":                 {"in": 2.0,   "out": 6.0,  "cache_read": 0.3,    "cache_write": 0.0},
@@ -482,7 +480,8 @@ def _load_json(path, default):
         return default
 
 
-_PRICING_DB = _load_json(PRICING_FILE, {}).get("models", {})
+_PRICING_CATALOG = _load_json(PRICING_FILE, {})
+_PRICING_DB = _PRICING_CATALOG.get("models", {})
 
 
 def _valid_price_number(value):
@@ -518,18 +517,40 @@ _BUILTIN_OVERRIDE_MODELS = {
         "in": 4.0, "out": 20.0, "cache_read": 0.4, "cache_write": 5.0,
     },
 }
+_ANTIGRAVITY_EFFORT_ALIASES = {}
+for model_id, levels in (
+    ("google/gemini-4-neon", ("low", "medium", "high", "xhigh")),
+    ("google/gemini-4-carbon", ("low", "medium", "high")),
+    ("google/gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
+    ("anthropic/claude-opus-5.5", ("low", "medium", "high")),
+    ("anthropic/claude-sonnet-5.5", ("low", "medium", "high")),
+):
+    provider, bare = model_id.split("/", 1)
+    for stem in dict.fromkeys((bare, bare.replace(".", "-"))):
+        for level in levels:
+            _ANTIGRAVITY_EFFORT_ALIASES[f"{stem}-{level}"] = model_id
+            if provider == "google":
+                _ANTIGRAVITY_EFFORT_ALIASES[f"{stem}-tiered-{level}"] = model_id
+
 _ANTIGRAVITY_MODEL_ALIASES = {
-    # https://antigravity.google/docs/models#orchestrator
-    # The paid Pro planner is Argon; the Ultra planner is Carbon. Both use
-    # Hydrogen for implementation. Preserve the logged role as the display name.
+    # Keep the role names and prices of historical planner/executor records.
+    # https://antigravity.google/docs/models/#orchestrator
     "gemini-pro-orchestrator-g1-pro": "google/gemini-4-argon",
     "gemini-pro-orchestrator-argon": "google/gemini-4-argon",
     "gemini-pro-orchestrator": "google/gemini-4-carbon",
+    "gemini-pro-orchestrator-neon": "google/gemini-4-neon",
     "gemini-flash-worker-agy": "google/gemini-4-hydrogen",
 }
+_ANTIGRAVITY_PRICING_MODELS = frozenset(
+    (*_ANTIGRAVITY_MODEL_ALIASES.values(), *_ANTIGRAVITY_EFFORT_ALIASES.values())
+)
+_catalog_meta = _PRICING_CATALOG.get("_meta")
+_catalog_updated = _catalog_meta.get("updated_at") if isinstance(_catalog_meta, dict) else None
+
 _BUILTIN_OVERRIDE_ALIASES = {
     **_ANTIGRAVITY_MODEL_ALIASES,
-    **{f"google/{alias}": model for alias, model in _ANTIGRAVITY_MODEL_ALIASES.items()},
+    **{f"{model.split('/', 1)[0]}/{alias}": model
+       for alias, model in _ANTIGRAVITY_MODEL_ALIASES.items()},
     "gpt-5.6": "openai/gpt-5.6-sol",
     "qwen3.8-max-0902": "qwen/qwen3.8-max",
     "qwen3.8-max-2026-09-02": "qwen/qwen3.8-max",
@@ -545,6 +566,10 @@ def _merge_pricing_overrides(overrides, official=None):
     official = _OFFICIAL_PRICING_DB if official is None else official
     fields = ("in", "out", "cache_read", "cache_write")
     models = {model: dict(price) for model, price in _BUILTIN_OVERRIDE_MODELS.items()}
+    # A stale catalog can still contain the old promotional prices. The
+    # verified defaults take precedence until the catalog refreshes.
+    if str(_catalog_updated or "")[:10] < "2026-12-07":
+        models.update({model: dict(_DEFAULT_PRICES[model]) for model in _ANTIGRAVITY_PRICING_MODELS})
     for model, price in official.items():
         models[model] = {**models.get(model, {}),
                          **{key: price[key] for key in fields if key in price}}
@@ -557,6 +582,9 @@ def _merge_pricing_overrides(overrides, official=None):
                 models[model] = {**models.get(model, {}), **price}
     aliases = dict(user_aliases) if isinstance(user_aliases, dict) else {}
     aliases.update(_BUILTIN_OVERRIDE_ALIASES)
+    aliases.update(_ANTIGRAVITY_EFFORT_ALIASES)
+    aliases.update({f"{model.split('/', 1)[0]}/{alias}": model
+                    for alias, model in _ANTIGRAVITY_EFFORT_ALIASES.items()})
     return models, aliases
 
 
@@ -1684,8 +1712,9 @@ def _ledger_perf_values(left, right, subtract=False):
         for field in ("o", "n"):
             value = int(a.get(field, 0) or 0) + sign * int(b.get(field, 0) or 0)
             stats[field] = max(value, 0)
-        if "en" in a or "en" in b:
-            stats["en"] = max(int(a.get("en", 0) or 0) + sign * int(b.get("en", 0) or 0), 0)
+        for field in ("en", "estimated"):
+            if field in a or field in b:
+                stats[field] = max(int(a.get(field, 0) or 0) + sign * int(b.get(field, 0) or 0), 0)
         stats["g"] = max(round(float(a.get("g", 0) or 0) + sign * float(b.get("g", 0) or 0), 3), 0.0)
         for key in ("th", "t"):
             hist_a, hist_b = a.get(key), b.get(key)
@@ -2204,20 +2233,23 @@ def _perf_ttft_bounds(bucket):
             _PERF_TTFT_BASE * _PERF_TTFT_RATIO ** bucket)
 
 
-def _perf_add(perf, model, out_tokens, gen_seconds, ttft_seconds=None, *, includes_wait=False):
+def _perf_add(perf, model, out_tokens, gen_seconds, ttft_seconds=None, *, includes_wait=False,
+              samples=1, estimated=False):
     try:
         out = int(out_tokens or 0)
         gen = float(gen_seconds or 0)
     except (TypeError, ValueError, OverflowError):
         return False
-    if out < _PERF_MIN_OUTPUT or not 0.2 < gen <= _PERF_MAX_SECONDS or out / gen > _PERF_MAX_TPS:
+    if samples < 1 or out < _PERF_MIN_OUTPUT or not 0.2 < gen <= _PERF_MAX_SECONDS or out / gen > _PERF_MAX_TPS:
         return False
     stats = perf.setdefault(model or "unknown", {"o": 0, "g": 0.0, "n": 0})
     stats["o"] += out
     stats["g"] = round(stats["g"] + gen, 3)
-    stats["n"] += 1
+    stats["n"] += samples
     if includes_wait:
-        stats["en"] = stats.get("en", 0) + 1
+        stats["en"] = stats.get("en", 0) + samples
+    if estimated:
+        stats["estimated"] = stats.get("estimated", 0) + samples
     try:
         ttft = float(ttft_seconds) if ttft_seconds is not None else None
     except (TypeError, ValueError):
@@ -2237,8 +2269,9 @@ def _perf_merge(dst, src):
         target["o"] += int(stats.get("o", 0) or 0)
         target["g"] = round(target["g"] + float(stats.get("g", 0) or 0), 3)
         target["n"] += int(stats.get("n", 0) or 0)
-        if stats.get("en"):
-            target["en"] = int(target.get("en", 0) or 0) + int(stats["en"])
+        for field in ("en", "estimated"):
+            if stats.get(field):
+                target[field] = int(target.get(field, 0) or 0) + int(stats[field])
         for key in ("th", "t"):
             for bucket, count in (stats.get(key) or {}).items():
                 hist = target.setdefault(key, {})
@@ -2316,10 +2349,13 @@ def _perf_summary(perf, name=None):
         if not stats or not stats.get("g"):
             return None
         hist = _perf_ttft_histogram(stats)
-        return {"tps": round(stats["o"] / stats["g"], 1), "ttft": _perf_ttft_median(hist),
-                "n": stats["n"], "o": stats["o"], "g": round(stats["g"], 3),
-                "tn": sum(hist.values()), "th": {str(bucket): hist[bucket] for bucket in sorted(hist)},
-                "en": min(int(stats.get("en", 0) or 0), stats["n"])}
+        row = {"tps": round(stats["o"] / stats["g"], 1), "ttft": _perf_ttft_median(hist),
+               "n": stats["n"], "o": stats["o"], "g": round(stats["g"], 3),
+               "tn": sum(hist.values()), "th": {str(bucket): hist[bucket] for bucket in sorted(hist)},
+               "en": min(int(stats.get("en", 0) or 0), stats["n"])}
+        if stats.get("estimated"):
+            row["estimated"] = min(int(stats["estimated"]), stats["n"])
+        return row
 
     overall = one(total.get("*"))
     if not overall:
@@ -5855,12 +5891,12 @@ def _parse_proto_fields(data):
     return fields
 
 
-# gen_metadata.data 的字段号是逆向出来的,没有官方 schema:
+# Antigravity 2.36.0 的本机 protobuf 描述符与生成记录一致：
 # 1 = 单次生成记录,其中 19=模型名,
 #     4={2:输入(不含缓存), 3:输出(含思考), 5:缓存读, 9:思考, 10:回复},本机 38/38 条满足 3 = 9 + 10,
 #     11=首字延迟、12=首字到结束的流式时长(google.protobuf.Duration{1:秒, 2:纳秒}),
 # 9→4→1 = 生成开始时间(秒)。Google 一改编号这里就会静默解出错数,所以下面做了上界校验。
-# 思考是在首字之前、不外露地生成的,所以速度 = 回复 token / 流式时长。
+# 速度 = 回复 token / 完整流式时长，包含流中的思考。首个流式 token 之前的等待单列 TTFT。
 _ANTIGRAVITY_MAX_TOKENS = 100_000_000  # 单次生成的 token 上界,超了就是解析错位
 _ANTIGRAVITY_MIN_TS = 1_577_836_800    # 2020-01-01,更早的时间戳必然是错位
 
@@ -5872,7 +5908,7 @@ def _proto_duration_seconds(data):
             seconds = value
         elif wt == 0 and fn == 2:
             nanos = value
-    return seconds + nanos / 1e9
+    return seconds + nanos / 1e9 if nanos < 1_000_000_000 else None
 
 
 def _antigravity_gen_step(record, fallback_ts=None):
@@ -5922,7 +5958,7 @@ def _antigravity_gen_step(record, fallback_ts=None):
         ts_sec = fallback_ts
     if not isinstance(ts_sec, int) or not (_ANTIGRAVITY_MIN_TS <= ts_sec <= 1 << 34):
         return None
-    if max(inp, out, cached, thoughts) > _ANTIGRAVITY_MAX_TOKENS:
+    if max(inp, out, cached, thoughts, response or 0) > _ANTIGRAVITY_MAX_TOKENS:
         return None
     if not model or len(model) > 120 or not model.isprintable():
         model = "unknown"
@@ -5960,6 +5996,7 @@ def _load_antigravity_db(path):
     conn = None
     try:
         conn = _sqlite_open_readonly(path, timeout=1)
+        conn.execute("BEGIN")
         rows = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").fetchall()
         try:
             step_rows = conn.execute("SELECT idx, metadata FROM steps").fetchall()
@@ -6136,7 +6173,7 @@ def _load_gemini_usage_file(path):
 _GEMINI_PARSE_VERSION = 3
 # Pricing migration is independent of token parsing: existing source DBs may
 # contain only part of a retained day and must not replace its historical total.
-_ANTIGRAVITY_ROLE_PRICING_VERSION = 1
+_ANTIGRAVITY_ROLE_PRICING_VERSION = 2
 
 
 def _gemini_event_cost(model, inp, out, cached, thoughts):
@@ -6146,14 +6183,16 @@ def _gemini_event_cost(model, inp, out, cached, thoughts):
             + (out + thoughts) * price["out"]) / 1e6
 
 
-def _reprice_antigravity_day(day):
-    if day.get("_role_pricing_version", 0) >= _ANTIGRAVITY_ROLE_PRICING_VERSION:
+def _reprice_antigravity_day(day, changed_models):
+    upgrading = day.get("_role_pricing_version", 0) < _ANTIGRAVITY_ROLE_PRICING_VERSION
+    if not upgrading and not changed_models:
         return False
     delta = 0.0
     matched = False
     for model, usage in (day.get("models") or {}).items():
-        normalized = _normalize(model)
-        if not normalized or normalized.removeprefix("google/") not in _ANTIGRAVITY_MODEL_ALIASES:
+        if (_override_alias(model) or _normalize(model)) not in _ANTIGRAVITY_PRICING_MODELS:
+            continue
+        if not upgrading and not _pricing_model_keys(model).intersection(changed_models):
             continue
         cost = _gemini_event_cost(model, usage.get("in", 0), usage.get("out", 0),
                                   usage.get("cached", 0), usage.get("thoughts", 0))
@@ -6166,19 +6205,20 @@ def _reprice_antigravity_day(day):
     return matched
 
 
-def _reprice_antigravity_ledger():
-    """Correct retained role-model costs even when the source DB was removed."""
+def _reprice_antigravity_ledger(changed_models=()):
+    """Reprice retained model totals without needing the original source DB."""
+    changed_models = {str(model).strip().lower() for model in changed_models if model}
     changed_days = set()
     for dk, day in _load_ledger().get("tools", {}).get("gemini", {}).items():
         for record in (day, *(day.get("_sources") or {}).values()):
-            if _reprice_antigravity_day(record):
+            if _reprice_antigravity_day(record, changed_models):
                 changed_days.add(dk)
     if changed_days:
         _ledger_mark_dirty(changed_days)
 
 
 def scan_gemini(bounds, cache):
-    _reprice_antigravity_ledger()
+    _reprice_antigravity_ledger(cache.get("_pricing_changed_models") or ())
     ledger_touch("gemini")
     fc = cache.setdefault("gemini", {})
     files = _gemini_session_files()
@@ -6195,8 +6235,10 @@ def scan_gemini(bounds, cache):
         signature = (_sqlite_signature(path) if is_db
                      else f"{stat.st_mtime_ns}:{stat.st_size}")
         entry = fc.get(path)
+        # Released caches already store the full stream. Refresh only the local
+        # preview that subtracted thinking from its cached per-request durations.
         if (entry and entry.get("sig") == signature and entry.get("v") == _GEMINI_PARSE_VERSION
-                and (not is_db or entry.get("db_identity_checked"))):
+                and (not is_db or (entry.get("db_identity_checked") and entry.get("reply_timing_v") != 1))):
             continue
         parsed = _load_gemini_usage_file(path)
         if parsed is None:
@@ -6444,6 +6486,8 @@ def _grok_usage_record(obj):
 
 
 def _grok_usage_cost(record, model):
+    if record.get("cost_usd_ticks") is not None:
+        return record["cost_usd_ticks"] / 10_000_000_000
     price_id = _pricing_id(model)
     if not price_id:
         return 0.0
@@ -6451,18 +6495,76 @@ def _grok_usage_cost(record, model):
     cost = (
         int(record.get("in", 0) or 0) * price["in"]
         + int(record.get("cr", 0) or 0) * price["cache_read"]
+        + int(record.get("cw", 0) or 0) * price["cache_write"]
         + (int(record.get("out", 0) or 0) + int(record.get("reason", 0) or 0))
         * price["out"]
     ) / 1_000_000
     # Grok 4.6 bills the whole request at double price once prompt tokens reach 200K.
-    prompt_tokens = int(record.get("in", 0) or 0) + int(record.get("cr", 0) or 0)
-    if price_id == "x-ai/grok-4.6" and prompt_tokens >= 200_000:
+    prompt_tokens = sum(int(record.get(key, 0) or 0) for key in ("in", "cr", "cw"))
+    if price_id == "x-ai/grok-4.6" and record.get("calls", 1) == 1 and prompt_tokens >= 200_000:
         cost *= 2
     return cost
 
 
-# 2：复用前核对文件身份和内容边界，兼容 Windows 原地改写时的时间戳精度。
-_GROK_USAGE_VERSION = 2
+_GROK_USAGE_VERSION = 3  # 逐轮计时和旧版逐调用用量共用日志的增量读取。
+_GROK_GENERATING_PHASES = {"thinking", "responding"}
+_GROK_PHASE_CLOCK_TOLERANCE = 0.2
+_GROK_TURN_MATCH_SECONDS = 2
+
+
+def _grok_complete_timing(phases, finished, elapsed_ms):
+    start = finished - elapsed_ms / 1000
+    previous_time, previous_phase = start, "waiting_model"
+    seconds, calls = 0.0, 0
+    for stamp, before, after, duration in phases:
+        if stamp < start:
+            continue
+        # 用相邻时间戳核对阶段计时，跳过缺行、计时未重置或时钟突变的轮次。
+        phase_delta = stamp - previous_time
+        if phase_delta < 0 or abs(phase_delta - duration) > _GROK_PHASE_CLOCK_TOLERANCE:
+            return None
+        if before in _GROK_GENERATING_PHASES or previous_phase in _GROK_GENERATING_PHASES:
+            if before != previous_phase:
+                return None
+        if before in _GROK_GENERATING_PHASES:
+            seconds += duration
+        if before == "waiting_model" and after in _GROK_GENERATING_PHASES:
+            calls += 1
+        previous_time, previous_phase = stamp, after
+    if calls and previous_time <= finished:
+        return {"start": start, "last": previous_time, "phase": previous_phase,
+                "time": finished, "seconds": round(seconds, 3), "calls": calls}
+    return None
+
+
+def _grok_collect_timing(obj, pending, timings):
+    msg = obj.get("msg")
+    if msg not in ("turn.phase_transition", "turn.complete"):
+        return
+    sid, pid, ctx = obj.get("sid"), obj.get("pid"), obj.get("ctx")
+    stamp = parse_ts(obj.get("ts") or "")
+    if not isinstance(sid, str) or not sid or type(pid) is not int or not isinstance(ctx, dict) or not stamp:
+        return
+    stream = f"{sid}:{pid}"
+    if msg == "turn.phase_transition":
+        before, after = ctx.get("from"), ctx.get("to")
+        duration = _provider_number(ctx.get("phase_elapsed_ms"))
+        if not isinstance(before, str) or not isinstance(after, str) or duration is None or duration < 0:
+            return
+        phase = (stamp.timestamp(), before, after, duration / 1000)
+        phases = pending.setdefault(stream, [])
+        if not phases or tuple(phases[-1]) != phase:
+            phases.append(phase)
+        return
+    phases = pending.pop(stream, [])
+    elapsed = _provider_number(ctx.get("elapsed_ms"))
+    if not phases or ctx.get("ok") is not True or elapsed is None or not 0 < elapsed <= _PERF_MAX_SECONDS * 1000:
+        return
+    if ctx.get("was_cancelling") or ctx.get("send_now_cancel") or ctx.get("removed_from_queue"):
+        return
+    timing = _grok_complete_timing(phases, stamp.timestamp(), elapsed)
+    if timing:
+        timings.append(dict(timing, sid=sid, pid=pid))
 
 
 def _load_grok_usage_records(cache):
@@ -6472,7 +6574,12 @@ def _load_grok_usage_records(cache):
     try:
         stat = os.stat(GROK_LOG)
     except OSError:
-        if cache.pop("grok_usage", None) is not None:
+        if old.get("timings"):
+            retained = {"version": _GROK_USAGE_VERSION, "timings": old["timings"]}
+            if retained != old:
+                cache["grok_usage"] = retained
+                cache["_dirty"] = True
+        elif cache.pop("grok_usage", None) is not None:
             cache["_dirty"] = True
         return []
 
@@ -6499,6 +6606,10 @@ def _load_grok_usage_records(cache):
         cached_records = []
     records = [record for record in cached_records if isinstance(record, dict)] \
         if append_from is not None else []
+    # A new log file should not discard the timing of an already completed turn.
+    timings = list(old.get("timings", ()))
+    pending = ({stream: list(phases) for stream, phases in old.get("pending_timings", {}).items()}
+               if append_from is not None else {})
     seen = {record.get("id") for record in records if record.get("id")}
     parse_start = append_from or 0
     try:
@@ -6512,6 +6623,9 @@ def _load_grok_usage_records(cache):
                     obj = json.loads(raw.decode("utf-8", errors="ignore"))
                 except Exception:
                     continue
+                if not isinstance(obj, dict):
+                    continue
+                _grok_collect_timing(obj, pending, timings)
                 record = _grok_usage_record(obj)
                 if record and record["id"] not in seen:
                     records.append(record)
@@ -6519,6 +6633,7 @@ def _load_grok_usage_records(cache):
     except OSError:
         return records
 
+    oldest_pending = _time.time() - _PERF_MAX_SECONDS
     updated = {
         "version": _GROK_USAGE_VERSION,
         "sig": signature,
@@ -6526,11 +6641,163 @@ def _load_grok_usage_records(cache):
         "parsed_size": complete_offset,
         "parsed_guard": complete_guard,
         "records": records,
+        "timings": list({(timing["sid"], timing["pid"], timing["time"]): timing
+                         for timing in timings}.values()),
+        "pending_timings": {stream: phases for stream, phases in pending.items()
+                            if phases and phases[-1][0] >= oldest_pending},
     }
     if updated != old:
         cache["grok_usage"] = updated
         cache["_dirty"] = True
     return records
+
+
+def _grok_saved_counters(value):
+    keys = ("inputTokens", "outputTokens", "cachedReadTokens", "cacheCreationTokens",
+            "reasoningTokens", "modelCalls")
+    return tuple(_provider_usage_int(value.get(key)) for key in keys)
+
+
+def _read_grok_saved_usage(path):
+    data = _load_json(path, {})
+    if not isinstance(data, dict):
+        return None
+    sid, raw_turns = data.get("sessionId"), data.get("turns")
+    if not isinstance(sid, str) or not sid or not isinstance(raw_turns, list):
+        return None
+    metadata = _load_json(os.path.join(os.path.dirname(path), "meta.json"), {})
+    workspaces = metadata.get("workspacePaths") if isinstance(metadata, dict) else None
+    project = next((value for value in workspaces if isinstance(value, str) and os.path.isabs(value)), "") \
+        if isinstance(workspaces, list) else ""
+    turns = []
+    for index, turn in enumerate(raw_turns):
+        if not isinstance(turn, dict):
+            continue
+        end = parse_ts(turn.get("endedAt") or "")
+        if end is None:
+            continue
+        counts = _grok_saved_counters(turn)
+        if counts[0] + counts[1] == 0:
+            continue
+        model = turn.get("primaryModelId")
+        if not isinstance(model, str) or not 0 < len(model) <= 200:
+            model = "grok"
+        model_usage = turn.get("modelUsage")
+        models = [(name, row) for name, row in model_usage.items()
+                  if isinstance(name, str) and 0 < len(name) <= 200 and isinstance(row, dict)] \
+            if isinstance(model_usage, dict) else []
+        grouped_counts = tuple(map(sum, zip(*(_grok_saved_counters(row) for _, row in models))))
+        turn_cost = _provider_integer(turn.get("costUsdTicks"))
+        if len(models) == 1 and grouped_counts == counts and turn_cost is not None:
+            models = [(models[0][0], turn)]
+        else:
+            model_cost = sum(_provider_integer(row.get("costUsdTicks")) or 0 for _, row in models)
+            if grouped_counts != counts or (turn_cost is not None and model_cost != turn_cost):
+                models = [(model if len(models) <= 1 else "unknown", turn)]
+        records = []
+        for name, row in models:
+            inp, out, read, written, reason, calls = _grok_saved_counters(row)
+            read = min(read, inp)
+            written = min(written, inp - read)
+            reason = min(reason, out)
+            record = {"ts": end.isoformat(), "sid": sid, "model": name, "in": inp - read - written,
+                      "cr": read, "cw": written, "out": out - reason, "reason": reason, "calls": calls}
+            ticks = _provider_integer(row.get("costUsdTicks"))
+            if ticks is not None and ticks >= 0:
+                record["cost_usd_ticks"] = ticks
+            records.append(record)
+        turn_id = turn.get("turnId")
+        identity = turn_id if isinstance(turn_id, str) and turn_id else index
+        turns.append({"time": end.timestamp(), "id": identity, "records": records})
+    return {"sid": sid, "project": project, "turns": turns}
+
+
+def _merge_grok_saved_usage(cache, inference, sessions):
+    from bisect import bisect_left, bisect_right
+    layouts = ((GROK_DIR, "*", "*"), (GROK_HOME, "agent-host", "sessions", "*"),
+               (GROK_HOME, "agent-host-daemon", "sessions", "*"))
+    paths = {path for layout in layouts for path in glob.glob(os.path.join(*layout, "usage.json"))}
+    files = cache.setdefault("grok_saved_usage", {})
+    by_session = {}
+    for path in sorted(paths):
+        try:
+            modified = os.stat(path).st_mtime_ns
+        except OSError:
+            continue
+        sig = _grok_file_signature((path, os.path.join(os.path.dirname(path), "meta.json")))
+        entry = files.get(path)
+        if not isinstance(entry, dict) or entry.get("sig") != sig:
+            entry = _read_grok_saved_usage(path)
+            if entry is None:
+                continue
+            entry["sig"] = sig
+            files[path] = entry
+            cache["_dirty"] = True
+        rank = (max((turn["time"] for turn in entry["turns"]), default=0),
+                len(entry["turns"]), bool(entry["project"]), modified)
+        current = by_session.get(entry["sid"])
+        if current is None or rank > current[0]:
+            by_session[entry["sid"]] = (rank, entry)
+    for path in files.keys() - paths:
+        del files[path]
+        cache["_dirty"] = True
+
+    if not by_session:
+        return inference
+    timings_by_session = {}
+    for timing in cache.get("grok_usage", {}).get("timings", ()):
+        timings_by_session.setdefault(timing["sid"], []).append(timing)
+    # Match the older inference log to the completed turns by time, including
+    # turns crossing midnight. Keep its per-call detail when both cover a turn.
+    observed = {}
+    for index, row in enumerate(inference):
+        stamp = parse_ts(row["ts"])
+        if stamp is not None:
+            observed.setdefault(row["sid"], []).append((stamp.timestamp(), index))
+    candidates = []
+    seen = set()
+    for sid, (_rank, entry) in by_session.items():
+        matches = sorted(observed.get(sid, ()))
+        times = [stamp for stamp, _index in matches]
+        timings = sorted(timings_by_session.get(sid, ()), key=lambda item: item["time"])
+        completion_times = [timing["time"] for timing in timings]
+        previous = 0.0
+        for turn in sorted(entry["turns"], key=lambda item: item["time"]):
+            end = turn["time"]
+            first, last = bisect_right(times, previous), bisect_right(times, end)
+            previous_end, previous = previous, end
+            turn_id = turn["id"]
+            identity = (turn_id, end) if isinstance(turn_id, str) else (sid, end, turn_id)
+            records = turn["records"]
+            covered_indexes = [index for _stamp, index in matches[first:last]]
+            saved_calls = sum(row["calls"] for row in records)
+            saved_total = sum(token_total(row) for row in records)
+            logged_total = sum(token_total(inference[index]) for index in covered_indexes)
+            if covered_indexes and (saved_calls <= len(covered_indexes) or saved_total <= logged_total):
+                seen.add(identity)
+                continue
+            # Only use a single complete, unambiguous timing for a single-model turn.
+            first_timing = bisect_left(completion_times, end)
+            last_timing = bisect_right(completion_times, end + _GROK_TURN_MATCH_SECONDS)
+            if len(records) == 1 and records[0]["model"] != "unknown" and last_timing == first_timing + 1:
+                timing = timings[first_timing]
+                if timing["start"] >= previous_end and timing["last"] <= end and timing["calls"] == saved_calls:
+                    tail = end - timing["last"] if timing["phase"] in _GROK_GENERATING_PHASES else 0
+                    records = [dict(records[0], gen=round(timing["seconds"] + tail, 3), gen_estimated=True)]
+            candidates.append((identity, sid, entry["project"], records, covered_indexes))
+    result = []
+    replaced = set()
+    for identity, sid, project, records, covered_indexes in candidates:
+        if identity in seen:
+            continue
+        seen.add(identity)
+        replaced.update(covered_indexes)
+        for index, record in enumerate(records):
+            row = dict(record, project=project)
+            if index == 0 and sid not in sessions:
+                row["turns"] = 1
+            result.append(row)
+    return [row for index, row in enumerate(inference) if index not in replaced] + result
 
 
 def _grok_usage_days(records, sessions, latest_model):
@@ -6543,27 +6810,30 @@ def _grok_usage_days(records, sessions, latest_model):
         day_key = local_dt.date().isoformat()
         day = days.setdefault(day_key, {
             "in": 0, "out": 0, "cr": 0, "cw": 0, "reason": 0, "cost": 0.0,
-            "tokens": 0, "calls": 0, "sessions": set(), "hours": [0] * 24,
+            "tokens": 0, "calls": 0, "turns": 0, "sessions": set(), "hours": [0] * 24,
             "models": {}, "projects": {},
         })
         sid = record.get("sid") or ""
         meta = sessions.get(sid) or {}
-        model = meta.get("model") or latest_model or "grok"
+        model = record.get("model") or meta.get("model") or latest_model or "grok"
         amount = token_total(record)
         cost = _grok_usage_cost(record, model)
         _add_token_usage(day, record.get("in", 0), record.get("out", 0),
-                         record.get("cr", 0), 0, record.get("reason", 0), cost, model)
+                         record.get("cr", 0), record.get("cw", 0), record.get("reason", 0), cost, model)
         if record.get("gen"):
+            estimated = bool(record.get("gen_estimated"))
             _perf_add(day.setdefault("perf", {}), model,
                       int(record.get("out", 0) or 0) + int(record.get("reason", 0) or 0),
-                      record["gen"])
+                      record["gen"], includes_wait=not estimated, samples=record.get("calls", 1),
+                      estimated=estimated)
         day["tokens"] += amount
-        day["calls"] += 1
+        day["calls"] += record.get("calls", 1)
+        day["turns"] += record.get("turns", 0)
         if sid:
             day["sessions"].add(sid)
         day["hours"][local_dt.hour] += amount
 
-        project = meta.get("project") or ""
+        project = record.get("project") or meta.get("project") or ""
         if project:
             project_day = day["projects"].setdefault(
                 project, {"tokens": 0, "cost": 0.0, "sessions": set(), "models": {}})
@@ -6581,6 +6851,8 @@ def _grok_usage_days(records, sessions, latest_model):
 # 开关: ~/.tokei/config.json 的 grok_live_quota_enabled, 或 TOKEI_GROK_LIVE_QUOTA=1
 _GROK_QUOTA_TTL = 30
 _GROK_QUOTA_FALLBACK_TTL = 300
+_GROK_CLI_QUOTA_TIMEOUT = 7
+_GROK_CLI_QUOTA_MAX_BYTES = 32 * 1024
 _GROK_QUOTA_LOG_SCAN_BYTES = 2 * 1024 * 1024
 _GROK_BILLING_MAX_RESPONSE_BYTES = 1024 * 1024
 _GROK_BILLING_MSG = "billing: fetched credits config"
@@ -6615,8 +6887,11 @@ def _grok_auth_state(now_epoch=None):
     auth = _load_json(GROK_AUTH, {})
     if not isinstance(auth, dict):
         return None, False
-    for entry in auth.values():
-        if not isinstance(entry, dict):
+    for key, entry in auth.items():
+        # The legacy billing endpoint accepts xAI OAuth. Grok can also store
+        # customer SSO profiles, whose credentials belong to a different issuer.
+        if (key.split("::", 1)[0].rstrip("/") != "https://auth.x.ai"
+                or not isinstance(entry, dict)):
             continue
         token = entry.get("key") or entry.get("access_token")
         if isinstance(token, str) and token.strip():
@@ -6626,6 +6901,63 @@ def _grok_auth_state(now_epoch=None):
                 else datetime.now(timezone.utc).timestamp()
             return token.strip(), bool(expires and expires - now <= _GROK_AUTH_EXPIRY_SKEW)
     return None, False
+
+
+def _grok_cli_quota(now):
+    """Use Grok's read-only quota command so the CLI can select its own login."""
+    name = "grok.exe" if _IS_WINDOWS else "grok"
+    paths = (os.path.join(GROK_HOME, "bin", name), os.path.join(HOME, ".grok", "bin", name))
+    executable = next((path for path in paths if os.path.isfile(path) and os.access(path, os.X_OK)), None)
+    auth_stamp = _grok_file_signature((GROK_AUTH,))
+    if not executable or not auth_stamp:
+        return None
+    marker = _provider_credential_marker("grok-cli-quota-v1", executable, auth_stamp)
+    provider = "grok_cli"
+    fresh = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_TTL, now)
+    if fresh and (_provider_epoch(fresh.get("reset")) or 0) > now:
+        return fresh
+    cached = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_FALLBACK_TTL, now, stale=True)
+    if cached and (_provider_epoch(cached.get("reset")) or 0) <= now:
+        cached = None
+    if _provider_quota_recent_attempt_result(provider, marker, _PROVIDER_QUOTA_TTL, now):
+        return cached
+    _save_provider_quota_attempt(provider, marker, attempted_at=now)
+    env = {key: os.environ[key] for key in (
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+        "TMP", "TEMP", "TMPDIR", "LANG",
+    ) if key in os.environ}
+    env.update(PATH=os.defpath, GROK_HOME=GROK_HOME, NO_COLOR="1")
+    try:
+        with _tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                [executable, "usage", "--json"], cwd=GROK_HOME, env=env,
+                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                timeout=_GROK_CLI_QUOTA_TIMEOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if _IS_WINDOWS else 0)
+            if result.returncode != 0:
+                return cached
+            output.seek(0)
+            body = output.read(_GROK_CLI_QUOTA_MAX_BYTES + 1)
+        if len(body) > _GROK_CLI_QUOTA_MAX_BYTES:
+            return cached
+        data = json.loads(body)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return cached
+    if not isinstance(data, dict) or data.get("status") != "ok":
+        return cached
+    used = _provider_number(data.get("usedPercent"))
+    reset = _provider_epoch(data.get("resetsAt"))
+    window = {"weekly": "week", "monthly": "month"}.get(str(data.get("period")))
+    if used is None or not 0 <= used <= 100 or not reset or reset <= now or not window:
+        return cached
+    plan = data.get("plan")
+    quota = {"available": True, "pct": used, "reset": reset, "window": window,
+             "plan": plan if isinstance(plan, str) and 0 < len(plan) <= 80 and plan.isprintable() else None,
+             "products": [], "source": "cli", "updated": int(datetime.now().timestamp()), "stale": False}
+    # A concurrent login or CLI-side token renewal invalidates the cache key.
+    if auth_stamp == _grok_file_signature((GROK_AUTH,)):
+        _save_provider_quota_cache(provider, marker, quota)
+    return quota
 
 
 def _normalize_grok_billing(config, *, plan=None, source=None, updated=None,
@@ -6672,12 +7004,6 @@ def _normalize_grok_billing(config, *, plan=None, source=None, updated=None,
             products.append({"name": str(name), "pct": None})
     now = int(now_epoch if now_epoch is not None else datetime.now().timestamp())
     stale = bool(reset is not None and reset <= now)
-    if stale:
-        # 周期已过重置点,本地快照不再代表当前额度。
-        pct = 0.0
-        for item in products:
-            if item.get("pct") is not None:
-                item["pct"] = 0.0
     period_type = period.get("type") or ""
     if "WEEKLY" in str(period_type).upper():
         window = "week"
@@ -6690,7 +7016,7 @@ def _normalize_grok_billing(config, *, plan=None, source=None, updated=None,
         plan_name = config.get("subscriptionTier") or config.get("plan")
     return {
         "pct": pct,
-        "reset": None if stale else reset,
+        "reset": reset,
         "plan": plan_name,
         "products": products,
         "window": window,
@@ -6763,7 +7089,7 @@ def _cached_grok_quota(max_age, now_epoch=None, exhausted_max_age=None):
     except (TypeError, ValueError):
         return None
     pct = quota.get("pct")
-    reset = quota.get("reset")
+    reset = _provider_epoch(quota.get("reset"))
     try:
         # 只有实时查询的入口传 exhausted_max_age；本地兜底路径保持原来的时效。
         if (exhausted_max_age is not None and pct is not None
@@ -6776,6 +7102,8 @@ def _cached_grok_quota(max_age, now_epoch=None, exhausted_max_age=None):
         return None
     out = dict(quota)
     out.setdefault("source", cached.get("source") or out.get("source") or "cache")
+    if reset is not None and reset <= now:
+        out["stale"] = True
     return out
 
 
@@ -6801,17 +7129,24 @@ def fetch_grok_live_quota():
     """仅在用户开启时请求 Grok billing API;失败回退到短缓存。"""
     if not _grok_live_quota_enabled():
         return None
+    cli = _grok_cli_quota(int(datetime.now().timestamp()))
+    if cli and not cli.get("stale"):
+        return cli
     cached = _cached_grok_quota(
         _GROK_QUOTA_TTL, exhausted_max_age=_QUOTA_EXHAUSTED_RECHECK_TTL)
-    if cached and cached.get("source") == "live":
+    if cached and cached.get("source") == "live" and not cached.get("stale"):
         return cached
+    fallback = cli or _cached_grok_quota(_GROK_QUOTA_FALLBACK_TTL)
+    if fallback:
+        fallback = {**fallback, "stale": True}
     token, expired = _grok_auth_state()
     if not token:
-        return _cached_grok_quota(_GROK_QUOTA_FALLBACK_TTL)
+        return fallback
     if expired:
         # 过期的 token 只会换来 401；以前每次刷新都白敲一次接口，再悄悄退回本地日志。
-        return {"auth_expired": True}
+        return fallback or {"auth_expired": True}
     try:
+        import urllib.error
         import urllib.request
         req = urllib.request.Request(
             _GROK_LIVE_BILLING_URL,
@@ -6826,10 +7161,10 @@ def fetch_grok_live_quota():
         with urllib.request.urlopen(req, timeout=3) as res:
             final_url = res.geturl() if hasattr(res, "geturl") else _GROK_LIVE_BILLING_URL
             if final_url != _GROK_LIVE_BILLING_URL:
-                return _cached_grok_quota(_GROK_QUOTA_FALLBACK_TTL)
+                return fallback
             payload = res.read(_GROK_BILLING_MAX_RESPONSE_BYTES + 1)
             if len(payload) > _GROK_BILLING_MAX_RESPONSE_BYTES:
-                return _cached_grok_quota(_GROK_QUOTA_FALLBACK_TTL)
+                return fallback
             data = json.loads(payload)
         config = data.get("config") if isinstance(data, dict) else None
         plan = None
@@ -6837,23 +7172,24 @@ def fetch_grok_live_quota():
             plan = data.get("subscriptionTier") or data.get("plan")
         quota = _normalize_grok_billing(config, plan=plan, source="live")
         if not quota:
-            return _cached_grok_quota(_GROK_QUOTA_FALLBACK_TTL)
+            return fallback
         _save_grok_quota_cache(quota)
         return quota
-    except Exception:
-        return _cached_grok_quota(_GROK_QUOTA_FALLBACK_TTL)
+    except urllib.error.HTTPError as error:
+        with error:
+            return (fallback or {"auth_expired": True}) if error.code == 401 else fallback
+    except (OSError, ValueError):
+        return fallback
 
 
 def scan_grok_quota():
     """默认优先本地日志;仅显式开启时才走实时 API。"""
     log_quota = _scan_grok_billing_from_log()
-    if log_quota and not log_quota.get("stale"):
-        _save_grok_quota_cache(log_quota)
-
     auth_expired = False
     if _grok_live_quota_enabled():
         live = fetch_grok_live_quota()
-        if live and live.get("pct") is not None:
+        if (live and live.get("pct") is not None
+                and (not live.get("stale") or not log_quota or log_quota.get("stale"))):
             return live
         auth_expired = bool(live and live.get("auth_expired"))
 
@@ -6862,19 +7198,15 @@ def scan_grok_quota():
         return {**quota, "auth_expired": True} if auth_expired else quota
 
     if log_quota and log_quota.get("pct") is not None:
+        if not log_quota.get("stale"):
+            _save_grok_quota_cache(log_quota)
         return with_auth_state(log_quota)
 
     cached = _cached_grok_quota(_GROK_QUOTA_FALLBACK_TTL * 12)  # 本地缓存放宽到约 1 小时
     if cached and cached.get("pct") is not None:
         out = dict(cached)
         out["source"] = "cache"
-        # 过期周期仍标 stale
-        reset = out.get("reset")
-        now = int(datetime.now().timestamp())
-        if reset is not None and int(reset) <= now:
-            out["stale"] = True
-            out["pct"] = 0.0
-            out["reset"] = None
+        out["stale"] = True
         return with_auth_state(out)
     return {"auth_expired": True} if auth_expired else {}
 
@@ -8043,6 +8375,116 @@ def _grok_bot_provider_days_cache_key():
     return _GROK_BOT_PROVIDER_DAYS_CACHE_KEY + ":" + scope
 
 
+def _grok_bot_export_path():
+    if not _provider_quota_enabled("grok_bot"):
+        return None
+    if _IS_WINDOWS:
+        identity = _grok_bot_authorized_identity()
+    else:
+        account = _grok_bot_active_account_id()
+        identity = (account,) if account and _grok_bot_authorization_generation() is not None else None
+    if not identity:
+        return None
+    scope = _provider_credential_marker("grok-bot-billing-export-v1", *identity)
+    return os.path.join(_USER_DIR, "grok_bot_exports", scope + ".json")
+
+
+def _grok_bot_export_days(path, from_day):
+    import csv
+    fields = {"in": "prompt-text-tokens", "out": "completion-text-tokens",
+              "cr": "cached-prompt-text-tokens", "cw": "cache-write-text-tokens"}
+    days = {}
+    identities = set()
+    seen = set()
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        rows = csv.DictReader(handle)
+        required = {"Billing Item ID", "Event Time", "Product", "Charge Category",
+                    "Principal ID", "Usage", "Model"}
+        if not required.issubset(rows.fieldnames or ()):
+            raise ValueError("Unrecognized Grok dashboard usage export")
+        for row in rows:
+            if row["Product"] != "grok-bot" or row["Charge Category"] != "usage":
+                continue
+            dt = parse_ts(row["Event Time"] or "")
+            key = row["Billing Item ID"]
+            if dt is None or dt.tzinfo is None or not key or not row["Principal ID"]:
+                raise ValueError("Missing billing event timestamp or identity")
+            identities.add(row["Principal ID"])
+            if len(identities) > 1:
+                raise ValueError("Choose an export for one Grok Bot account")
+            day = dt.astimezone().date()
+            if day < from_day or day > date.today() or key in seen:
+                continue
+            seen.add(key)
+            usage = json.loads(row["Usage"] or "null")
+            if not isinstance(usage, dict):
+                raise ValueError("Unrecognized token fields in a Grok Bot billing event")
+            counters = {name: _provider_usage_int(usage.get(field)) for name, field in fields.items()}
+            tokens = sum(counters.values())
+            if not tokens:
+                continue
+            model = row["Model"] or ""
+            if not 0 < len(model) <= 200 or not model.isprintable():
+                model = "unknown"
+            target = days.setdefault(day.isoformat(), dict.fromkeys(TOKEN_FIELDS, 0))
+            target.setdefault("cost", 0.0)
+            target.setdefault("models", {})
+            _add_token_usage(target, counters["in"], counters["out"],
+                             counters["cr"], counters["cw"], model=model)
+            target["tokens"] = target.get("tokens", 0) + tokens
+            target["requests"] = target.get("requests", 0) + 1
+    return days
+
+
+def _grok_bot_usage_days_with_exports(days):
+    merged = dict(days) if isinstance(days, dict) else {}
+    path = _grok_bot_export_path()
+    exported = _load_json(path, {}) if path else {}
+    for day, row in (exported.items() if isinstance(exported, dict) else ()):
+        if not isinstance(row, dict):
+            continue
+        current = merged.get(day)
+        current_tokens = _provider_usage_int(current.get("tokens")) if isinstance(current, dict) else 0
+        if _provider_usage_int(row.get("tokens")) > current_tokens:
+            merged[day] = row
+    return merged
+
+
+def import_grok_bot_export():
+    index = sys.argv.index("--import-grok-bot-usage")
+    try:
+        filename, start = sys.argv[index + 1:index + 3]
+        from_day = date.fromisoformat(start)
+        path = _grok_bot_export_path()
+        if path is None:
+            raise ValueError("An active Grok Bot authorization is required")
+        rows = _grok_bot_export_days(filename, from_day)
+        if not rows:
+            raise ValueError("The export has no Grok Bot token records in this date range")
+        directory = os.path.dirname(path)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with open(path + ".lock", "a+b") as lock:
+            _lock_file(lock.fileno())
+            try:
+                saved = _load_json(path, {})
+                saved = dict(saved) if isinstance(saved, dict) else {}
+                for day, row in rows.items():
+                    if _provider_usage_int(row.get("tokens")) >= _provider_usage_int((saved.get(day) or {}).get("tokens")):
+                        saved[day] = row
+                _atomic_write_json(path, saved)
+            finally:
+                _unlock_file(lock.fileno())
+    except (OSError, ValueError) as error:
+        print(f"Grok Bot import: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "from": min(rows), "through": max(rows),
+        "days": len(rows), "tokens": sum(row["tokens"] for row in rows.values()),
+        "events": sum(row["requests"] for row in rows.values()),
+    }))
+    return 0
+
+
 def _merge_grok_bot_provider_days(cache, provider_quotas, cache_key):
     if cache_key is None or (_IS_WINDOWS and cache_key != _grok_bot_provider_days_cache_key()):
         provider_quotas["grok_bot"] = {}
@@ -8059,8 +8501,8 @@ def _merge_grok_bot_provider_days(cache, provider_quotas, cache_key):
                     if (complete_from and not quota.get("stale") and day >= complete_from)
                     or not _grok_bot_day_has_more_usage(saved.get(day), row)}
     _merge_dashboard_days(cache, cache_key, incoming)
-    days = cache.get(cache_key)
-    if not isinstance(days, dict) or not days:
+    days = _grok_bot_usage_days_with_exports(cache.get(cache_key))
+    if not days:
         return
     if not quota:
         quota = {
@@ -8068,7 +8510,12 @@ def _merge_grok_bot_provider_days(cache, provider_quotas, cache_key):
             "windows": [], "details": [], "source": "cache",
             "updated": None, "stale": True,
         }
-    quota["usage"] = _provider_usage_from_days(days)
+    bounds = range_bounds()
+    quota["usage"] = _provider_usage_from_days(days, bounds=bounds)
+    usage_fetch = quota.get("usage_fetch") or {"status": "unavailable"}
+    latest_day = max(days)
+    latest_usage = _provider_usage_from_days({latest_day: days[latest_day]}, bounds=bounds)["ranges"]["all"]
+    quota["usage_fetch"] = dict(usage_fetch, latest_day=latest_day, latest_usage=latest_usage)
     provider_quotas["grok_bot"] = quota
 
 
@@ -8370,12 +8817,18 @@ def _grok_bot_merge_events(payload, *, expected_identity=None):
             except OSError:
                 pass
     stored_events = []
-    for _, path in sorted(_grok_bot_stored_days(directory).items()):
+    latest_saved_day = None
+    for day, path in sorted(_grok_bot_stored_days(directory).items()):
         loaded = _load_json(path, [])
         if isinstance(loaded, list):
-            stored_events.extend(event for event in loaded if isinstance(event, dict))
+            valid = [event for event in loaded if isinstance(event, dict)]
+            if valid:
+                stored_events.extend(valid)
+                latest_saved_day = day
     if not stored_events:
         return payload
+    if isinstance(payload.get("usageFetch"), dict):
+        payload["usageFetch"]["latest_day"] = latest_saved_day
     return dict(payload, usageFetched=True, usageEventsDisplay=stored_events,
                 usageStartDate=str(int(datetime(year, 1, 1).timestamp() * 1000)))
 
@@ -8673,6 +9126,26 @@ def _grok_bot_usage_only_fallback():
     }
 
 
+def _grok_bot_native_result(payload, marker, expected_identity):
+    quota = _grok_bot_provider_data(
+        _grok_bot_merge_events(payload, expected_identity=expected_identity),
+        updated=payload.get("updated"))
+    if not quota:
+        return {}
+    if not quota.get("available") and payload.get("quotaFetched") is False:
+        previous = _cached_provider_quota(
+            "grok_bot", marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
+        if previous and previous.get("available"):
+            # The events are retained independently. Keep the quota sample's
+            # timestamp and cache expiry when only the event request succeeded.
+            previous["usage"] = quota["usage"]
+            if "usage_fetch" in quota:
+                previous["usage_fetch"] = quota["usage_fetch"]
+            return previous
+    _save_provider_quota_cache("grok_bot", marker, quota)
+    return quota
+
+
 def fetch_grok_bot_quota(session=None):
     windows_identity = None
     if _IS_WINDOWS:
@@ -8700,11 +9173,9 @@ def fetch_grok_bot_quota(session=None):
                 "grok_bot", native_marker, _PROVIDER_QUOTA_TTL)
             if cached:
                 finished = _grok_bot_helper_take_result(native_marker)
-                fresh = _grok_bot_provider_data(
-                    _grok_bot_merge_events(finished, expected_identity=windows_identity), updated=finished.get("updated")) \
+                fresh = _grok_bot_native_result(finished, native_marker, windows_identity) \
                     if finished is not None else None
                 if fresh:
-                    _save_provider_quota_cache("grok_bot", native_marker, fresh)
                     return fresh
                 # 过了一半有效期就在后台先续上，过期那一刻已经有新结果，不留空档
                 if _cached_provider_quota("grok_bot", native_marker, _PROVIDER_QUOTA_TTL // 2) is None:
@@ -8722,10 +9193,8 @@ def fetch_grok_bot_quota(session=None):
                 if payload is _GROK_BOT_HELPER_PENDING:
                     return native_fallback   # 后台还在拉，先用上一次的结果
                 if payload is not None:
-                    quota = _grok_bot_provider_data(
-                        _grok_bot_merge_events(payload, expected_identity=windows_identity), updated=payload.get("updated"))
+                    quota = _grok_bot_native_result(payload, native_marker, windows_identity)
                     if quota:
-                        _save_provider_quota_cache("grok_bot", native_marker, quota)
                         return quota
                     if payload.get("quotaFetched") is True or "quotaFetched" not in payload:
                         _save_provider_quota_attempt(
@@ -10760,9 +11229,10 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
         "minimax": scan_minimax_quota,
         "opencode_go": scan_opencode_go_quota,
     }
-    result = {name: {} for name in (*all_scans, "cursor", "grok_bot")}
+    result = {name: {} for name in (*all_scans, "cursor", "grok_bot", "grok")}
     scans = {name: scan for name, scan in all_scans.items()
              if (name != "opencode_go" or opencode_go_quota) and _provider_quota_enabled(name)}
+    scans["grok"] = scan_grok_quota
     cursor_enabled = _provider_quota_enabled("cursor")
     grok_bot_enabled = _provider_quota_enabled("grok_bot")
     if cursor_enabled or grok_bot_enabled:
@@ -10775,8 +11245,6 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
             grok_bot_quota = fetch_grok_bot_quota() if grok_bot_enabled else {}
             return cursor_quota, grok_bot_quota
         scans["cursor_bundle"] = cursor_bundle
-    if not scans:
-        return result
     with ThreadPoolExecutor(max_workers=len(scans), thread_name_prefix="tokei-quota") as pool:
         futures = {pool.submit(scan): name for name, scan in scans.items()}
         for future in as_completed(futures):
@@ -10870,7 +11338,9 @@ def scan_grok(bounds, cache=None):
             for field in metrics:
                 bucket[field] += int(entry.get(field, 0) or 0)
 
-    usage_days = _grok_usage_days(_load_grok_usage_records(cache), sessions, latest_model)
+    inference = _load_grok_usage_records(cache)
+    records = _merge_grok_saved_usage(cache, inference, sessions)
+    usage_days = _grok_usage_days(records, sessions, latest_model)
     # 会话数只能来自现存日志(被清日志无从归属)
     for day_key, day in usage_days.items():
         try:
@@ -10881,6 +11351,7 @@ def scan_grok(bounds, cache=None):
             bucket = B[range_key]
             bucket["usage_sessions"].update(day.get("sessions", set()))
             bucket["sessions"].update(day.get("sessions", set()))
+            bucket["turns"] += day.get("turns", 0)
 
     # sessions(set)/projects(含嵌套 set)不进账本,只保留 JSON 兼容字段
     grok_live_days = {
@@ -10894,10 +11365,11 @@ def scan_grok(bounds, cache=None):
         for range_key in classify_date(day_date, bounds):
             bucket = B[range_key]
             _add_token_usage(bucket, day.get("in", 0), day.get("out", 0),
-                             day.get("cr", 0), 0, day.get("reason", 0), day.get("cost", 0), cost_cny=day.get("cost_cny", 0))
+                             day.get("cr", 0), day.get("cw", 0), day.get("reason", 0),
+                             day.get("cost", 0), cost_cny=day.get("cost_cny", 0))
             for model, usage in (day.get("models") or {}).items():
                 _add_model_usage(bucket["models"], model, usage.get("in", 0),
-                                 usage.get("out", 0), usage.get("cr", 0), 0,
+                                 usage.get("out", 0), usage.get("cr", 0), usage.get("cw", 0),
                                  usage.get("reason", 0), usage.get("cost", 0))
             if day.get("perf"):
                 _perf_merge(bucket.setdefault("perf", {}), day["perf"])
@@ -18245,29 +18717,51 @@ def compute(local_only=False, *, opencode_go_quota=False):
     def gemini_range(b):
         # tokens.input 含 cached,展示口径与 Codex 一致:输入=非缓存部分
         hit = (b["cached"] / b["in"] * 100) if b["in"] else 0.0
+        grouped = {}
+        fields = ("in", "out", "cached", "thoughts", "cost")
+
+        def group_key(model):
+            normalized = _normalize(model) or ""
+            bare = normalized.rsplit("/", 1)[-1]
+            reference = _override_alias(model)
+            if reference == _ANTIGRAVITY_EFFORT_ALIASES.get(bare) and reference is not None:
+                return reference
+            if reference and bare in _ANTIGRAVITY_MODEL_ALIASES:
+                return bare
+            return normalized if normalized in _ANTIGRAVITY_PRICING_MODELS else model
+
+        for model, usage in b["models"].items():
+            bucket = grouped.setdefault(group_key(model), dict.fromkeys(fields, 0))
+            for key in fields:
+                value = (max(usage["in"] - usage["cached"], 0) if key == "in" else usage[key])
+                bucket[key] += value
         models = []
-        for n, v in sorted(b["models"].items(), key=lambda kv: -kv[1]["cost"]):
-            p = gemini_price(n)
-            models.append({"name": nice_model(n), "in": max(v["in"] - v["cached"], 0),
-                           "out": v["out"], "cached": v["cached"], "thoughts": v["thoughts"],
-                           "cost": v["cost"], "pin": p["in"], "pout": p["out"],
-                           "pcr": p["cache_read"]})
+        for model, usage in sorted(grouped.items(), key=lambda item: -item[1]["cost"]):
+            price = gemini_price(model)
+            row = {"name": nice_model(model), **usage, "pin": price["in"],
+                   "pout": price["out"], "pcr": price["cache_read"]}
+            # The formatter shortens "Claude Opus 5.5" to "Opus 5.5".
+            # Repricing and device snapshots need the verified ID, not that label.
+            identity = _override_alias(model) or _normalize(model)
+            if _in_catalog(identity):
+                row["model_id"] = identity
+            models.append(row)
         return {"hit": hit, "in": max(b["in"] - b["cached"], 0), "out": b["out"],
                 "cached": b["cached"], "thoughts": b["thoughts"], "cost": b["cost"],
                 "models": models, "sessions": len(b["sessions"]),
-                "perf": _perf_summary(b.get("perf"), name=nice_model)}
+                "perf": _perf_summary(b.get("perf"), name=lambda model: nice_model(group_key(model)))}
 
     def grok_range(b):
         latency_count = b.get("latency_count", 0)
         ctx_window = b.get("ctx_window", 0)
         ctx_pct = (b.get("ctx_used", 0) / ctx_window * 100) if ctx_window else 0.0
-        usage_total = sum(int(b.get(key, 0) or 0) for key in ("in", "out", "cr", "reason"))
-        usage_available = b.get("usage_calls", 0) > 0
-        input_total = b.get("in", 0) + b.get("cr", 0)
+        usage_total = token_total(b)
+        usage_available = usage_total > 0 or b.get("usage_calls", 0) > 0
+        input_total = b.get("in", 0) + b.get("cr", 0) + b.get("cw", 0)
         hit = (b.get("cr", 0) / input_total * 100) if input_total else 0.0
         return {"tokens": usage_total if usage_available else b.get("ctx_used", 0),
                 "hit": hit, "in": b.get("in", 0), "out": b.get("out", 0),
-                "cr": b.get("cr", 0), "reason": b.get("reason", 0),
+                "cr": b.get("cr", 0), "cw": b.get("cw", 0), "reason": b.get("reason", 0),
                 "cost": b.get("cost", 0.0),
                 "models": _format_token_models(b.get("models", {}), include_prices=True),
                 "perf": _perf_summary(b.get("perf")),
@@ -18402,7 +18896,6 @@ def compute(local_only=False, *, opencode_go_quota=False):
         codex_reset_cards = {}
     else:
         plan = _safe_scan("claude_plan", scan_claude_plan, lambda: {}, errors) or {}
-        grok_quota = _safe_scan("grok_quota", scan_grok_quota, lambda: {}, errors) or {}
         qwenwork_quota = _safe_scan(
             "qwenwork_quota", scan_qwenwork_quota, lambda: {}, errors) or {}
         kimi_live = _safe_scan("kimi_quota", fetch_kimi_live_limits, lambda: None, errors)
@@ -18410,6 +18903,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
         kimi_quota = _kimi_quota_values(kimi_limits, updated_at=kimi_updated)
         grok_bot_cache_key = _grok_bot_provider_days_cache_key()
         provider_quotas = scan_provider_quotas(errors, opencode_go_quota=opencode_go_quota)
+        grok_quota = provider_quotas.get("grok") or {}
         _cache_dashboard_days(
             cache, _CURSOR_PROVIDER_DAYS_CACHE_KEY,
             ((provider_quotas.get("cursor") or {}).get("usage") or {}).get("days", {}))
@@ -19634,7 +20128,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
                        "cb_credits": 0.0,
                        "d_in": 0, "d_out": 0, "d_cr": 0, "d_cw": 0, "d_reason": 0,
                        "q_in": 0, "q_out": 0, "q_cr": 0, "q_reason": 0,
-                       "g_in": 0, "g_out": 0, "g_cr": 0, "g_reason": 0,
+                       "g_in": 0, "g_out": 0, "g_cr": 0, "g_cw": 0, "g_reason": 0,
                        "tokens": 0, "sessions": 0}
 
     for fp, entry in cache.get("claude", {}).items():
@@ -19740,6 +20234,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
         d["grok"] += day.get("cost", 0)
         d["g_in"] += day.get("in", 0); d["g_out"] += day.get("out", 0)
         d["g_cr"] += day.get("cr", 0); d["g_reason"] += day.get("reason", 0)
+        d["g_cw"] += day.get("cw", 0)
         _add_day_tokens(d, dk, "grok", token_total(day))
         for model_name, usage in day.get("models", {}).items():
             name = f"{nice_model(model_name)} (Grok Build)"
@@ -20083,7 +20578,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
               "d_in": v["d_in"], "d_out": v["d_out"], "d_cr": v["d_cr"],
               "d_cw": v["d_cw"], "d_reason": v["d_reason"],
               "q_in": v["q_in"], "q_out": v["q_out"], "q_cr": v["q_cr"], "q_reason": v["q_reason"],
-              "g_in": v["g_in"], "g_out": v["g_out"], "g_cr": v["g_cr"], "g_reason": v["g_reason"],
+              "g_in": v["g_in"], "g_out": v["g_out"], "g_cr": v["g_cr"], "g_cw": v["g_cw"], "g_reason": v["g_reason"],
               "tokens": v["tokens"]}
              for dk, v in sorted(days.items())]
 
@@ -20112,8 +20607,8 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
 
     def account_model_rows(specs):
         aggregated = {}
-        for cache_key, tool, suffix in specs:
-            for day_key, day in (cache.get(cache_key) or {}).items():
+        for usage_days, tool, suffix in specs:
+            for day_key, day in usage_days.items():
                 if cutoff and day_key < cutoff or not isinstance(day, dict):
                     continue
                 for raw_name, raw_usage in (day.get("models") or {}).items():
@@ -20152,11 +20647,11 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
     grok_bot_cache_key = _grok_bot_provider_days_cache_key()
     if grok_bot_cache_key is not None:
         model_list.extend(account_model_rows((
-            (grok_bot_cache_key, "grok_bot", None),
+            (_grok_bot_usage_days_with_exports(cache.get(grok_bot_cache_key)), "grok_bot", None),
         )))
     provider_model_list = account_model_rows((
-        (_CURSOR_PROVIDER_DAYS_CACHE_KEY, "cursor", "Cursor 账号"),
-        (_ZAI_PROVIDER_DAYS_CACHE_KEY, "zai", "z.ai 账号"),
+        (cache.get(_CURSOR_PROVIDER_DAYS_CACHE_KEY) or {}, "cursor", "Cursor 账号"),
+        (cache.get(_ZAI_PROVIDER_DAYS_CACHE_KEY) or {}, "zai", "z.ai 账号"),
     ))
 
     cny_days, cny_models, cny_tools = _cny_breakdown(cache, cutoff)
@@ -20780,10 +21275,17 @@ def _antigravity_cycle_windows():
             if minutes == 10080]
 
 
-def _quota_antigravity_readings(payload, now):
+def _quota_antigravity_readings(payload, now, *, allow_cached=False):
     quota = (payload or {}).get("antigravity") or {}
-    if not quota.get("available") or quota.get("stale"):
+    if not quota.get("available"):
         return {}
+    observed = now
+    if quota.get("stale"):
+        updated = quota.get("updated")
+        if (not allow_cached or quota.get("source") != "cache" or type(updated) is not int
+                or not 0 <= now - updated <= _PROVIDER_QUOTA_FALLBACK_TTL):
+            return {}
+        observed = updated
     known = {key: 7 * 86400
              for key, _title, window in _antigravity_cycle_windows()}
     readings = {}
@@ -20793,10 +21295,21 @@ def _quota_antigravity_readings(payload, now):
         used, reset = row.get("used_pct"), row.get("reset")
         if (type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100
                 or type(reset) not in (int, float) or not math.isfinite(reset)
-                or reset <= now or reset > now + known[row["id"]] + _QUOTA_ANCHOR_JITTER):
+                or reset <= now or reset > observed + known[row["id"]] + _QUOTA_ANCHOR_JITTER):
             continue
         readings[row["id"]] = (float(used), int(reset))
     return readings
+
+
+def _record_antigravity_weekly_readings(anchors, payload, now):
+    # The provider can serve the same successful sample to several refreshes.
+    # Its acquisition time keeps the order of competing reset observations intact.
+    updated = ((payload or {}).get("antigravity") or {}).get("updated")
+    observed = updated if type(updated) is int and 0 < updated <= now else now
+    dirty = False
+    for key, (used, reset) in _quota_antigravity_readings(payload, now).items():
+        dirty |= _record_quota_anchor(anchors, key, reset, used, observed, window="week")
+    return dirty
 
 
 def _remember_antigravity_quota_usage(file_cache, now=None):
@@ -20934,27 +21447,42 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
             stamps.append(stamp); totals.append(totals[-1] + amount); costs.append(costs[-1] + cost)
         indexes[pool] = stamps, totals, costs
     unknown.sort()
-    readings = _quota_antigravity_readings(payload, now)
+    quota = (payload or {}).get("antigravity") or {}
+    cached_at = quota.get("updated") if quota.get("stale") else None
+    readings = _quota_antigravity_readings(payload, now, allow_cached=True)
     cycles = []
     for key, title, _window in windows:
         pool = "argon" if "argon" in key else "3p" if "-3p-" in key else "gemini"
         stamps, totals, costs = indexes[pool]
-        for start, end, peak, current, window in _quota_anchor_cycles(anchors, key, _QUOTA_CYCLE_HISTORY, now):
+        reading = readings.get(key)
+        if reading and cached_at is not None:
+            # A retry can return a cached response from before a genuine reset.
+            observed = anchors.get(key) or []
+            latest = max((row.get("last_seen", 0) for row in observed), default=0)
+            if not latest or any(abs(row["reset"] - reading[1]) > _QUOTA_ANCHOR_JITTER
+                                 for row in observed if row.get("last_seen", 0) == latest):
+                reading = None
+        for start, end, peak, current, window in _quota_anchor_cycles(
+                anchors, key, _QUOTA_CYCLE_HISTORY, now, active_reset=reading[1] if reading else None):
             through = min(end, now + 1)
             if start >= through:
                 continue
             lo, hi = bisect.bisect_left(stamps, start), bisect.bisect_left(stamps, through)
-            reading = readings.get(key)
-            fresh = current and reading and abs(reading[1] - end) <= _QUOTA_ANCHOR_JITTER
-            used = reading[0] if fresh else None if current else peak
+            matched = current and reading is not None and abs(reading[1] - end) <= _QUOTA_ANCHOR_JITTER
+            used = peak
+            if current:
+                used = reading[0] if matched else None
             complete = bisect.bisect_left(unknown, start) == bisect.bisect_left(unknown, through)
-            cycles.append({
+            cycle = {
                 "tool": "antigravity", "window": window, "window_id": key, "window_title": title,
                 "start": start, "end": end, "used_pct": used, "tokens": totals[hi] - totals[lo],
                 "cost": round(max(0.0, costs[hi] - costs[lo]), 4),
                 "devices": {_QUOTA_SELF_DEVICE: totals[hi] - totals[lo]}, "approx": not complete,
-                "current": current, "usage_scope": "local", "projection_available": bool(fresh),
-            })
+                "current": current, "usage_scope": "local", "projection_available": matched and cached_at is None,
+            }
+            if matched and cached_at is not None:
+                cycle["cached_reading_at"] = cached_at
+            cycles.append(cycle)
     return cycles
 
 
@@ -21245,6 +21773,30 @@ def _quota_tool_reading(source, tool):
     return used, int(reset), int(updated or 0), window
 
 
+def _quota_current_used(payload, devices, tool, reset, window, now):
+    """Use a current reading that belongs to this exact quota window."""
+    def matching(source):
+        reading = _quota_tool_reading(source, tool)
+        if reading is None:
+            return None
+        used, reading_reset, updated, reading_window = reading
+        if (reading_window == window and reading_reset > now
+                and abs(reading_reset - reset) <= _QUOTA_ANCHOR_JITTER
+                and updated <= now + _QUOTA_ANCHOR_JITTER
+                and type(used) in (int, float) and 0 <= used <= 100):
+            return reading
+        return None
+
+    # Prefer the local reading. A synced device can supply a missing subscription.
+    local = matching(payload)
+    if local is not None:
+        return local[0]
+    peers = (matching(snapshot) for _name, _tools, snapshot, _daily in devices if snapshot)
+    latest = max((reading for reading in peers if reading is not None),
+                 key=lambda reading: reading[2], default=None)
+    return latest[0] if latest else None
+
+
 def _load_quota_anchors():
     try:
         with open(_QUOTA_ANCHOR_FILE, encoding="utf-8") as f:
@@ -21303,10 +21855,7 @@ def _record_local_quota_readings(payload, now=None):
         reading = _quota_tool_reading(payload, tool)
         if reading:
             dirty |= _record_quota_anchor(anchors, tool, reading[1], reading[0], now, window=reading[3])
-    for key, _title, window in _antigravity_cycle_windows():
-        reading = _quota_antigravity_readings(payload, now).get(key)
-        if reading:
-            dirty |= _record_quota_anchor(anchors, key, reading[1], reading[0], now, window=window)
+    dirty |= _record_antigravity_weekly_readings(anchors, payload, now)
     if dirty:
         _save_quota_anchors(anchors)
 
@@ -21391,13 +21940,40 @@ def _quota_cycle_start(reset, window="week"):
     return int(local.replace(year=year, month=month, day=day).timestamp())
 
 
-def _quota_anchor_cycles(anchors, tool, limit, now):
+def _antigravity_cycle_rows(rows, active_reset, now):
+    """Select Antigravity week boundaries for display; keep raw observations on disk."""
+    result = []
+    previous_used = None
+    for row in rows:
+        reset = int(row["reset"])
+        if active_reset is not None:
+            if abs(reset - active_reset) <= _QUOTA_ANCHOR_JITTER:
+                # A verified current window may still be below the history threshold.
+                # Keep its stable boundary unless it expired within the jitter interval.
+                result.append(dict(row, confirmed_reset=True, reset=reset if reset > now else active_reset))
+                break
+            if reset > active_reset:
+                break
+        if row.get("max_used", 0) > 0:
+            previous_used = row
+        elif (previous_used and 0 < previous_used.get("first_seen", 0) <= row.get("first_seen", 0)
+              <= row.get("last_seen", 0) < previous_used.get("last_seen", 0)):
+            # The same consumed window was observed on both sides of this
+            # short-lived empty window. It cannot split that week's usage.
+            continue
+        result.append(row)
+    return result
+
+
+def _quota_anchor_cycles(anchors, tool, limit, now, *, active_reset=None):
     """→ [(start, end, max_used, 是否进行中, window)]，最新的排最前。
 
     按 reset 排序而不是按观测顺序:陈旧的会话记录偶尔会抢赢新记录,
     照观测顺序切会切出负时长的区间。排序后每段时长天然为正。
     """
     rows = sorted(anchors.get(tool) or [], key=lambda r: int(r.get("reset", 0)))
+    if tool.startswith("antigravity-"):
+        rows = _antigravity_cycle_rows(rows, active_reset, now)
     # 窗口空着的时候 reset 会一直跟着当前时间往后漂,那不是真周期。真实消耗和
     # 「旧窗口有消耗后回到 0%」两种证据都能确认周期;没有证据时只展示最新读数。
     rows = [
@@ -21474,8 +22050,14 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
                         if abs(int(row["reset"]) - reset) <= _QUOTA_ANCHOR_JITTER), None)
             if own is None:
                 continue
+            # A calculated start can precede the first reading of a re-anchored window.
+            # Untagged minute samples before the first observation may belong to the old reset.
+            first_seen = own.get("first_seen")
+            observed_start = (max(start, first_seen)
+                              if type(first_seen) in (int, float) and math.isfinite(first_seen)
+                              else start)
             observed = [(timestamp, used) for timestamp, used in samples
-                        if start <= timestamp < min(end, now + 1)]
+                        if observed_start <= timestamp < min(end, now + 1)]
             if not observed:
                 continue
             peak = max(used for _timestamp, used in observed)
@@ -21504,11 +22086,7 @@ def _quota_cycle_specs(payload, devices, peer_anchors, now):
             if reading:
                 dirty |= _record_quota_anchor(anchors, tool, reading[1], reading[0], now,
                                               window=reading[3])
-    readings = _quota_antigravity_readings(payload, now)
-    for key, _title, window in _antigravity_cycle_windows():
-        if key in readings:
-            used, reset = readings[key]
-            dirty |= _record_quota_anchor(anchors, key, reset, used, now, window=window)
+    dirty |= _record_antigravity_weekly_readings(anchors, payload, now)
     boundaries = {tool: [dict(row) for row in rows] for tool, rows in anchors.items()}
     for incoming in peer_anchors:
         _merge_quota_anchors(boundaries, incoming)
@@ -21577,6 +22155,8 @@ def build_quota_detail():
                             else None)
         tokens, per_device, approx, cost = _quota_window_tokens(
             devices, tool, keys[tool], start, end, events[tool])
+        if current:
+            used = _quota_current_used(payload, devices, tool, end, window, now)
         cycles.append({
             "tool": tool,
             "window": window,
@@ -21588,6 +22168,7 @@ def build_quota_detail():
             "devices": per_device,
             "approx": approx,
             "current": current,
+            "projection_available": current and used is not None,
         })
 
     cycles.extend(_quota_antigravity_cycles(payload, cache, anchors, now))
@@ -21917,6 +22498,8 @@ if __name__ == "__main__":
         sys.exit(update_prices())
     if "--update-unknown" in sys.argv:
         sys.exit(update_unknown())
+    if "--import-grok-bot-usage" in sys.argv:
+        sys.exit(import_grok_bot_export())
     if "--dashboard" in sys.argv:
         dashboard()
     elif "--quota-detail" in sys.argv:

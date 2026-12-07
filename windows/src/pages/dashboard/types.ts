@@ -116,6 +116,7 @@ export interface DailyCost {
   g_in?: number | null;
   g_out?: number | null;
   g_cr?: number | null;
+  g_cw?: number | null;
   g_reason?: number | null;
   tokens?: number;
 }

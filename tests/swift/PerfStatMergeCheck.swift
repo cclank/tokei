@@ -35,6 +35,14 @@ struct PerfStatMergeCheck {
         try expect(PerfStat.merged(nil, peer) == peer, "本机没有数据时用对方的")
         try expect(PerfStat.merged(local, nil) == local, "对方没有数据时保留本机的")
 
+        let inferred = PerfStat(tps: 100, ttft: nil, n: 2, o: 300, g: 3,
+                                models: ["Grok 4.7": PerfModelStat(tps: 100, ttft: nil, n: 2, estimated: 2)],
+                                estimated: 2)
+        let inferredMerged = PerfStat.merged(inferred, peer)
+        try expect(inferredMerged?.estimated == 2 && inferredMerged?.model(named: "Grok 4.7")?.estimated == 2,
+                   "估算样本的标记随整体及模型速率同步")
+        try expect(Fmt.tps(inferred.tps, estimated: true) == "≈ 100 tok/s", "估算速度显示近似符号")
+
         let first = PerfStat(tps: 100, ttft: 1, n: 1, o: 100, g: 1, tn: 1, th: ["62": 1])
         let second = PerfStat(tps: 100, ttft: 9, n: 1, o: 100, g: 1, tn: 1, th: ["107": 1])
         let even = PerfStat.merged(first, second)

@@ -46,19 +46,24 @@ final class PerfStat: Codable, Equatable {
     let th: [String: Int]?
     let models: [String: PerfModelStat]?
     let en: Int?
+    let estimated: Int?
 
     init(tps: Double, ttft: Double?, n: Int, o: Int? = nil, g: Double? = nil, tn: Int? = nil,
-         th: [String: Int]? = nil, models: [String: PerfModelStat]? = nil, en: Int? = nil) {
+         th: [String: Int]? = nil, models: [String: PerfModelStat]? = nil, en: Int? = nil,
+         estimated: Int? = nil) {
         self.tps = tps; self.ttft = ttft; self.n = n
         self.o = o; self.g = g; self.tn = tn; self.th = th; self.models = models
         self.en = en
+        self.estimated = estimated
     }
 
     static func == (lhs: PerfStat, rhs: PerfStat) -> Bool {
         lhs.overall == rhs.overall && lhs.models == rhs.models
     }
 
-    var overall: PerfModelStat { .init(tps: tps, ttft: ttft, n: n, o: o, g: g, tn: tn, th: th, en: en) }
+    var overall: PerfModelStat {
+        .init(tps: tps, ttft: ttft, n: n, o: o, g: g, tn: tn, th: th, en: en, estimated: estimated)
+    }
 
     /// 按模型行的显示名找这一行的速度。两边名字出自同一套归并规则，但同一模型的大小写、
     /// 标点写法可能不完全一样（GLM-5.3 / glm 5.3），对不上时只比字母和数字。
@@ -83,7 +88,8 @@ final class PerfStat: Codable, Equatable {
             models[name] = models[name].map { $0.merged(with: stat) } ?? stat
         }
         return PerfStat(tps: total.tps, ttft: total.ttft, n: total.n, o: total.o, g: total.g,
-                        tn: total.tn, th: total.th, models: models.isEmpty ? nil : models, en: total.en)
+                        tn: total.tn, th: total.th, models: models.isEmpty ? nil : models,
+                        en: total.en, estimated: total.estimated)
     }
 }
 
@@ -96,11 +102,15 @@ struct PerfModelStat: Codable, Equatable {
     var tn: Int? = nil
     var th: [String: Int]? = nil
     var en: Int? = nil
+    var estimated: Int? = nil
 
     func merged(with other: PerfModelStat) -> PerfModelStat {
         let n = n + other.n
         var result = PerfModelStat(tps: 0, ttft: nil, n: n)
         if en != nil || other.en != nil { result.en = (en ?? 0) + (other.en ?? 0) }
+        if estimated != nil || other.estimated != nil {
+            result.estimated = (estimated ?? 0) + (other.estimated ?? 0)
+        }
         if let o, let g, let otherO = other.o, let otherG = other.g, g + otherG > 0 {
             result.o = o + otherO
             result.g = g + otherG
@@ -217,6 +227,9 @@ struct CodexRange: Codable {
 
     var tokens: Int { `in` + cached + out }
 
+    // The ledger can retain tokens after the original sessions have been removed.
+    var hasUsage: Bool { sessions > 0 || `in` > 0 || cached > 0 || out > 0 || reason > 0 }
+
     init(hit: Double = 0, `in` input: Int = 0, cached: Int = 0, out: Int = 0,
          reason: Int = 0, cost: Double = 0, sessions: Int = 0, models: [TokenModelStat] = []) {
         self.hit = hit
@@ -282,6 +295,10 @@ struct CodexStat: Codable {
     var pw_stale: Bool?
     var plan: String?
     var reset_cards: CodexResetCards?
+
+    var hasQuotaData: Bool {
+        p5 != nil || pw != nil || reserveQuota != nil || (reset_cards?.count ?? 0) > 0
+    }
 
     enum CodingKeys: String, CodingKey {
         case ranges
@@ -378,6 +395,7 @@ struct GrokRange: Codable {
     var `in`: Int = 0
     var out: Int = 0
     var cr: Int = 0
+    var cw: Int = 0
     var reason: Int = 0
     var cost: Double = 0
     var models: [TokenModelStat] = []
@@ -404,6 +422,7 @@ struct GrokRange: Codable {
         `in` = try c.decodeIfPresent(Int.self, forKey: .in) ?? 0
         out = try c.decodeIfPresent(Int.self, forKey: .out) ?? 0
         cr = try c.decodeIfPresent(Int.self, forKey: .cr) ?? 0
+        cw = try c.decodeIfPresent(Int.self, forKey: .cw) ?? 0
         reason = try c.decodeIfPresent(Int.self, forKey: .reason) ?? 0
         cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
         models = try c.decodeIfPresent([TokenModelStat].self, forKey: .models) ?? []
@@ -1040,6 +1059,7 @@ struct GrokBotUsageFetch: Codable {
     let reported_events: Int?
     let received_events: Int?
     let latest_day: String?
+    let latest_usage: TokenUsageRange?
     let complete_from_day: String?
 }
 
@@ -1563,8 +1583,9 @@ enum Fmt {
     }
 
     /// 输出速度：两位数以上取整（98 tok/s），以下留一位小数（6.2 tok/s）。
-    static func tps(_ value: Double) -> String {
-        value >= 10 ? String(format: "%.0f tok/s", value) : String(format: "%.1f tok/s", value)
+    static func tps(_ value: Double, estimated: Bool = false) -> String {
+        let speed = value >= 10 ? String(format: "%.0f tok/s", value) : String(format: "%.1f tok/s", value)
+        return estimated ? "≈ \(speed)" : speed
     }
 
     /// 首字延迟这类秒级时长：1.4s、12s。

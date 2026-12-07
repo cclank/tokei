@@ -478,6 +478,20 @@ class HistoryQuotaPeakTests(unittest.TestCase):
             self.assertFalse(USAGE._reconcile_quota_anchor_peaks(local, boundaries, current - WEEK + 7200))
         self.assertEqual([r["max_used"] for r in local["codex"]], [75, 23])
 
+    def test_samples_before_the_first_new_window_reading_do_not_add_the_old_peak(self):
+        old_reset = 6 * WEEK
+        new_start = old_reset - 3 * 86400
+        new_reset = new_start + WEEK
+        first_seen = new_start + 90 * 60
+        anchors = {"codex": [_anchor(old_reset, 83), _anchor(new_reset, 12, first_seen)]}
+        with mock.patch.object(USAGE, "_load_quota_history_points", return_value=[
+            {"timestamp": new_start + 60, "codexWeekRemaining": 17},
+            {"timestamp": first_seen + 60, "codexWeekRemaining": 85},
+        ]):
+            self.assertTrue(USAGE._reconcile_quota_anchor_peaks(
+                anchors, anchors, first_seen + 120))
+        self.assertEqual([row["max_used"] for row in anchors["codex"]], [83, 15])
+
     def test_invalid_missing_and_future_readings_do_not_fabricate_a_peak(self):
         anchors = {"codex": [_anchor(6 * WEEK, 75)]}
         with mock.patch.object(USAGE, "_load_quota_history_points", return_value=[
@@ -514,6 +528,36 @@ class DeviceLedgerAnchorTests(unittest.TestCase):
 
 
 class QuotaDetailWindowTests(unittest.TestCase):
+    def test_current_cycle_uses_live_reading_even_with_an_inflated_saved_peak(self):
+        now = int(time.time())
+        reset, previous = now + 6 * 86400, now + 3 * 86400
+        anchors = {"codex": [_anchor(previous, 83), _anchor(reset, 83)]}
+        payload = {"codex": {"pw": 15, "rw": reset, "q_updated": now - 5}}
+        devices = [(USAGE._QUOTA_SELF_DEVICE, {}, None, {}),
+                   ("peer", {}, {"codex": {"pw": 83, "rw": previous, "q_updated": now}}, {})]
+        with mock.patch.object(USAGE, "_quota_detail_inputs", return_value=(payload, {})), \
+             mock.patch.object(USAGE, "_quota_device_ledgers", return_value=(devices, [])), \
+             mock.patch.object(USAGE, "_quota_cycle_specs", return_value=(["codex"], [], anchors)), \
+             mock.patch.object(USAGE, "_quota_window_tokens", return_value=(235514527, {}, False, 89.1509)):
+            current, ended = USAGE.build_quota_detail()["cycles"]
+            self.assertEqual((current["used_pct"], current["tokens"]), (15, 235514527))
+            self.assertTrue(current["projection_available"])
+            self.assertEqual(ended["used_pct"], 83)
+            self.assertFalse(ended["projection_available"])
+            payload["codex"]["pw_stale"] = True
+            unavailable = USAGE.build_quota_detail()["cycles"][0]
+            self.assertIsNone(unavailable["used_pct"])
+            self.assertFalse(unavailable["projection_available"])
+
+    def test_matching_peer_reading_is_available_when_local_has_no_data(self):
+        now = int(time.time())
+        reset = now + WEEK - 3600
+        first = {"codex": {"pw": 12, "rw": reset, "q_updated": now - 40}}
+        second = {"codex": {"pw": 15, "rw": reset + 1, "q_updated": now - 10}}
+        stale = {"codex": {"pw": 99, "rw": reset, "q_updated": now, "pw_stale": True}}
+        devices = [(str(i), {}, snapshot, {}) for i, snapshot in enumerate((first, second, stale))]
+        self.assertEqual(USAGE._quota_current_used({}, devices, "codex", reset, "week", now), 15)
+
     def test_detail_outputs_each_cycles_window_with_tokens_and_cost(self):
         reset = int(datetime(2026, 11, 20, 10).timestamp())
         anchors = {"grok": [dict(_anchor(reset, 40.0), window="month")],

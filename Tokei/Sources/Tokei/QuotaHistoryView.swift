@@ -365,7 +365,11 @@ struct QuotaHistoryView: View {
                     .foregroundStyle(Theme.tTertiary)
             }
             if let used = cycle.used_pct {
-                cycleProgress(used, tint: cycleTint(cycle.tool))
+                cycleProgress(used, tint: cycleTint(cycle.tool), cachedAt: cycle.cached_reading_at)
+            } else {
+                Text(L("暂未获取到额度数据"))
+                    .font(.system(size: Theme.fontSize(9.5)))
+                    .foregroundStyle(Theme.tTertiary)
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -397,7 +401,7 @@ struct QuotaHistoryView: View {
                 Spacer()
                 if let projected = cycle.projectedTotal {
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(L("照这个用法，整个周期约"))
+                        Text(L("用满额度约"))
                             .font(.system(size: Theme.fontSize(9.5)))
                             .foregroundStyle(Theme.tTertiary)
                         Text(Fmt.human(projected))
@@ -411,6 +415,7 @@ struct QuotaHistoryView: View {
                                 .foregroundStyle(Theme.tTertiary)
                         }
                     }
+                    .help(L("按本周期已记录用量与额度比例折算，估算随模型组合和设备覆盖变化。"))
                 }
             }
             if cycle.deviceBreakdown.count > 1 {
@@ -430,7 +435,7 @@ struct QuotaHistoryView: View {
         }
     }
 
-    private func cycleProgress(_ used: Double, tint: Color) -> some View {
+    private func cycleProgress(_ used: Double, tint: Color, cachedAt: Int?) -> some View {
         HStack(spacing: 8) {
             GeometryReader { geometry in
                 let ratio = min(max(used, 0), 100) / 100
@@ -443,6 +448,12 @@ struct QuotaHistoryView: View {
                 }
             }
             .frame(height: 7)
+            if let cachedAt {
+                Text(L("上次读到 · %@", Fmt.reset(cachedAt)))
+                    .font(.system(size: Theme.fontSize(9), design: .monospaced))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize()
+            }
             Text(L("已用 %@%%", String(format: "%.0f", used)))
                 .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
                 .foregroundStyle(Theme.tSecondary)

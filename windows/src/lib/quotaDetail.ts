@@ -29,6 +29,7 @@ export interface QuotaCycle {
   window_title?: string | null;
   usage_scope?: string | null;
   projection_available?: boolean | null;
+  cached_reading_at?: number | null;
 }
 
 export interface QuotaDetailPayload {
@@ -46,7 +47,7 @@ export const cycleDurationDays = (cycle: QuotaCycle) => (cycle.end - cycle.start
 
 function projectionUsage(cycle: QuotaCycle): number | null {
   const used = cycle.used_pct;
-  if (cycle.projection_available === false || used == null || !Number.isFinite(used) || used <= 0 || used > 100) return null;
+  if (cycle.cached_reading_at != null || cycle.projection_available === false || used == null || !Number.isFinite(used) || used <= 0 || used > 100) return null;
   return cycle.tool === "antigravity" || used >= 3 ? used : null;
 }
 
@@ -105,6 +106,7 @@ function decodeCycle(value: unknown): QuotaCycle | null {
     if (value[key] != null && typeof value[key] !== "string") return null;
   }
   if (value.projection_available != null && typeof value.projection_available !== "boolean") return null;
+  if (value.cached_reading_at != null && !Number.isSafeInteger(value.cached_reading_at)) return null;
   if (typeof value.approx !== "boolean" || typeof value.current !== "boolean" || !isRecord(value.devices)) return null;
   const devices: Record<string, number> = {};
   for (const [name, tokens] of Object.entries(value.devices)) {
@@ -126,6 +128,7 @@ function decodeCycle(value: unknown): QuotaCycle | null {
     window_title: typeof value.window_title === "string" ? value.window_title : null,
     usage_scope: typeof value.usage_scope === "string" ? value.usage_scope : null,
     projection_available: typeof value.projection_available === "boolean" ? value.projection_available : null,
+    cached_reading_at: isNumber(value.cached_reading_at) ? value.cached_reading_at : null,
   };
 }
 
@@ -191,7 +194,12 @@ function readCache(force = false) {
     .then((text) => {
       if (snapshot.payload !== previous) return;
       const cached = decodeQuotaDetail(text);
-      if (cached) update({ payload: cached });
+      if (!cached) return;
+      // Older detail caches use a historical peak for the current cycle.
+      for (const cycle of cached.cycles) {
+        if (cycle.current && cycle.projection_available == null) cycle.used_pct = null;
+      }
+      update({ payload: cached });
     })
     .catch(() => {})
     .finally(() => { cacheInFlight = false; });

@@ -57,6 +57,7 @@ export interface ProviderQuotaStat {
     reported_events?: number;
     received_events?: number;
     latest_day?: string;
+    latest_usage?: TokenUsageRange;
     complete_from_day?: string;
   };
   source?: string | null;
@@ -94,7 +95,9 @@ function detailValue(detail: ProviderQuotaDetail): string {
 }
 
 /** 套餐 / 账号、各额度窗口、明细与更新时间。 */
-export function ProviderQuotaContent({ quota, tint, showUsed = false }: { quota: ProviderQuotaStat; tint: RGB; showUsed?: boolean }) {
+export function ProviderQuotaContent({ quota, tint, expiresAtReset = false }: {
+  quota: ProviderQuotaStat; tint: RGB; expiresAtReset?: boolean;
+}) {
   const windows = quota.windows ?? [];
   const details = (quota.details ?? []).slice(0, 12);
   return (
@@ -122,8 +125,8 @@ export function ProviderQuotaContent({ quota, tint, showUsed = false }: { quota:
               detail={w.detail ? data(w.detail) : null}
               reset={w.reset}
               tint={tint}
-              stale={showUsed && (quota.stale === true || hasResetSinceReading(true, w.reset))}
-              showUsed={showUsed}
+              stale={expiresAtReset && (quota.stale === true || hasResetSinceReading(true, w.reset))}
+              dimWhenStale={!expiresAtReset}
             />
           );
         }

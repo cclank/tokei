@@ -49,6 +49,7 @@ export interface GrokRange {
   in?: number;
   out?: number;
   cr?: number;
+  cw?: number;
   reason?: number;
   cost?: number;
   models?: TokenModelStat[];
@@ -88,7 +89,7 @@ export interface GrokStat {
   products?: GrokProductUsage[];
   /** week / month。 */
   window?: string | null;
-  /** log / live / cache。 */
+  /** log / cli / live / cache。 */
   source?: string | null;
   q_updated?: number | null;
   stale?: boolean | null;
@@ -106,6 +107,7 @@ function grokRange(raw: GrokRange) {
     in: raw.in ?? 0,
     out: raw.out ?? 0,
     cr: raw.cr ?? 0,
+    cw: raw.cw ?? 0,
     reason: raw.reason ?? 0,
     cost: raw.cost ?? 0,
     models: raw.models ?? [],
@@ -122,6 +124,8 @@ const grokRangeAt = (g: GrokStat, key: RangeKey) => grokRange(getRange(g.ranges,
 
 function grokQuotaSourceLabel(source?: string | null): string {
   switch (source) {
+    case "cli":
+      return "Grok CLI";
     case "live":
       return L("Grok 实时接口");
     case "cache":
@@ -215,6 +219,7 @@ function grokMetrics(r: ReturnType<typeof grokRange>): Metric[] {
     if (r.cost > 0) items.push(metric("dollarsign.circle", L("≈成本"), Fmt.dollars(r.cost)));
     items.push(metric("arrow.down", L("输入"), Fmt.human(r.in)));
     items.push(metric("bolt.fill", L("缓存读"), Fmt.human(r.cr)));
+    if (r.cw > 0) items.push(metric("square.stack", L("缓存写"), Fmt.human(r.cw)));
     items.push(metric("arrow.up", L("输出"), Fmt.human(r.out)));
     if (r.reason > 0) items.push(metric("brain", L("推理"), Fmt.human(r.reason)));
     items.push(metric("waveform", L("调用"), String(r.usage_calls)));
@@ -231,8 +236,11 @@ function grokMetrics(r: ReturnType<typeof grokRange>): Metric[] {
     );
   }
   if (r.response != null && r.response > 0) items.push(metric("speedometer", L("平均响应"), `${(r.response / 1000).toFixed(1)}s`));
-  // TTFT 已经有 Grok 自己的统计，这里只补输出速度
-  items.push(...perfMetrics(r.perf, false));
+  const estimated = r.perf?.estimated ?? 0;
+  const speedHelp = estimated > 0
+    ? L("%@ 次调用按客户端思考和输出阶段估算，计入推理 Token，扣除首字等待和工具执行时间。", estimated)
+    : undefined;
+  items.push(...perfMetrics(r.perf, false, speedHelp));
   if ((r.errors ?? 0) > 0) items.push(metric("exclamationmark.triangle", L("错误"), String(r.errors ?? 0)));
   if ((r.cancellations ?? 0) > 0) items.push(metric("xmark.circle", L("取消"), String(r.cancellations ?? 0)));
   return items;
@@ -242,9 +250,12 @@ function GrokCard({ ctx }: { ctx: CardContext }) {
   const g = grokStat(ctx.usage);
   const r = grokRangeAt(g, ctx.range);
   const hasUsage = r.sessions > 0 || r.usage_calls > 0;
-  const state = quotaState([[g.pct, g.stale]]);
   // 周期结束后，分产品占比说的是上一个周期，不再列出
-  const periodEnded = hasResetSinceReading(g.stale === true, g.reset);
+  const periodEnded = hasResetSinceReading(true, g.reset);
+  const stale = g.stale === true || periodEnded;
+  // Older collectors replaced expired readings with zero and removed the reset.
+  const used = stale && g.reset == null && g.pct === 0 ? null : g.pct;
+  const state = quotaState([[used, stale]]);
   const products = periodEnded ? [] : (g.products ?? []).filter((p) => p.pct != null);
   return (
     <VStack>
@@ -279,23 +290,24 @@ function GrokCard({ ctx }: { ctx: CardContext }) {
             refreshing={ctx.refreshing}
             recent={recentUsageHint(ctx, (key) => {
               const range = grokRangeAt(g, key);
-              return range.in + range.out + range.cr + range.reason;
+              return range.in + range.out + range.cr + range.cw + range.reason;
             })}
           />
         )
       )}
-      {g.pct != null ? (
+      {used != null ? (
         <>
           <ThinDivider />
           {/* 总剩余：同一周额度池。分产品 usagePercent 是该产品在池内的占用占比，不是独立额度剩余。 */}
           <QuotaRow
             title={g.window === "month" ? L("月剩余") : L("周剩余")}
-            pct={100 - g.pct}
+            pct={100 - used}
             reset={g.reset}
             tint={Theme.grok}
-            stale={g.stale === true}
+            stale={stale}
+            dimWhenStale={false}
           />
-          <CycleSpendRow payload={ctx.quotaDetail} tool="grok" reset={g.reset} />
+          {!periodEnded && <CycleSpendRow payload={ctx.quotaDetail} tool="grok" reset={g.reset} />}
           {products.map((product) => (
             <GrokProductShareRow
               key={product.name}
@@ -315,7 +327,7 @@ function GrokCard({ ctx }: { ctx: CardContext }) {
           <GrokAuthExpiredNotice stat={g} />
         </>
       ) : (
-        hasUsage && (
+        (hasUsage || g.pct != null) && (
           <>
             <ThinDivider />
             <QuotaStateNotice
@@ -413,19 +425,26 @@ function GrokBotCard({ ctx }: { ctx: CardContext }) {
   const quota = stat.quota ?? EMPTY_QUOTA;
   const display = grokBotDisplay(ctx.usage, ctx.range);
   const r = display.range;
-  const usage = display.usage;
   const hasActivity = r.sessions > 0 || r.calls > 0 || r.turns > 0;
-  const hasUsage = totalTokens(usage) > 0 || (usage.requests ?? 0) > 0;
+  const hasSelectedUsage = totalTokens(display.usage) > 0 || (display.usage.requests ?? 0) > 0;
   const quotaEnabled = ctx.pref("grokBotQuotaEnabled", false);
-  const usageStatus = quota.usage_fetch?.status;
+  const fetch = quota.usage_fetch;
+  const usageStatus = fetch?.status;
   const quotaUpdated = quota.available && !quota.stale && quota.source === "grok-bot-api";
+  const recentUsage = display.key === "today" && !hasSelectedUsage && usageStatus !== "complete"
+    && fetch?.latest_day && fetch.latest_usage && totalTokens(fetch.latest_usage) > 0
+    ? fetch.latest_usage : undefined;
+  const usage = recentUsage ?? display.usage;
+  const hasUsage = hasSelectedUsage || recentUsage !== undefined;
   let activityCaption = L("本地活动 · 该时段用量明细暂不可用");
   if (!quota.available && !quotaEnabled) {
     activityCaption = L("本地活动 · 授权后显示官方 Token、模型和成本");
   } else if (quotaUpdated) {
     activityCaption = usageStatus === "complete"
       ? L("额度已更新 · 该时段暂无官方用量记录")
-      : L("额度已更新 · 该时段用量明细暂不可用");
+      : quota.usage_fetch?.latest_day
+        ? L("最近一笔 Token 明细 · %@", quota.usage_fetch.latest_day)
+        : L("额度已更新 · 该时段用量明细暂不可用");
   }
   const displayedLabel = rangeLabel(display.key);
   const fallbackNote =
@@ -442,10 +461,14 @@ function GrokBotCard({ ctx }: { ctx: CardContext }) {
       {hasUsage ? (
         <>
           {fallbackNote}
-          <ProviderTokenUsageContent r={usage} tint={Theme.grokBot} ctx={ctx} periodLabel={displayedLabel} />
-          {usageStatus === "unavailable" && <Caption size={8.5} text={L("官方用量暂未更新 · 显示已保存的记录")} />}
-          {!quota.stale && usageStatus === "partial" && <Caption size={8.5} text={L("本次官方用量明细可能不全")} />}
-          {hasActivity && <Caption size={8.5} text={L("本地记录 · %@ 条消息 · %@ 次响应", r.turns, r.calls)} />}
+          <ProviderTokenUsageContent r={usage} tint={Theme.grokBot} ctx={ctx}
+            periodLabel={recentUsage ? fetch?.latest_day : displayedLabel} />
+          {recentUsage && <Caption size={8.5} text={L("今日 Token 明细待更新")} />}
+          {!recentUsage && usageStatus === "unavailable" && <Caption size={8.5} text={L("官方用量暂未更新 · 显示已保存的记录")} />}
+          {!recentUsage && !quota.stale && usageStatus === "partial" && <Caption size={8.5} text={L("本次官方用量明细可能不全")} />}
+          {hasActivity && <Caption size={8.5} text={recentUsage
+            ? L("今日本地记录 · %@ 条消息 · %@ 次响应", r.turns, r.calls)
+            : L("本地记录 · %@ 条消息 · %@ 次响应", r.turns, r.calls)} />}
         </>
       ) : hasActivity ? (
         <>
@@ -460,7 +483,7 @@ function GrokBotCard({ ctx }: { ctx: CardContext }) {
       {quota.available ? (
         <>
           {(hasActivity || hasUsage) && <ThinDivider />}
-          <ProviderQuotaContent quota={quota} tint={Theme.grokBot} />
+          <ProviderQuotaContent quota={quota} tint={Theme.grokBot} expiresAtReset />
         </>
       ) : (
         quotaEnabled && <Caption size={9} text={L("官方数据暂时不可用，Tokei 将自动重试")} />

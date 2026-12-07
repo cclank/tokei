@@ -3,6 +3,7 @@
 import { L } from "./i18n";
 import { getPref } from "./prefs";
 import type { Usage } from "./types";
+import type { ProviderQuotaStat } from "../cards/providerQuota";
 import { hasResetSinceReading } from "../ui/kit";
 import { Theme, type RGB } from "../ui/theme";
 import type { QuotaDetailPayload } from "./quotaDetail";
@@ -45,6 +46,40 @@ export const TRAY_QUOTA_SOURCES: TrayQuotaSource[] = [
   { id: "grok", label: () => "Grok", key: "menuBarQuotaGrok", defaultEnabled: false, tint: Theme.grok, reading: (u) => read(u.grok, "pct", "stale", "reset") },
 ];
 
+const ARGON_WEEK = "antigravity-gemini-argon-weekly";
+
+function antigravityTraySource(id: string, key: string, windowID: string, settingsLabel: () => string) {
+  return {
+    id, key, settingsLabel, label: () => `Antigravity ${settingsLabel()}`,
+    windowID, defaultEnabled: false, tint: Theme.gemini,
+    reading: (usage: Usage): Reading => {
+      const quota = usage.antigravity as ProviderQuotaStat | undefined;
+      const window = quota?.available ? quota.windows?.find((entry) => entry.id === windowID) : undefined;
+      const value = window?.used_pct;
+      const reset = window?.reset;
+      if (window?.usage_known === false || value == null || !Number.isFinite(value) || value < 0 || value > 100) {
+        return { value: null, stale: false, reset };
+      }
+      return { value, stale: quota?.stale === true || (reset != null && reset <= Date.now() / 1000), reset };
+    },
+  };
+}
+
+const ANTIGRAVITY_TRAY_SOURCES = [
+  antigravityTraySource("antigravityGeminiWeek", "menuBarQuotaAntigravityGeminiWeek", "antigravity-gemini-weekly", () => L("Gemini 周")),
+  antigravityTraySource("antigravityGemini5h", "menuBarQuotaAntigravityGemini5h", "antigravity-gemini-5h", () => "Gemini 5h"),
+  antigravityTraySource("antigravityClaudeGPTWeek", "menuBarQuotaAntigravityClaudeGPTWeek", "antigravity-3p-weekly", () => L("Claude/GPT 周")),
+  antigravityTraySource("antigravityClaudeGPT5h", "menuBarQuotaAntigravityClaudeGPT5h", "antigravity-3p-5h", () => "Claude/GPT 5h"),
+  antigravityTraySource("antigravityArgonWeek", "menuBarQuotaAntigravityArgonWeek", ARGON_WEEK, () => L("Gemini 4 Argon 周")),
+];
+
+export function antigravityTraySettings(usage: Usage | null = null) {
+  const quota = usage?.antigravity as ProviderQuotaStat | undefined;
+  const hasArgon = quota?.available === true && quota.windows?.some((window) => window.id === ARGON_WEEK);
+  return ANTIGRAVITY_TRAY_SOURCES.filter((source) => source.windowID !== ARGON_WEEK || hasArgon);
+}
+
+const ALL_TRAY_QUOTA_SOURCES: TrayQuotaSource[] = [...TRAY_QUOTA_SOURCES, ...ANTIGRAVITY_TRAY_SOURCES];
 export const trayQuotaEnabled = (source: TrayQuotaSource) => getPref(source.key, source.defaultEnabled);
 
 export interface TrayQuotaMetric {
@@ -57,7 +92,7 @@ export interface TrayQuotaMetric {
 /** MenuBarQuotaSource.metrics：勾选中、且账号有这个窗口的项，已用换成剩余。 */
 export function trayQuotaMetrics(usage: Usage): TrayQuotaMetric[] {
   const metrics: TrayQuotaMetric[] = [];
-  for (const source of TRAY_QUOTA_SOURCES) {
+  for (const source of ALL_TRAY_QUOTA_SOURCES) {
     if (!trayQuotaEnabled(source)) continue;
     const reading = source.reading(usage);
     if (reading.value == null) continue;
@@ -74,5 +109,18 @@ export function trayQuotaMetrics(usage: Usage): TrayQuotaMetric[] {
 export function trayQuotaTooltip(usage: Usage, detail?: QuotaDetailPayload | null): string {
   if (trayContent() === "tokens") return trayTokenTooltip(usage, detail);
   const parts = trayQuotaMetrics(usage).map(({ source, value }) => `${source.label()} ${value === "—" ? value : `${value}%`}`);
-  return parts.length ? `Tokei · ${parts.join(" · ")}` : "Tokei";
+  const full = ["Tokei", ...parts].join(" · ");
+  if (full.length <= 127) return full;
+
+  // Windows measures tooltip length in UTF-16 units.
+  let compact = "Tokei";
+  for (const [index, part] of parts.entries()) {
+    const next = `${compact} · ${part}`;
+    const remaining = parts.length - index - 1;
+    if ((remaining > 0 ? `${next} · +${remaining}` : next).length > 127) {
+      return `${compact} · +${remaining + 1}`;
+    }
+    compact = next;
+  }
+  return compact;
 }

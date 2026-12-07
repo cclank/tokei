@@ -10,7 +10,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 |------|---------|------|
 | Claude Code | `~/.claude/*/*.jsonl` | JSONL, `type=assistant` 行含 `message.usage` |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db` | SQLite (`gen_metadata` protobuf) / JSON (`messages[].tokens`) |
-| Grok Build | `${GROK_HOME:-~/.grok}/logs/unified.jsonl` + `sessions/*/*/{summary,signals}.json` | JSONL, `shell.turn.inference_done` + 会话指标 |
+| Grok Build | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`、`sessions/*/*/{summary,signals,usage}.json`、`agent-host*/sessions/*/usage.json` | 逐调用事件、会话指标和逐轮用量 |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | JSON 快照；会话、消息、响应、工具调用、时间 |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | SQLite, `chat_message.token_info` / `model_info` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` | SQLite, `messages.metadata` |
@@ -234,6 +234,8 @@ Kimi Code 按可识别来源保存日快照。同日旧会话日志消失后，�
 - 总量 = 输入 + 缓存读 + 输出 + 推理
 
 记录按自身 `ts` 归入日期和小时，并通过 `sid` 关联 `summary.json` 中的模型与项目路径。
+新版会话的 `usage.json` 按轮保存输入、输出、缓存读写、推理和模型。缓存读写从输入中扣除，
+推理从输出中扣除，各项合计为总量；完整的逐调用日志与逐轮汇总只取一份。
 旧版 `inference_done` 没有 token 字段，只在卡片中降级展示上下文快照；上下文快照不会计入
 Dashboard、Wrapped 或项目 token 总量。
 
@@ -397,14 +399,14 @@ Antigravity Orchestrator 的内部名称需要映射到实际模型：
 
 | 日志模型 | API 价格参照 | 输入 / 输出 / 缓存读（美元 / 百万 token） |
 | --- | --- | --- |
-| `gemini-pro-orchestrator-g1-pro` / `gemini-pro-orchestrator-argon` | Gemini 4 Argon | 2 / 10 / 0.10 |
-| `gemini-pro-orchestrator` | Gemini 4 Carbon | 2 / 10 / 0.10 |
+| `gemini-pro-orchestrator-g1-pro` / `gemini-pro-orchestrator-argon` | Gemini 4 Argon | 4 / 20 / 0.20 |
+| `gemini-pro-orchestrator` | Gemini 4 Carbon | 4 / 20 / 0.20 |
+| `gemini-pro-orchestrator-neon` | Gemini 4 Neon | 3 / 15 / 0.15 |
 | `gemini-flash-worker-agy` | Gemini 4 Hydrogen | 1.5 / 7.5 / 0.075 |
 
-模型角色来自 [Antigravity 官方说明](https://antigravity.google/docs/models#orchestrator)，
-价格按 [Google 官方价目表](https://aistudio.google.com/docs/pricing)于 2026-11-17 核对。
-Carbon / Argon 表内优惠价截至 2026-11-30。这里估算 API 等价成本，订阅额度和实际扣款由服务方决定。
-旧日账本只重算这些内部名称的成本，保留 Token、计时和其他模型；思考 Token 单独标为「推理」。
+直接使用这些 Gemini 模型时，思考档位归入各自的基础模型。Claude Opus 5.5 和 Sonnet 5.5 也按基础模型汇总，输入、输出和缓存读分别为 4 / 20 / 0.20 和 2 / 10 / 0.10 美元每百万 Token。
+
+旧账本会按当前 API 等价价格更新上述模型的成本，同时保留 Token、计时与其他模型记录。订阅额度及实际扣款以服务方为准。以上价格于 2026-12-07 核对。[Antigravity 模型说明](https://antigravity.google/docs/models/#orchestrator) · [Google 价目表](https://aistudio.google.com/docs/pricing) · [Claude 价目表](https://platform.claude.com/docs/en/about-claude/pricing)
 
 ### Qwen Code 成本公式
 
@@ -425,10 +427,14 @@ cost = non_cached_input/1M × price_in
 
 Pi 优先使用会话 JSONL 中的 `usage.cost.total`；OpenCode 优先读取 SQLite `message.data` 中的 `cost` 字段，旧版 JSON 文件同口径。若 Pi 成本字段缺失，或 OpenCode 成本为 0 且模型能匹配价格表，则按统一价格表用 input/output/cache_read/cache_write 回退估算。
 
-### Grok Build / Qoder / OpenClaw
+### Grok Build 成本
 
-不估算成本。Grok Build 的 OAuth/订阅交互日志没有完整成本，缺失值不会显示为 0 美元；
-只有 token 参与聚合和排行。
+新版会话优先使用 `costUsdTicks`，每美元为 100 亿 ticks。缺失该字段时按已识别模型的 API
+价格估算。订阅实际扣费以账单为准。
+
+### Qoder / OpenClaw
+
+仅汇总 Token，费用不参与聚合和排行。
 
 ### CodeBuddy Code 成本
 
@@ -517,21 +523,15 @@ Codex 在窗口翻篇后若本机零消耗会判定"确实回满",Kimi 不套用
 - `reset` — 周期结束/重置时间
 - `plan` — 套餐名（日志里的 `subscriptionTier`，如 SuperGrok）
 - `window` — `week` / `month`（由 `currentPeriod.type` 推断）
-- `source` — `log` / `live` / `cache`
+- `source` 取 `log`、`cli`、`live` 或 `cache`
 
 可选实时接口（**默认关闭**，需用户显式开启）：
 
 - 配置：`~/.tokei/config.json` 中 `grok_live_quota_enabled: true`
 - 或环境变量：`TOKEI_GROK_LIVE_QUOTA=1`（`0` 强制关闭）
-- 接口：`GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`
-- 鉴权：`~/.grok/auth.json` 中的 Bearer token
-- 额外字段：`products[]`（如 GrokBuild / Api 分产品已用百分比）
-
-策略：
-
-1. 始终优先解析本地日志
-2. 仅当用户开启实时查询时，才请求账单接口覆盖为最新值
-3. 失败时回退到本地日志或短缓存，不报错
+- 优先执行官方 Grok CLI 的 `grok usage --json`，由 CLI 选择已有登录。查询和失败重试间隔为 5 分钟，换登录或上个窗口结束后重新确认。
+- 旧版 CLI 可继续通过既有的 Grok 账单接口查询。该接口使用 xAI OAuth 登录，能返回 `products[]` 中各产品的占用比例。
+- 查询失败时使用本地日志或短缓存。到达重置时间后显示「已重置」，保留实际历史百分比。
 
 ### Grok Bot
 
@@ -544,9 +544,13 @@ Keychain 查询，授权失效时静默降级。成功结果缓存 5 分钟，�
 会由新进程再次验证长期权限，只有系统弹窗选择“始终允许”后才显示授权成功。没有授权时仍可
 回退到可复用的 Cursor 登录态，本地会话活动始终正常显示。
 
-开启多设备同步时，官方 Token、模型、费用和额度汇总随快照同步。合并时只采用更新时间最新的
-账号快照，不对各设备的账号总量求和；本地会话活动仍按设备正常累加。
-额度过期不会删除已采集的用量。Token、模型和费用按日期持久化。只有本次查询的总数与收到的有效事件数一致，才覆盖查询范围内的完整日期；明细有缺口时只补入已收到的事件，保留历史。额度和明细的状态分别显示，`usage_fetch` 记录本次查询状态、事件数量及最新返回日期，方便排查缺口。
+开启多设备同步时，官方 Token、模型、费用和额度汇总随快照同步。优先使用带当前额度的快照，
+同等条件下选更新时间最新的一份。本地会话活动按设备累加。
+额度过期不会删除已采集的用量。Token、模型和费用按日期持久化。只有本次查询的总数与收到的有效事件数一致，才覆盖查询范围内的完整日期；明细有缺口时只补入已收到的事件，保留历史。额度和明细的状态分别显示，`usage_fetch` 记录本次查询状态、事件数量及已保存明细的最新日期。
+额度接口暂时失败而明细成功时，保留同一授权的最近额度和原读取时间。
+官方接口漏报时可离线导入已登录账号的 Grok Dashboard 用量 CSV。导入按账单记录 ID 去重，
+仅保存当前授权账号的日期、模型和用量汇总。同一天的导出和接口数据采用 Token 较完整的一份，
+相同总量优先采用接口数据。订阅内用量未列明费用时，卡片仅展示用量。
 
 ### 千问办公（QwenWork）
 
@@ -621,8 +625,16 @@ session_total = input + output + cache_read + cache_write
 - OpenCode 仅有按日汇总的历史账本且日志不完整时，保留原日快照，避免新计价版本覆盖更大的历史总量。此时费用保持旧口径，直到现存日志恢复完整；无法据此精确分离被删除记录和后续新增调用。
 - 项目排行显示人民币费用；活动热图颜色按每日 token 量计算，费用标签仍按美元、人民币分别显示，币种之间不相加。
 
+### 额度轨迹的当前读数
+
+- 当前周期用匹配重置时刻和窗口的额度读数，优先取本机，其次取同步设备的最新匹配读数。读数缺失时显示已记录用量。
+- 历史周期按已观测的峰值展示。按分钟补齐峰值时，从该窗口首次被观测到之后取样，防止重锚前的读数进入新窗口。
+- 「用满额度约」按已记录 Token 或 API 成本除以已用额度比例计算，估算随模型组合和设备覆盖变化。
+
 ### Antigravity 额度周期和容量估算
 
+- 当前周优先匹配 Antigravity 返回的重置时刻。同一个有消耗的窗口在一次短暂的零用量读数前后都被观测到时，历史统计仍把这段用量计入同一周。
+- 临时刷新失败时，同一窗口最近一小时的缓存可以带「上次读到」时间展示额度条。有效的新读数到达后恢复容量估算。
 - 周期统计、预测和额度轨迹与现有周额度口径保持一致，仅记录 Gemini、Claude/GPT 的周额度；官方单列 Argon 周额度时，Argon 用量从共享 Gemini 池中分离。
 - 周期 Token 与 API 成本仅统计本机 Antigravity conversation DB 的生成事件，排除 Gemini CLI JSON/JSONL。按会话与事件身份去重，以秒级时间戳精确截取 `[周期开始, min(周期结束, 当前秒 + 1))`。
 - 输入计数已含缓存读取，Token 总数为 `input + output + thoughts`，缓存不再重复相加。费用沿用各事件模型的当前价格。

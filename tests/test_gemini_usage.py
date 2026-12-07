@@ -3,6 +3,8 @@ import os
 import random
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -47,9 +49,10 @@ class GeminiUsageTests(unittest.TestCase):
 
     def test_orchestrator_roles_use_official_gemini_4_prices_offline(self):
         aliases = {
-            "gemini-pro-orchestrator-g1-pro": ("google/gemini-4-argon", (2, 10, 0.1)),
-            "gemini-pro-orchestrator-argon": ("google/gemini-4-argon", (2, 10, 0.1)),
-            "gemini-pro-orchestrator": ("google/gemini-4-carbon", (2, 10, 0.1)),
+            "gemini-pro-orchestrator-g1-pro": ("google/gemini-4-argon", (4, 20, 0.2)),
+            "gemini-pro-orchestrator-argon": ("google/gemini-4-argon", (4, 20, 0.2)),
+            "gemini-pro-orchestrator": ("google/gemini-4-carbon", (4, 20, 0.2)),
+            "gemini-pro-orchestrator-neon": ("google/gemini-4-neon", (3, 15, 0.15)),
             "gemini-flash-worker-agy": ("google/gemini-4-hydrogen", (1.5, 7.5, 0.075)),
         }
         with mock.patch.object(USAGE, "_PRICING_DB", {}):
@@ -62,9 +65,65 @@ class GeminiUsageTests(unittest.TestCase):
                         self.assertEqual(tuple(price[k] for k in ("in", "out", "cache_read")), rates)
                         self.assertEqual(USAGE._resolve_id(USAGE.nice_model(raw)), model)
 
+    def test_current_models_keep_correct_prices_in_ui_and_sync_snapshot(self):
+        samples = (
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon", "google/gemini-4-neon", (3, 15, 0.15)),
+            ("gemini-pro-orchestrator-neon", "Gemini Pro Orchestrator Neon", "google/gemini-4-neon", (3, 15, 0.15)),
+            ("gemini-4-carbon-medium", "Gemini 4 Carbon", "google/gemini-4-carbon", (4, 20, 0.2)),
+            ("gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen", "google/gemini-4-hydrogen", (1.5, 7.5, 0.075)),
+            ("claude-opus-5-5-high", "Opus 5.5", "anthropic/claude-opus-5.5", (4, 20, 0.2)),
+            ("claude-opus-5-5-medium", "Opus 5.5", "anthropic/claude-opus-5.5", (4, 20, 0.2)),
+            ("claude-sonnet-5-5-medium", "Sonnet 5.5", "anthropic/claude-sonnet-5.5", (2, 10, 0.1)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            chats = home / ".gemini/tmp/fixture/chats"
+            chats.mkdir(parents=True)
+            sync = home / "sync"
+            state = home / ".tokei"
+            sync.mkdir()
+            state.mkdir()
+            (state / "config.json").write_text(json.dumps({
+                "sync_dir": str(sync), "device_id": "fixture", "auto_pricing_enabled": False,
+            }), encoding="utf-8")
+            messages = []
+            now = datetime.now().astimezone().isoformat()
+            for index, (raw, _, _, _) in enumerate(samples):
+                message = gemini_message(str(index), 1_000, now, model=raw)
+                message["tokens"].update(output=20, cached=200, thoughts=10)
+                messages.append(message)
+            (chats / "session-usage.json").write_text(json.dumps({
+                "sessionId": "fixture-usage", "messages": messages,
+            }), encoding="utf-8")
+            env = {key: value for key, value in os.environ.items()
+                   if key.upper() in {"PATH", "WINDIR", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "TMPDIR"}}
+            env.update(HOME=tmp, USERPROFILE=tmp, TOKEI_WINDOWS_STATE_DIR=str(state),
+                       APPDATA=str(home / "AppData/Roaming"), LOCALAPPDATA=str(home / "AppData/Local"),
+                       TOKEI_AUTO_PRICING="0", PYTHONUTF8="1")
+            payload = json.loads(subprocess.check_output(
+                [sys.executable, USAGE.__file__, "--json", "--local-only"], env=env, timeout=30))
+            snapshot = json.loads((sync / "fixture.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(payload["gemini"], snapshot["gemini"])
+        self.assertNotIn("antigravity", snapshot)
+        result = payload["gemini"]["ranges"]["all"]
+        self.assertEqual(len(result["models"]), 6)
+        rows = {row["name"]: row for row in result["models"]}
+        expected_total = 0.0
+        for _, name, identity, rates in samples:
+            row = rows[name]
+            inp, out, cache_read = rates
+            self.assertEqual(row["model_id"], identity)
+            self.assertEqual((row["pin"], row["pout"], row["pcr"]), rates)
+            cost = (800 * inp + 30 * out + 200 * cache_read) / 1e6
+            expected_total += cost
+            self.assertAlmostEqual(row["cost"], cost * (2 if name == "Opus 5.5" else 1))
+        self.assertEqual(rows["Opus 5.5"]["in"], 1_600)
+        self.assertAlmostEqual(result["cost"], expected_total)
+
     def test_role_prices_recompute_unchanged_logs_without_changing_tokens(self):
         models = {
-            "gemini-pro-orchestrator-g1-pro": (5_773_214, 2_538_442, 17_810, 16_348, 7.0649682),
+            "gemini-pro-orchestrator-g1-pro": (5_773_214, 2_538_442, 17_810, 16_348, 14.1299364),
             "gemini-flash-worker-agy": (11_527_793, 11_185_955, 57_358, 21_453, 1.942786125),
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -85,7 +144,7 @@ class GeminiUsageTests(unittest.TestCase):
             with mock.patch.object(USAGE, "_load_gemini_usage_file", side_effect=AssertionError("pricing reparsed token logs")):
                 updated = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
             self.assertAlmostEqual(old["cost"], 10.28707765)
-            self.assertAlmostEqual(updated["cost"], 9.007754325)
+            self.assertAlmostEqual(updated["cost"], 16.072722525)
             for field in ("in", "out", "cached", "thoughts", "sessions"):
                 self.assertEqual(updated[field], old[field])
             for model, (inp, cached, _, _, cost) in models.items():
@@ -110,8 +169,8 @@ class GeminiUsageTests(unittest.TestCase):
         with mock.patch.object(USAGE, "_gemini_session_files", return_value=[]):
             USAGE.scan_gemini(USAGE.range_bounds(), {})
         self.assertEqual(set(ledger["tools"]["gemini"]), {old_day})
-        self.assertAlmostEqual(day["cost"], 10.0649682)
-        self.assertAlmostEqual(day["models"][model]["cost"], 7.0649682)
+        self.assertAlmostEqual(day["cost"], 17.1299364)
+        self.assertAlmostEqual(day["models"][model]["cost"], 14.1299364)
         self.assertEqual(day["models"]["gemini-3.1-pro-preview"], before["models"]["gemini-3.1-pro-preview"])
         for field in ("in", "out", "cached", "thoughts", "hours", "perf"):
             self.assertEqual(day[field], before[field])
@@ -120,7 +179,7 @@ class GeminiUsageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
             USAGE.ledger_flush()
             saved = json.loads(Path(USAGE._LEDGER_FILE).read_text())
-            self.assertAlmostEqual(saved["tools"]["gemini"][old_day]["cost"], 10.0649682)
+            self.assertAlmostEqual(saved["tools"]["gemini"][old_day]["cost"], 17.1299364)
         USAGE._reprice_antigravity_ledger()
         self.assertFalse(USAGE._LEDGER_CACHE["dirty"])
 
@@ -140,7 +199,7 @@ class GeminiUsageTests(unittest.TestCase):
             usage = USAGE.scan_gemini(USAGE.range_bounds(), {})["ranges"]["all"]
         self.assertEqual((usage["in"], usage["cached"], usage["out"], usage["thoughts"]),
                          (1000, 800, 30, 10))
-        self.assertAlmostEqual(usage["cost"], 0.00088)
+        self.assertAlmostEqual(usage["cost"], 0.00176)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
             USAGE.ledger_flush()
         USAGE._reprice_antigravity_ledger()
@@ -158,10 +217,10 @@ class GeminiUsageTests(unittest.TestCase):
                 mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")), \
                 mock.patch.object(USAGE, "_gemini_session_files", return_value=[]):
             result = USAGE.scan_gemini(USAGE.range_bounds(), {})
-            self.assertAlmostEqual(result["ranges"]["all"]["cost"], 0.00088)
+            self.assertAlmostEqual(result["ranges"]["all"]["cost"], 0.00176)
             USAGE.ledger_flush()
             stored = json.loads(Path(USAGE._LEDGER_FILE).read_text())["tools"]["gemini"][today]
-            self.assertAlmostEqual(stored["cost"], 0.00088)
+            self.assertAlmostEqual(stored["cost"], 0.00176)
             self.assertEqual(stored["in"], 1000)
 
     def test_jsonl_updates_nested_subagents_and_migration_dedup(self):
@@ -233,6 +292,7 @@ class GeminiUsageTests(unittest.TestCase):
         self.assertEqual(len(parsed["events"]), 1)
         self.assertEqual(parsed["events"][0]["id"], "three")
         self.assertEqual(parsed["events"][0]["tokens"]["input"], 40)
+        self.assertNotIn("timing", parsed["events"][0])
 
     def test_antigravity_sqlite_protobuf_parsing_and_scan(self):
         def encode_varint(val):
@@ -380,6 +440,64 @@ class AntigravityRobustnessTests(unittest.TestCase):
         conn.commit()
         conn.close()
         return str(path)
+
+    def test_stream_rate_keeps_thinking_time_and_uses_the_same_requests_for_both_sums(self):
+        isolate_ledger(self)
+        f = self._field
+        stamp = int(datetime.now().astimezone().timestamp())
+
+        def duration(nanoseconds):
+            seconds, nanos = divmod(nanoseconds, 1_000_000_000)
+            return f(1, 0, seconds) + f(2, 0, nanos)
+
+        samples = (
+            ("gemini-4-neon", 3066, 500, 5_940_400_000, 56_983_100_000),
+            ("gemini-4-hydrogen", 100, 50, 15_000_000_000, 1_000_000_000),
+        )
+        blobs = []
+        for idx, (model, reply, thoughts, wait, stream) in enumerate(samples):
+            tokens = f(3, 0, reply + thoughts) + f(9, 0, thoughts) + f(10, 0, reply)
+            record = (f(19, 2, model) + f(4, 2, tokens)
+                      + f(9, 2, f(4, 2, f(1, 0, stamp)))
+                      + f(11, 2, duration(wait)) + f(12, 2, duration(stream)))
+            blobs.append(f(1, 2, record) + f(2, 2, self._varint(idx)))
+
+        path = self._write_db(blobs)
+        # The first stream contains 27.8069 s of thinking after its first token.
+        # A recorded thinking boundary must not shorten the provider's stream clock.
+        clock = stamp * 1_000_000_000
+        metadata = (f(1, 2, duration(clock)) + f(6, 2, duration(clock + 5_940_400_000))
+                    + f(7, 2, duration(clock + 62_923_500_000)))
+        payload = f(20, 2, f(1, 2, "reply") + f(11, 2, duration(33_747_300_000)))
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, "
+                       "metadata BLOB, step_payload BLOB)")
+            db.execute("INSERT INTO steps VALUES (0, 15, ?, ?)", (metadata, payload))
+        db.close()
+
+        cache = {}
+        with mock.patch.object(USAGE, "_gemini_session_files", return_value=[path]):
+            usage = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
+            perf = USAGE._perf_summary(usage["perf"], name=USAGE.nice_model)
+            self.assertEqual((usage["out"], usage["thoughts"]), (3166, 550))
+            self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 3166, 57.983, 54.6))
+            self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 53.8)
+            self.assertEqual(perf["tn"], 2)
+            self.assertEqual(cache["gemini"][path]["events"][0]["timing"], [5.9404, 56.9831])
+
+            # A local preview cached a text-only duration under the same file signature.
+            entry = cache["gemini"][path]
+            entry["events"][0]["timing"][1] = 29.1764
+            entry["reply_timing_v"] = 1
+            rebuilt = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
+            self.assertEqual(cache["gemini"][path]["events"][0]["timing"], [5.9404, 56.9831])
+            self.assertEqual(rebuilt, usage)
+            with mock.patch.object(USAGE, "_load_antigravity_db", side_effect=AssertionError("warm reread")):
+                self.assertEqual(USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"], usage)
+        with mock.patch.object(USAGE, "_gemini_session_files", return_value=[]):
+            kept = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
+        self.assertEqual(kept["perf"], usage["perf"])
+        self.assertEqual(kept["out"], 3166)
 
     def test_t3_profiles_merge_with_native_sessions_and_keep_archived_usage(self):
         with tempfile.TemporaryDirectory() as tmp:

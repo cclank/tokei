@@ -66,7 +66,9 @@ function GeminiCard({ ctx }: { ctx: CardContext }) {
     metric("bolt.fill", L("缓存"), Fmt.human(r.cached)),
   ];
   if (r.thoughts > 0) extra.push(metric("brain", L("推理"), Fmt.human(r.thoughts)));
-  extra.push(...perfMetrics(r.perf));
+  extra.push(...perfMetrics(r.perf, true, L(
+    "共 %@ 个有效请求。回复 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。", r.perf?.n ?? 0,
+  )));
   // 与 Mac 相同，匹配当前时间范围里每个模型自己的计时数据。
   const rows: ModelRow[] = (r.models ?? []).map((m) => {
     const denom = m.cached + m.in;

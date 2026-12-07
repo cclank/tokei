@@ -90,6 +90,10 @@ enum MenuBarQuotaSource: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     var label: String {
+        antigravityWindowID == nil ? settingsLabel : "Antigravity \(settingsLabel)"
+    }
+
+    var settingsLabel: String {
         switch self {
         case .claude5h: return "Claude 5h"
         case .claudeWeek: return L("Claude 周")
@@ -99,11 +103,11 @@ enum MenuBarQuotaSource: String, CaseIterable, Identifiable {
         case .kimi5h: return "Kimi 5h"
         case .kimiSubscription: return L("Kimi 订阅")
         case .grok: return "Grok"
-        case .antigravityGeminiWeek: return "Antigravity \(L("Gemini 周"))"
-        case .antigravityGemini5h: return "Antigravity Gemini 5h"
-        case .antigravityClaudeGPTWeek: return "Antigravity \(L("Claude/GPT 周"))"
-        case .antigravityClaudeGPT5h: return "Antigravity Claude/GPT 5h"
-        case .antigravityArgonWeek: return "Antigravity \(L("Gemini 4 Argon 周"))"
+        case .antigravityGeminiWeek: return L("Gemini 周")
+        case .antigravityGemini5h: return "Gemini 5h"
+        case .antigravityClaudeGPTWeek: return L("Claude/GPT 周")
+        case .antigravityClaudeGPT5h: return "Claude/GPT 5h"
+        case .antigravityArgonWeek: return L("Gemini 4 Argon 周")
         }
     }
 
@@ -146,6 +150,16 @@ enum MenuBarQuotaSource: String, CaseIterable, Identifiable {
         case .antigravityArgonWeek: return "antigravity-gemini-argon-weekly"
         default: return nil
         }
+    }
+
+    /// Keep the historical preference, but only offer the separate Argon
+    /// window when the local account still reports it.
+    static func settingsSources(in usage: Usage?) -> [Self] {
+        let quota = usage?.antigravity
+        let hasArgon = quota?.available == true && quota?.windows.contains {
+            $0.id == antigravityArgonWeek.antigravityWindowID
+        } == true
+        return allCases.filter { $0 != .antigravityArgonWeek || hasArgon }
     }
 
     private func antigravityWindow(in usage: Usage) -> ProviderQuotaWindow? {

@@ -40,14 +40,17 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
                             "reset": self.now + 6 * 86400 + 23 * 3600})
         return {"antigravity": {"available": True, "stale": False, "windows": windows}}
 
-    def cycles(self, payload, cache):
+    def all_cycles(self, payload, cache):
         devices = [(USAGE._QUOTA_SELF_DEVICE, {}, None, {})]
         with mock.patch.object(USAGE, "_quota_detail_inputs", return_value=(payload, cache)), \
              mock.patch.object(USAGE, "_quota_device_ledgers", return_value=(devices, [])), \
              mock.patch.object(USAGE, "datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime.fromtimestamp(self.now, timezone.utc)
             result = USAGE.build_quota_detail()
-        return {cycle["window_id"]: cycle for cycle in result["cycles"] if cycle["tool"] == "antigravity"}
+        return [cycle for cycle in result["cycles"] if cycle["tool"] == "antigravity"]
+
+    def cycles(self, payload, cache):
+        return {cycle["window_id"]: cycle for cycle in self.all_cycles(payload, cache) if cycle["current"]}
 
     def test_gemini_cli_and_duplicate_db_copies_are_excluded(self):
         events = [self.event("ag"), self.event("claude", 200, "claude-sonnet-4-6")]
@@ -131,6 +134,88 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         cycles = self.cycles(payload, self.cache([self.event("known")]))
         self.assertEqual(cycles["antigravity-gemini-weekly"]["used_pct"], .5)
         self.assertTrue(cycles["antigravity-gemini-weekly"]["projection_available"])
+
+    def test_live_reset_restores_whole_week_after_a_temporary_later_zero(self):
+        payload = self.payload()
+        window = payload["antigravity"]["windows"][0]
+        key = window["id"]
+        reset = self.now + 5 * 86400
+        later = reset + 12 * 3600
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, key, reset, 4, self.now - 2 * 86400)
+        USAGE._record_quota_anchor(anchors, key, later, 0, self.now - 36 * 3600)
+        window.update(reset=reset + 84, used_pct=7.037526)
+        events = [self.event("before", offset=-2 * 86400 - 1),
+                  self.event("early", offset=-40 * 3600), self.event("recent")]
+        USAGE._save_quota_anchors(anchors)
+        def gemini_cycles():
+            return [c for c in self.all_cycles(payload, self.cache(events)) if c["window_id"] == key]
+
+        active, = gemini_cycles()
+        self.assertEqual((active["start"], active["end"]), (reset - 7 * 86400, reset))
+        self.assertEqual((active["tokens"], active["used_pct"]), (250, 7.037526))
+        self.assertTrue(active["current"] and active["projection_available"])
+        self.assertEqual(len(USAGE._load_quota_anchors()[key]), 2)
+
+        self.now = reset + 120
+        window.update(reset=reset + 7 * 86400, used_pct=0)
+        new, old = gemini_cycles()
+        self.assertEqual((new["start"], new["used_pct"], new["tokens"]), (reset, 0, 0))
+        self.assertEqual((old["end"], old["tokens"], old["current"]), (reset, 250, False))
+
+    def test_low_usage_live_window_with_confirmed_history_projects_immediately(self):
+        payload = self.payload()
+        window = payload["antigravity"]["windows"][0]
+        reset = window["reset"]
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, window["id"], reset - 7 * 86400, 80, self.now - 86400)
+        # Simulate an existing unconfirmed row from an older installation.
+        anchors[window["id"]].append(dict(reset=reset, first_seen=self.now - 120,
+                                          last_seen=self.now - 120, max_used=0.5, window="week"))
+        # A zero-usage anchor between cycles keeps the low new reading unconfirmed.
+        USAGE._record_quota_anchor(anchors, window["id"], reset - 2 * 86400, 0, self.now - 86400)
+        USAGE._save_quota_anchors(anchors)
+        window["used_pct"] = 0.5
+        cycle = self.cycles(payload, self.cache([self.event("new")]))[window["id"]]
+        self.assertEqual((cycle["end"], cycle["used_pct"]), (reset, 0.5))
+        self.assertTrue(cycle["projection_available"])
+
+    def test_recent_cached_reading_is_labelled_and_never_overrides_a_new_window(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        window = quota["windows"][0]
+        key = window["id"]
+        cache = self.cache([self.event("one")])
+        self.cycles(payload, cache)
+        quota.update(stale=True, source="cache", updated=self.now - 300)
+        cycle = self.cycles(payload, cache)[key]
+        self.assertEqual((cycle["used_pct"], cycle.get("cached_reading_at")), (10, self.now - 300))
+        self.assertFalse(cycle["projection_available"])
+        quota["updated"] = self.now - USAGE._PROVIDER_QUOTA_FALLBACK_TTL - 1
+        self.assertIsNone(self.cycles(payload, cache)[key]["used_pct"])
+        self.now += 600
+        quota.update(stale=False, source="antigravity-local", updated=self.now)
+        old_reset = window["reset"]
+        window.update(reset=old_reset + 600, used_pct=0)
+        current = self.cycles(payload, cache)[key]
+        self.assertEqual((current["end"], current["used_pct"]), (old_reset + 600, 0))
+        self.now += 60
+        quota.update(stale=True, source="cache", updated=self.now - 700)
+        window.update(reset=old_reset, used_pct=10)
+        current = self.cycles(payload, cache)[key]
+        self.assertEqual(current["end"], old_reset + 600)
+        self.assertIsNone(current["used_pct"])
+        self.assertIsNone(current.get("cached_reading_at"))
+
+    def test_reusing_one_sample_does_not_extend_its_observation(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota["updated"] = self.now - 120
+        key = quota["windows"][0]["id"]
+        USAGE._record_local_quota_readings(payload, self.now)
+        self.cycles(payload, self.cache([]))
+        anchor, = USAGE._load_quota_anchors()[key]
+        self.assertEqual((anchor["first_seen"], anchor["last_seen"]), (quota["updated"], quota["updated"]))
 
     def test_delayed_snapshot_cannot_replace_a_newer_event_but_can_backfill_missing_ids(self):
         latest = self.cache([self.event("same", 200)], "latest")["gemini"]

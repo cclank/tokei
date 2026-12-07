@@ -24,6 +24,8 @@ export interface PerfModelStat {
   th?: Record<string, number>;
   /** Number of samples whose duration includes first-token wait. */
   en?: number;
+  /** Number of samples based on an estimated generation span. */
+  estimated?: number;
 }
 
 export interface PerfStat extends PerfModelStat {

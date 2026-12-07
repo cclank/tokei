@@ -1,8 +1,11 @@
+import csv
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -135,6 +138,36 @@ class GrokBotTests(unittest.TestCase):
 
         self.assertFalse(data["available"])
         self.assertEqual(data["usage"]["ranges"]["today"]["tokens"], 15)
+
+    def test_usage_only_reply_preserves_current_quota_for_the_same_authorization(self):
+        now = int(datetime.now().timestamp())
+        old = USAGE._normalize_grok_bot_quota({
+            "usagePercent": 53, "nextResetTimestampUtc": now + 3600,
+        }, updated=now - 60, source="grok-bot-api")
+        payload = {
+            "quotaFetched": False,
+            "usageFetched": True,
+            "updated": now,
+            "usageEventsDisplay": [{
+                "timestamp": str(now * 1000),
+                "model": "grok-code-fast-1",
+                "tokenUsage": {"inputTokens": 10, "outputTokens": 5},
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "PROVIDER_QUOTA_CACHE", str(Path(tmp) / "quota.json")), \
+                mock.patch.object(USAGE, "_grok_bot_merge_events", side_effect=lambda data, **_: data):
+            USAGE._save_provider_quota_cache("grok_bot", "account-one", old, fetched_at=now - 60)
+            result = USAGE._grok_bot_native_result(payload, "account-one", None)
+            self.assertEqual(result["windows"], old["windows"])
+            self.assertTrue(result["stale"])
+            self.assertEqual(result["updated"], now - 60)
+            self.assertEqual(result["usage"]["ranges"]["today"]["tokens"], 15)
+            self.assertEqual(USAGE._cached_provider_quota("grok_bot", "account-one", 300), old)
+            self.assertFalse(USAGE._grok_bot_native_result(payload, "another-account", None)["available"])
+            USAGE._save_provider_quota_cache("grok_bot", "account-one", old)
+            no_limit = {**payload, "quotaFetched": True, "sandUsage": {"hasNonZeroIncludedLimit": False}}
+            self.assertFalse(USAGE._grok_bot_native_result(no_limit, "account-one", None)["available"])
 
     def test_provider_scan_uses_native_grok_bot_without_cursor_login(self):
         native = {"available": True, "windows": [], "source": "grok-bot-api"}
@@ -472,7 +505,59 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
                          "这次没拉到用量时用存档")
         quota = USAGE._grok_bot_provider_data(merged)
         self.assertTrue(quota["available"])
-        self.assertEqual(quota["usage_fetch"], {"status": "unavailable"})
+        self.assertEqual(quota["usage_fetch"], {
+            "status": "unavailable", "latest_day": self.today.isoformat(),
+        })
+
+    def test_dashboard_export_restores_missing_days_without_adding_duplicate_tokens(self):
+        directory = Path(self.tmp.name)
+        export = directory / "usage.csv"
+        archive = directory / "saved.json"
+        today = self.today.isoformat()
+        event_time = datetime.fromtimestamp(self.ms(self.today) / 1000).astimezone().isoformat()
+        past = self.today - timedelta(days=1)
+        past_time = datetime.fromtimestamp(self.ms(past) / 1000).astimezone().isoformat()
+        usage = json.dumps({"prompt-text-tokens": "18", "cached-prompt-text-tokens": "70",
+                            "completion-text-tokens": "9", "cache-write-text-tokens": "3"})
+        bill = ["bill-1", event_time, "grok-bot", "usage", "fixture-principal",
+                usage, "grok-bot-default", "fixture@example.invalid"]
+        with export.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Billing Item ID", "Event Time", "Product", "Charge Category",
+                             "Principal ID", "Usage", "Model", "User Email"])
+            writer.writerow(bill)
+            writer.writerow(bill)
+            writer.writerow(["bill-2", past_time, *bill[2:]])
+            writer.writerow(["bill-3", event_time, "grok-build", *bill[3:]])
+
+        cache_key = USAGE._grok_bot_provider_days_cache_key()
+        cached = {cache_key: {past.isoformat(): {"tokens": 42}}}
+        quotas = {"grok_bot": {"available": True, "usage_fetch": {"status": "unavailable"}}}
+        argv = ["usage.30s.py", "--import-grok-bot-usage", str(export), today]
+        with mock.patch.object(USAGE, "_grok_bot_export_path", return_value=str(archive)), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(USAGE.import_grok_bot_export(), 0)
+            self.assertEqual(USAGE.import_grok_bot_export(), 0)
+            USAGE._merge_grok_bot_provider_days(cached, quotas, cache_key)
+            self.assertNotIn(today, cached[cache_key])
+            self.assertEqual(json.loads(output.getvalue().splitlines()[0]), {
+                "from": today, "through": today, "days": 1, "tokens": 100, "events": 1,
+            })
+            self.assertEqual(quotas["grok_bot"]["usage_fetch"]["latest_day"], today)
+            day = quotas["grok_bot"]["usage"]["ranges"]["today"]
+            self.assertEqual(quotas["grok_bot"]["usage_fetch"]["latest_usage"], day)
+            self.assertEqual((day["tokens"], day["in"], day["out"], day["cr"], day["cw"], day["requests"]),
+                             (100, 18, 9, 70, 3, 1))
+            self.assertEqual(day["models"][0]["tokens"], 100)
+            dashboard = USAGE.build_daily_costs(refresh=False, _cache=cached)
+            self.assertTrue(any(row["tool"] == "grok_bot" and row["tokens"] == 100
+                                for row in dashboard["models"]))
+            cached[cache_key][today] = {"tokens": 120}
+            self.assertEqual(USAGE._grok_bot_usage_days_with_exports(cached[cache_key])[today],
+                             {"tokens": 120})
+        content = archive.read_text(encoding="utf-8")
+        for private_value in ("bill-1", "fixture-principal", "fixture@example.invalid"):
+            self.assertNotIn(private_value, content)
 
     def test_partial_success_preserves_days_and_adds_new_rows_without_double_counting(self):
         previous = self.today - timedelta(days=1)

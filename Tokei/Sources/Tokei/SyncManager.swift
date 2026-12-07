@@ -480,7 +480,8 @@ final class SyncManager {
             }
             if shouldReplaceProviderQuota(
                 current: u.grokBot.quota,
-                candidate: peer.usage.grokBot.quota
+                candidate: peer.usage.grokBot.quota,
+                now: now
             ) {
                 u.grokBot.quota = peer.usage.grokBot.quota
             }
@@ -517,7 +518,8 @@ final class SyncManager {
 
     private static func shouldReplaceProviderQuota(
         current: ProviderQuotaStat,
-        candidate: ProviderQuotaStat
+        candidate: ProviderQuotaStat,
+        now: Date
     ) -> Bool {
         let currentHasData = current.available || current.usage != nil
             || !current.windows.isEmpty || !current.details.isEmpty
@@ -525,6 +527,17 @@ final class SyncManager {
             || !candidate.windows.isEmpty || !candidate.details.isEmpty
         guard candidateHasData else { return false }
         guard currentHasData else { return true }
+
+        let epoch = Int(now.timeIntervalSince1970)
+        func hasCurrentQuota(_ quota: ProviderQuotaStat) -> Bool {
+            quota.available && quota.windows.contains {
+                $0.usage_known && $0.used_pct != nil && ($0.reset ?? Int.max) > epoch
+            }
+        }
+        let currentHasQuota = hasCurrentQuota(current)
+        let candidateHasQuota = hasCurrentQuota(candidate)
+        // A newer snapshot can contain activity statistics without a quota reading.
+        if currentHasQuota != candidateHasQuota { return candidateHasQuota }
 
         let currentUpdated = current.updated ?? 0
         let candidateUpdated = candidate.updated ?? 0
@@ -680,16 +693,16 @@ final class SyncManager {
             let originalLatencyWeight = max(d.turns ?? 0, d.sessions)
             let sourceLatencyWeight = max(s.turns ?? 0, s.sessions)
             let hadRealUsage = d.usage_available
-            d.in += s.in; d.out += s.out; d.cr += s.cr; d.reason += s.reason
+            d.in += s.in; d.out += s.out; d.cr += s.cr; d.cw += s.cw; d.reason += s.reason
             d.cost += s.cost
             d.usage_available = d.usage_available || s.usage_available
             d.usage_calls += s.usage_calls; d.usage_sessions += s.usage_sessions
             if d.usage_available {
-                d.tokens = d.in + d.out + d.cr + d.reason
+                d.tokens = d.in + d.out + d.cr + d.cw + d.reason
             } else if !hadRealUsage {
                 d.tokens += s.tokens
             }
-            d.hit = hitRate(cached: d.cr, input: d.in)
+            d.hit = hitRate(cached: d.cr, input: d.in, cacheWrite: d.cw)
             mergeTokenModels(&d.models, s.models)
             d.sessions += s.sessions
             d.turns = add(d.turns, s.turns)

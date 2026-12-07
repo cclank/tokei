@@ -2,14 +2,13 @@
 /* 法、日、韩缺的词条会回退英文；新增界面文案至少补上英文（tests/test_localization.py 会检查）。 */
 
 /* OpenCode Go quota */
-"OpenCode Go / Go Plus 额度" = "OpenCode Go / Go Plus quota";
+"订阅额度" = "Subscription quota";
 "OpenCode Go / Go Plus 额度查询" = "OpenCode Go / Go Plus quota lookup";
 "开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。" = "When enabled, Tokei checks quota using your OpenCode session or an existing Go key configured in OpenCode.";
 "请打开已登录的 OpenCode。" = "Open OpenCode and make sure you are signed in.";
 "OpenCode Go 密钥验证失败。请检查 OpenCode 中配置的 Go 密钥。" = "OpenCode Go key verification failed. Check the Go key configured in OpenCode.";
 "此密钥无权查询 OpenCode Go 额度。请检查密钥权限和 Go 或 Go Plus 订阅状态。" = "This key cannot query OpenCode Go quota. Check the key permissions and the status of your Go or Go Plus subscription.";
 "暂时无法查询 OpenCode Go 额度。" = "OpenCode Go quota is temporarily unavailable.";
-"重置于 %@" = "Resets %@";
 
 " · %@ 台设备已合并" = " · %@ devices merged";
 " · 更新中" = " · Updating";
@@ -411,6 +410,10 @@
 "官方用量暂未更新 · 显示已保存的记录" = "Official usage not refreshed · Showing saved records";
 "额度已更新 · 该时段暂无官方用量记录" = "Quota updated · No official usage records for this period";
 "额度已更新 · 该时段用量明细暂不可用" = "Quota updated · Usage details are temporarily unavailable";
+"最近一笔 Token 明细 · %@" = "Latest token record · %@";
+"今日 Token 明细待更新" = "Today's token details are pending";
+"今日本地记录 · %@ 条消息 · %@ 次响应" = "Today's local activity · %@ messages · %@ replies";
+"%@ 次调用按客户端思考和输出阶段估算，计入推理 Token，扣除首字等待和工具执行时间。" = "%@ calls estimated from client-side thinking and output phases. Includes reasoning tokens. Excludes first-token wait and tool execution.";
 "本地活动 · 该时段用量明细暂不可用" = "Local activity · Usage details are temporarily unavailable";
 "本地缓存" = "Local cache";
 "本地记录 · %@ 条消息 · %@ 次响应" = "Local log · %@ messages · %@ responses";
@@ -459,7 +462,8 @@
 "清除 Sub2API 密钥" = "Clear Sub2API key";
 "清除 z.ai 密钥" = "Clear z.ai key";
 "清除失败" = "Clear failed";
-"照这个用法，整个周期约" = "At this pace, the full cycle ≈";
+"用满额度约" = "At quota limit ≈";
+"按本周期已记录用量与额度比例折算，估算随模型组合和设备覆盖变化。" = "Scales recorded usage by the fraction of quota used. The estimate varies with model mix and device coverage.";
 "爆肝日" = "Marathon Day";
 "版本与更新" = "Version & updates";
 "用 VS Code 打开" = "Open in VS Code";
@@ -602,6 +606,7 @@
 "TTFT 中位数" = "Median TTFT";
 "平均响应" = "Avg response";
 "输出 token 总数 ÷ 生成总时长，来自 %@ 个请求；拿不到首字时间的请求按整个请求的耗时算" = "Total output tokens ÷ total generation time over %@ requests; requests without a first-token time use their full duration";
+"共 %@ 个有效请求。回复 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。" = "Total reply tokens divided by total streaming time across %@ requests. Streaming runs from the first token to the end and includes thinking during the stream. TTFT shows the wait before the first token.";
 "首字延迟：从发出请求到收到第一个 token 的时间，%@ 个请求的中位数" = "Time to first token: from sending the request to receiving the first token, median over %@ requests";
 "平均输出速度来自 %@ 个请求" = "Average output speed over %@ requests";
 "平均输出速度来自 %@ 个请求，TTFT 中位数来自其中 %@ 个" = "Average output speed over %@ requests; median TTFT over %@ of them";

@@ -99,7 +99,7 @@ export function ModelDetailRow({ row, tint }: { row: ModelRow; tint: RGB }) {
             }
           >
             <span style={tagLabel}>{(perf.en ?? 0) > 0 ? L("平均速度（含等待）") : L("平均速度")}</span>
-            <span style={tagValue}>{Fmt.tps(perf.tps)}</span>
+            <span style={tagValue}>{Fmt.tps(perf.tps, (perf.estimated ?? 0) > 0)}</span>
             {perf.ttft != null && (
               <>
                 <span style={{ ...tagValue, opacity: 0.6 }}>·</span>

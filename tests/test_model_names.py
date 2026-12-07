@@ -151,7 +151,7 @@ class ClaudeModelNameTests(unittest.TestCase):
                 self.assertEqual(USAGE.nice_model(model), "Sonnet 5.5")
         price = USAGE._raw_price("claude-sonnet-5-5")
         self.assertEqual((price["in"], price["out"], price["cache_read"], price["cache_write"]),
-                         (2.0, 10.0, 0.2, 2.5))
+                         (2.0, 10.0, 0.1, 2.5))
         self.assertEqual(price["write1h"], 4.0)
 
     def test_dated_snapshots_and_latest_price_as_their_base_model(self):

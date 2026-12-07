@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -418,7 +419,18 @@ class DevinCLIUsageTests(unittest.TestCase):
                 self.assertEqual(parse.call_count, 1)
             latest = cache["devin"]["db:" + str(db.resolve())]
             self.assertIs(latest["partitions"]["a"], entry["partitions"]["a"])
-            self.assertEqual(latest["days"], USAGE._scan_devin_cli_database(str(db)))
+            indexed_days = deepcopy(latest["days"])
+            full_days = USAGE._scan_devin_cli_database(str(db))
+            # The indexed scan adds costs by session, which changes floating-point rounding.
+            for day, indexed in indexed_days.items():
+                full = full_days[day]
+                self.assertAlmostEqual(indexed["cost"], full["cost"], places=12)
+                indexed["cost"] = full["cost"]
+                for project, counters in indexed["projects"].items():
+                    full_cost = full["projects"][project]["cost"]
+                    self.assertAlmostEqual(counters["cost"], full_cost, places=12)
+                    counters["cost"] = full_cost
+            self.assertEqual(indexed_days, full_days)
 
             amended = self.assistant(None, {"input_tokens": 40}, created)
             with closing(sqlite3.connect(db)) as conn, conn:

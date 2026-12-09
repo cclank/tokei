@@ -5804,14 +5804,13 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None):
 #   assistant 行 type=="gemini",tokens={input,output,cached,thoughts,total}
 # - Antigravity CLI: ~/.gemini/antigravity-cli/conversations/<uuid>.db
 # - T3 Code ACP: <T3 home>/userdata/providers/antigravity/<profile>/antigravity-acp/conversations/<uuid>.db
+# - Orca: <Orca app data>/agy-sessions/<profile>/conversations/<uuid>.db
 #   gen_metadata 表存储 protobuf 逐步生成指标(包含 input, output, cached, thoughts, model, start_time)
-def _t3_antigravity_db_files():
-    home = _expand_path(os.environ.get("T3CODE_HOME")) or os.path.join(HOME, ".t3")
-    providers = os.path.join(os.path.realpath(home), "userdata", "providers", "antigravity")
-    if os.path.normcase(os.path.realpath(providers)) != os.path.normcase(providers):
+def _antigravity_profile_db_files(profiles, *subdirs):
+    if os.path.normcase(os.path.realpath(profiles)) != os.path.normcase(profiles):
         return
-    for profile in glob.iglob(os.path.join(glob.escape(providers), "*")):
-        conversations = os.path.join(profile, "antigravity-acp", "conversations")
+    for profile in glob.iglob(os.path.join(glob.escape(profiles), "*")):
+        conversations = os.path.join(profile, *subdirs, "conversations")
         if os.path.normcase(os.path.realpath(conversations)) != os.path.normcase(conversations):
             continue
         # Profile discovery only reads the provider's direct SQLite files.
@@ -5821,7 +5820,17 @@ def _t3_antigravity_db_files():
 
 
 def _gemini_session_files():
-    files = list(_t3_antigravity_db_files())
+    t3_home = _expand_path(os.environ.get("T3CODE_HOME")) or os.path.join(HOME, ".t3")
+    t3_profiles = os.path.join(os.path.realpath(t3_home), "userdata", "providers", "antigravity")
+    files = list(_antigravity_profile_db_files(t3_profiles, "antigravity-acp"))
+    if _IS_WINDOWS:
+        app_data = APPDATA
+    elif _IS_LINUX:
+        app_data = _linux_xdg_path("XDG_CONFIG_HOME")
+    else:
+        app_data = os.path.join(HOME, "Library", "Application Support")
+    orca_profiles = os.path.join(os.path.realpath(app_data), "orca", "agy-sessions")
+    files.extend(_antigravity_profile_db_files(orca_profiles))
     roots = _path_candidates("TOKEI_GEMINI_DIR", GEMINI_DIR, *GEMINI_DIRS)
     patterns = []
     for root in roots:

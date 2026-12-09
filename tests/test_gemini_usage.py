@@ -543,6 +543,41 @@ class AntigravityRobustnessTests(unittest.TestCase):
                 self.assertEqual(usage["in"], 3160)
                 self.assertEqual(usage["sessions"], {"app-next"})
 
+    def test_orca_sessions_reach_today_once_alongside_native_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            native = home / ".gemini" / "antigravity-cli" / "conversations"
+            native.mkdir(parents=True)
+            roaming = home / "AppData" / "Roaming"
+            config = home / ".config"
+            app_data = home / "Library" / "Application Support"
+            if os.name == "nt":
+                app_data = roaming
+            elif sys.platform.startswith("linux"):
+                app_data = config
+            orca = app_data / "orca" / "agy-sessions"
+            with mock.patch.object(USAGE, "HOME", str(home)), \
+                    mock.patch.object(USAGE, "APPDATA", str(roaming)), \
+                    mock.patch.object(USAGE, "GEMINI_DIR", str(native)), \
+                    mock.patch.object(USAGE, "GEMINI_DIRS", []), \
+                    mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config), "TOKEI_GEMINI_DIR": ""}), \
+                    mock.patch.object(USAGE, "_LEDGER_FILE", str(home / "ledger.json")), \
+                    mock.patch.object(USAGE, "_ANTIGRAVITY_QUOTA_USAGE_FILE", str(home / "cycles.json")):
+                cache = {}
+                bounds = USAGE.range_bounds()
+                stamp = int(bounds["today"].timestamp())
+                self.assertEqual(USAGE.scan_gemini(bounds, cache)["ranges"]["today"]["in"], 0)
+                first = orca / "first" / "conversations" / "session.db"
+                self._write_db([self._step(stamp, inp=140, cached=0)], path=first, cascade_id="first")
+                shutil.copy2(first, native / "renamed.db")
+                second = orca / "second" / "conversations" / "session.db"
+                self._write_db([self._step(stamp, inp=230, cached=0)], path=second, cascade_id="second")
+                self._write_db([self._step(stamp)], path=orca / "second" / "unrelated.db")
+                for _ in range(2):
+                    today = USAGE.scan_gemini(bounds, cache)["ranges"]["today"]
+                    self.assertEqual(today["in"], 370)
+                    self.assertEqual(today["sessions"], {"first", "second"})
+
     def test_t3_home_override_is_discovered_on_the_next_scan(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

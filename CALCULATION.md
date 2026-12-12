@@ -380,6 +380,11 @@ cost = (input - cached)/1M × price_in
      + output/1M × price_out
 ```
 
+每个请求单独记录速度。优先使用用量记录中的 `service_tier`，否则取同一线程之前最近一次
+`thread_settings_applied` 中的 `thread_settings.service_tier`。其中 `priority` 和
+`fast` 对应 Fast，`ultrafast` 对应 Ultrafast，`default` 和 `standard` 对应 Standard。
+缺失或无法识别的速度标为「速度未知」。不会用当前配置或生成速度推算历史设置。
+
 高上下文加价(input > 272K tokens):
 - 输入价 × 2
 - 缓存价 × 2

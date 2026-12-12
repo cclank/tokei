@@ -41,6 +41,7 @@
 #                 inputTokens 含 cached,与 Codex 同口径)
 
 import calendar
+from bisect import bisect_right
 import os
 import sys
 import glob
@@ -1185,7 +1186,7 @@ _SCAN_CACHE_FILE = _DEFAULT_SCAN_CACHE_FILE
 _SCAN_CACHE_VERSION = 21
 _SCAN_CACHE_MIGRATABLE_VERSION = 19
 _CODEX_EVENT_CACHE_SUFFIX = ".codex-events"
-_CODEX_PARSER_VERSION = 9
+_CODEX_PARSER_VERSION = 10
 _CODEX_ACCOUNTING_VERSION = 7
 
 
@@ -4205,6 +4206,18 @@ def _codex_price_model(model):
     return model if _has_known_price(model) else "openai/gpt-5.5"
 
 
+_CODEX_SERVICE_TIERS = {"default": "standard", "standard": "standard", "priority": "fast",
+                        "fast": "fast", "ultrafast": "ultrafast"}
+
+
+def _codex_service_tier(value):
+    # "priority" is the original wire name for Fast. An omitted tier is not
+    # evidence of a Standard request, especially in older or forked rollouts.
+    if isinstance(value, str):
+        return _CODEX_SERVICE_TIERS.get(value.strip().lower(), "unknown")
+    return "unknown"
+
+
 def _codex_estimated_cost(model, inp, cached, out):
     priced_model = _codex_price_model(model)
     base = _raw_price(priced_model)
@@ -4519,6 +4532,17 @@ def _codex_backfill_reserve_mirror(file_path, events, entry, mirror):
     return False
 
 
+def _codex_set_event_tier(event, speed):
+    if len(event) < 12 or not speed or _codex_is_reserve_model(event[11]):
+        return False
+    while len(event) <= 15:
+        event.append(None)
+    if event[15] == speed:
+        return False
+    event[15] = speed
+    return True
+
+
 def _codex_link_segment_mirrors(file_cache):
     """Give dual-written events one response ID across resumed thread segments."""
     groups = {}
@@ -4530,6 +4554,11 @@ def _codex_link_segment_mirrors(file_cache):
     for paths in groups.values():
         if len(paths) < 2:
             continue
+        # A resumed page can start with usage before it records any settings.
+        # Only fill that gap from preceding snapshots belonging to the same thread.
+        timeline = sorted((ts, speed) for path in paths
+                          for ts, speed in file_cache[path].get("tier_changes", []))
+        times = [ts for ts, _ in timeline]
         loaded = {}
         identified = {}
         try:
@@ -4537,6 +4566,11 @@ def _codex_link_segment_mirrors(file_cache):
                 events = list(_iter_codex_cached_events(path))
                 loaded[path] = events
                 for event in events:
+                    if times and len(event) > 15 and event[15] is None:
+                        stamp = parse_ts(event[0])
+                        index = bisect_right(times, stamp.timestamp()) if stamp else 0
+                        if index and _codex_set_event_tier(event, timeline[index - 1][1]):
+                            changed_paths.add(path)
                     key = _codex_event_key(event)
                     response_id = event[12] if len(event) > 12 else None
                     if key is not None and response_id:
@@ -4556,6 +4590,8 @@ def _codex_link_segment_mirrors(file_cache):
                     event.append(None)
                 event[12] = matched_id
                 changed_paths.add(path)
+                if len(response_event) > 15 and response_event[15]:
+                    _codex_set_event_tier(event, response_event[15])
                 if (_codex_is_reserve_model(event[11])
                         or _codex_is_reserve_model(response_event[11])):
                     if _codex_reclassify_reserve_event(event):
@@ -4680,7 +4716,7 @@ def _codex_deduped_days(file_cache):
 _CODEX_MODEL_RECORD_TYPES = {"turn_context", "session_meta"}
 _CODEX_USAGE_RECORD_MARKERS = (
     b'"token_count"', b'"token_usage_record"', b'"task_started"',
-    b'"turn_context"', b'"session_meta"',
+    b'"turn_context"', b'"session_meta"', b'"thread_settings_applied"',
 )
 
 
@@ -4918,7 +4954,7 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                 end = len(chunk) if newline < 0 else newline
                 piece = memoryview(chunk)[start:end]
 
-                if kind == "token":
+                if kind in ("token", "settings"):
                     candidate.extend(piece)
                 elif kind == "item":
                     item_tail = (item_tail + bytes(piece))[-200:]
@@ -4971,10 +5007,11 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                     else:
                         timestamp = root_type = payload_type = model = None
                     if timestamp and (root_type == "token_usage_record" or
-                            (root_type == "event_msg" and payload_type in ("token_count", "task_started"))):
+                            (root_type == "event_msg" and payload_type in (
+                                "token_count", "task_started", "thread_settings_applied"))):
                         candidate = prefix
                         prefix = bytearray()
-                        kind = "token"
+                        kind = "settings" if payload_type == "thread_settings_applied" else "token"
                         if take < len(piece):
                             candidate.extend(piece[take:])
                     elif timestamp and root_type in _CODEX_MODEL_RECORD_TYPES:
@@ -5002,7 +5039,7 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                     break
 
                 if candidate is not None:
-                    yield "token", bytes(candidate)
+                    yield kind, bytes(candidate)
                 if kind == "item" and item_tail:
                     started = _CODEX_ITEM_STARTED.search(item_tail)
                     if started:
@@ -5014,7 +5051,7 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                 start = newline + 1
 
     if candidate is not None:
-        yield "token", bytes(candidate)
+        yield kind, bytes(candidate)
 
 
 def _codex_complete_offset(path, size, chunk_size=64 * 1024):
@@ -5324,6 +5361,8 @@ def scan_codex(bounds, cache, local_only=False):
                 file_last_total = None
                 prev_total_key = None
                 file_model = None
+                file_tier = None
+                tier_changes = []
                 response_ids = set()
                 pending_responses = []
                 last_legacy_snapshot = None
@@ -5344,6 +5383,8 @@ def scan_codex(bounds, cache, local_only=False):
                 previous = entry.get("prev_total_key")
                 prev_total_key = tuple(previous) if isinstance(previous, (list, tuple)) else None
                 file_model = entry.get("active_model")
+                file_tier = entry.get("active_tier")
+                tier_changes = list(entry.get("tier_changes") or [])
                 response_ids = set(entry.get("response_ids") or [])
                 pending_responses = list(entry.get("pending_responses") or [])
                 last_legacy_snapshot = entry.get("last_legacy_snapshot")
@@ -5377,6 +5418,21 @@ def scan_codex(bounds, cache, local_only=False):
                     if not ts:
                         continue
                     payload = o.get("payload") or {}
+                    if record_kind == "settings":
+                        owner = payload.get("thread_id")
+                        # Forks can replay parent settings. The session_id field in
+                        # their metadata may be the parent's, so use the owning id.
+                        if (owner and session_id and owner != session_id) or (not owner and forked_from_id):
+                            continue
+                        settings = payload.get("thread_settings")
+                        if isinstance(settings, dict):
+                            speed = _codex_service_tier(settings.get("service_tier"))
+                            if speed != file_tier:
+                                tier_changes.append([ts.timestamp(), speed])
+                                file_tier = speed
+                            if not file_model and isinstance(settings.get("model"), str):
+                                file_model = settings["model"]
+                        continue
                     if payload.get("type") == "task_started":
                         pending_responses = []
                         last_legacy_snapshot = None
@@ -5384,6 +5440,8 @@ def scan_codex(bounds, cache, local_only=False):
                         perf_first = None
                         continue
                     is_response = o.get("type") == "token_usage_record"
+                    speed = (_codex_service_tier(payload["service_tier"])
+                             if "service_tier" in payload else file_tier)
                     response_id = None
                     if is_response:
                         usage = payload.get("usage") or {}
@@ -5411,6 +5469,8 @@ def scan_codex(bounds, cache, local_only=False):
                             if (response_id and prior_events
                                     and list(prior_events[-1][2:10]) == snapshot_key):
                                 prior_events[-1][12] = response_id
+                                if "service_tier" in payload:
+                                    _codex_set_event_tier(prior_events[-1], speed)
                                 if prior_events is not events:
                                     entry["event_cache_size"] = _codex_write_event_cache(f, prior_events)
                                     dedupe_paths.add(f)
@@ -5471,7 +5531,9 @@ def scan_codex(bounds, cache, local_only=False):
                         lr = last.get("reasoning_output_tokens", 0) or 0
                         # 无模型字段(老版本 CLI 日志/截断会话)标为 unknown,不冒充 gpt-5.5;
                         # 计费仍按 gpt-5.5 保守估算(下行 price_model 兜底)
-                        model = _model_identity_id(file_model) or "unknown"
+                        response_model = payload.get("model") if is_response else None
+                        model = _model_identity_id(response_model if isinstance(response_model, str)
+                                                   and response_model else file_model) or "unknown"
                         # 同一文件可先走主额度后切 Reserve:事件级额度优先于文件级模型。
                         if _codex_is_reserve_limits(rl):
                             model = _CODEX_RESERVE_MODEL
@@ -5487,10 +5549,10 @@ def scan_codex(bounds, cache, local_only=False):
                         elif perf_trigger is not None and end_ms > perf_trigger:
                             gen = round((end_ms - perf_trigger) / 1000, 3)
                         # timestamp, local day, cumulative usage, incremental usage, cost,
-                        # model, response id, generation seconds, time to first token
+                        # model, response id, generation seconds, time to first token, selected tier
                         if li or lc or lo or lr:
                             events.append([ts.isoformat(), dk, *totals, li, lc, lo, lr, cost, model,
-                                           response_id, gen, ttft])
+                                           response_id, gen, ttft, speed])
                             perf_trigger = perf_first = None
             except OSError:
                 continue
@@ -5540,6 +5602,7 @@ def scan_codex(bounds, cache, local_only=False):
                 "reserve_limits": file_r_limits, "reserve_limits_ts": file_r_ts,
                 "last_total": file_last_total, "prev_total_key": prev_total_key,
                 "active_model": file_model, "parser_version": _CODEX_PARSER_VERSION,
+                "active_tier": file_tier, "tier_changes": tier_changes,
                 "accounting_version": _CODEX_ACCOUNTING_VERSION,
                 "response_ids": sorted(response_ids), "pending_responses": pending_responses,
                 "last_legacy_snapshot": last_legacy_snapshot,

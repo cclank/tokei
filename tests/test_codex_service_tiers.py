@@ -47,6 +47,34 @@ class TierTests(unittest.TestCase):
             _OFFICIAL_PRICING_DB=self.prices, _OV_MODELS=overrides, _OVERRIDES={})
         patch.start()
         self.addCleanup(patch.stop)
+        self.cache = {"v": U._SCAN_CACHE_VERSION}
+        self.index = 0
+        self.record("session_meta", id="one", model="gpt-6.2-astra")
+
+    def record(self, kind, **data):
+        self.index += 1
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"timestamp": f"2026-12-12T01:00:{self.index:02d}Z",
+                                     "type": kind, "payload": data}) + "\n")
+
+    def settings(self, tier, owner="one"):
+        snapshot = {"model": "gpt-6.2-astra"}
+        if tier is not None:
+            snapshot["service_tier"] = tier
+        self.record("event_msg", type="thread_settings_applied", thread_id=owner,
+                    thread_settings=snapshot)
+
+    def response(self, number, **extra):
+        usage = {"input_tokens": 100000, "cached_input_tokens": 50000,
+                 "output_tokens": 10000, "reasoning_output_tokens": 400}
+        total = {k: v * number for k, v in usage.items()}
+        self.record("token_usage_record", thread_id="one", model="gpt-6.2-astra",
+                    response_id=f"r{number}", usage=usage, thread_token_usage=total, **extra)
+        self.record("event_msg", type="token_count",
+                    info={"last_token_usage": usage, "total_token_usage": total})
+
+    def scan(self):
+        return U.scan_codex(U.range_bounds(), self.cache, local_only=True)["ranges"]["all"]
 
     def test_named_tables_do_not_replace_standard_or_leak_between_models(self):
         p = self.prices[MODEL]
@@ -55,6 +83,58 @@ class TierTests(unittest.TestCase):
         self.assertEqual(p["service_tiers"]["ultrafast"]["long_context"]["out"], 180)
         self.assertEqual(set(self.prices["openai/gpt-6.3-astra"]["service_tiers"]), {"fast"})
         self.assertEqual(U._raw_price(MODEL)["in"], 8)
+
+    def test_incremental_scan_keeps_selected_tier_and_mirrors_count_once(self):
+        self.settings("priority")
+        self.scan()
+        self.response(1)
+        self.scan()
+        self.settings("default")
+        self.response(2)
+        self.settings("ultrafast")
+        self.response(3)
+        combined = self.scan()
+        self.assertEqual((combined["in"], combined["cached"], combined["out"]), (300000, 150000, 30000))
+        events = U._iter_codex_cached_events(str(self.path.resolve()))
+        self.assertEqual([e[15] for e in events], ["fast", "standard", "ultrafast"])
+        self.assertEqual(self.scan(), combined)
+        self.cache = {"v": U._SCAN_CACHE_VERSION}
+        self.assertEqual(self.scan(), combined)
+
+    def test_copied_settings_and_missing_tiers(self):
+        self.response(1)
+        self.settings("fast")
+        self.settings("ultrafast", "parent")
+        self.response(2)
+        self.settings(None)
+        self.response(3)
+        self.settings("not-a-tier")
+        self.response(4)
+        self.scan()
+        events = U._iter_codex_cached_events(str(self.path.resolve()))
+        self.assertEqual([e[15] for e in events], [None, "fast", "unknown", "unknown"])
+
+    def test_response_override_is_local_to_one_response(self):
+        self.settings("priority")
+        self.response(1, service_tier="default")
+        self.response(2)
+        self.scan()
+        events = U._iter_codex_cached_events(str(self.path.resolve()))
+        self.assertEqual([e[15] for e in events], ["standard", "fast"])
+
+    def test_resumed_page_inherits_only_preceding_same_thread_settings(self):
+        self.settings("priority")
+        self.response(1)
+        self.path = self.path.with_name("rollout-next.jsonl")
+        self.record("session_meta", id="one", model="gpt-6.2-astra",
+                    history_base={"thread_id": "one", "end_ordinal_exclusive": 4})
+        self.response(2)
+        self.settings("default")
+        self.response(3)
+        result = self.scan()
+        self.assertEqual(self.scan(), result)
+        events = U._iter_codex_cached_events(str(self.path.resolve()))
+        self.assertEqual([e[15] for e in events], ["fast", "standard"])
 
     def test_invalid_prices_and_contaminated_legacy_cache_are_not_used(self):
         path = self.path.with_name("official.json")

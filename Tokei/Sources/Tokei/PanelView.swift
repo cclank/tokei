@@ -11,6 +11,7 @@ struct PanelView: View {
     static var initialRange: RangeKey = .today
     @State private var sel: RangeKey = PanelView.initialRange
     @State private var claudeModelsOpen = false
+    @State private var tierPresenter = CodexRatePresenter()
     @State private var codexModelsOpen = false
     @State private var codexReserveModelsOpen = false
     @State private var codexResetCardsOpen = false
@@ -252,6 +253,10 @@ struct PanelView: View {
                 Theme.bg.background(VisualEffect())
             }
         }
+        .modifier(CodexRateOverlay(presenter: tierPresenter,
+                                   models: store.usage?.codex.ranges.get(sel).models ?? [],
+                                   visible: scrollable && store.popoverVisible && showCodex && mode == .cards,
+                                   range: sel))
         // 换到宽度不同的页面时，由 App 按新页面重新摆放弹窗（issue #105）。
         .onChange(of: mode) { next in
             layout.pageDidChange(next.rawValue, width: pageWidth(for: next))
@@ -2573,6 +2578,7 @@ struct PanelView: View {
                                            tokReason: m.reason,
                                            pin: m.pin, pout: m.pout, pcr: m.pcr, hit: hit, tint: tint,
                                            componentsAreSubtotals: inclusiveIO, priceRef: m.pref,
+                                           tierGroup: CodexTierGroup(m),
                                            perf: perf?.model(named: m.name))
                         }
                     }
@@ -2715,6 +2721,7 @@ struct PanelView: View {
     func modelDetailRow(tokIn: Int, tokOut: Int, tokCR: Int, tokCW: Int, tokReason: Int = 0,
                          pin: Double, pout: Double, pcr: Double = 0, hit: Double = 0, tint: Color,
                          componentsAreSubtotals: Bool = false, priceRef: String? = nil,
+                         tierGroup: CodexTierGroup? = nil,
                          perf: PerfModelStat? = nil) -> some View {
         // 跟卡片上的指标一个规格：字号随面板字号设置，数值用主色，标签用次级色。
         // 以前固定 8.5 / 9 号加三级灰，叠在半透明底色上看着发虚。
@@ -2724,69 +2731,78 @@ struct PanelView: View {
         let border = tint.opacity(0.18)
         HStack(spacing: 0) {
             Spacer().frame(width: 20)
-            FlowLayout(spacing: 4) {
-                detailTag("↓ \(Fmt.human(tokIn))", label: L("输入"), tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
-                detailTag("↑ \(Fmt.human(tokOut))", label: L("输出"), tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
-                if tokCR > 0 {
-                    detailTag("⚡ \(Fmt.human(tokCR))", label: componentsAreSubtotals ? L("其中缓存读") : L("缓存读"),
-                              tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
-                }
-                if tokCW > 0 {
-                    detailTag("✎ \(Fmt.human(tokCW))", label: componentsAreSubtotals ? L("其中缓存写") : L("缓存写"),
-                              tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
-                }
-                if tokReason > 0 {
-                    detailTag("◉ \(Fmt.human(tokReason))", label: componentsAreSubtotals ? L("其中推理") : L("推理"),
-                              tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
-                }
-                if let perf {
-                    HStack(spacing: 2) {
-                        Text((perf.en ?? 0) > 0 ? L("平均速度（含等待）") : L("平均速度")).font(labelFont).foregroundStyle(Theme.tSecondary)
-                        Text(Fmt.tps(perf.tps, estimated: (perf.estimated ?? 0) > 0))
-                            .font(tagFont).foregroundStyle(tint)
-                        if let ttft = perf.ttft {
-                            Text("·").font(tagFont).foregroundStyle(tint.opacity(0.6))
-                            Text(L("TTFT 中位数")).font(labelFont).foregroundStyle(Theme.tSecondary)
-                            Text(Fmt.seconds(ttft)).font(tagFont).foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 4) {
+                FlowLayout(spacing: 4) {
+                    detailTag("↓ \(Fmt.human(tokIn))", label: L("输入"), tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
+                    detailTag("↑ \(Fmt.human(tokOut))", label: L("输出"), tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
+                    if tokCR > 0 {
+                        detailTag("⚡ \(Fmt.human(tokCR))", label: componentsAreSubtotals ? L("其中缓存读") : L("缓存读"),
+                                  tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
+                    }
+                    if tokCW > 0 {
+                        detailTag("✎ \(Fmt.human(tokCW))", label: componentsAreSubtotals ? L("其中缓存写") : L("缓存写"),
+                                  tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
+                    }
+                    if tokReason > 0 {
+                        detailTag("◉ \(Fmt.human(tokReason))", label: componentsAreSubtotals ? L("其中推理") : L("推理"),
+                                  tagFont: tagFont, labelFont: labelFont, bg: bg, border: border)
+                    }
+                    if let perf {
+                        HStack(spacing: 2) {
+                            Text((perf.en ?? 0) > 0 ? L("平均速度（含等待）") : L("平均速度")).font(labelFont).foregroundStyle(Theme.tSecondary)
+                            Text(Fmt.tps(perf.tps, estimated: (perf.estimated ?? 0) > 0))
+                                .font(tagFont).foregroundStyle(tint)
+                            if let ttft = perf.ttft {
+                                Text("·").font(tagFont).foregroundStyle(tint.opacity(0.6))
+                                Text(L("TTFT 中位数")).font(labelFont).foregroundStyle(Theme.tSecondary)
+                                Text(Fmt.seconds(ttft)).font(tagFont).foregroundStyle(tint)
+                            }
                         }
+                        .padding(.horizontal, 6).padding(.vertical, 2.5)
+                        .background(Capsule().fill(bg))
+                        .overlay(Capsule().strokeBorder(border, lineWidth: 0.5))
+                        .help((perf.en ?? 0) > 0
+                              ? L("输出 token 总数 ÷ 记录耗时；%@ 个请求中，%@ 个包含首字等待，无法还原纯生成速度", perf.n, perf.en ?? 0)
+                              : perf.ttft == nil
+                                ? L("平均输出速度来自 %@ 个请求", perf.n)
+                                : L("平均输出速度来自 %@ 个请求，TTFT 中位数来自其中 %@ 个", perf.n, perf.tn ?? perf.n))
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 2.5)
-                    .background(Capsule().fill(bg))
-                    .overlay(Capsule().strokeBorder(border, lineWidth: 0.5))
-                    .help((perf.en ?? 0) > 0
-                          ? L("输出 token 总数 ÷ 记录耗时；%@ 个请求中，%@ 个包含首字等待，无法还原纯生成速度", perf.n, perf.en ?? 0)
-                          : perf.ttft == nil
-                            ? L("平均输出速度来自 %@ 个请求", perf.n)
-                            : L("平均输出速度来自 %@ 个请求，TTFT 中位数来自其中 %@ 个", perf.n, perf.tn ?? perf.n))
-                }
-                if hit > 0 {
-                    HStack(spacing: 2) {
-                        Text(L("命中")).font(labelFont).foregroundStyle(Theme.tSecondary)
-                        Text(String(format: "%.0f%%", hit)).font(tagFont).foregroundStyle(tint)
-                    }
-                    .padding(.horizontal, 6).padding(.vertical, 2.5)
-                    .background(Capsule().fill(bg))
-                    .overlay(Capsule().strokeBorder(border, lineWidth: 0.5))
-                }
-                if pin > 0 || pout > 0 {
-                    HStack(spacing: 2) {
-                        // 没有公开价、借别的模型估算的，加「≈」，悬停说明参照了谁
-                        Text(priceRef == nil ? "$" : "≈$").font(tagFont).foregroundStyle(tint)
-                        Text("\(String(format: "%.2g", pin))/\(String(format: "%.2g", pout))")
-                            .font(tagFont).foregroundStyle(tint)
-                        // 缓存读常占 Token 的绝大部分：不写出它的单价，按输入 / 输出价
-                        // 比较两个模型会得出反直觉的结论（例如 Opus 5.5 与 Sonnet 5.5 同为 0.2）。
-                        if pcr > 0 {
-                            Text("·").font(tagFont).foregroundStyle(tint.opacity(0.6))
-                            Text(L("读")).font(labelFont).foregroundStyle(Theme.tSecondary)
-                            Text(String(format: "%.2g", pcr)).font(tagFont).foregroundStyle(tint)
+                    if hit > 0 {
+                        HStack(spacing: 2) {
+                            Text(L("命中")).font(labelFont).foregroundStyle(Theme.tSecondary)
+                            Text(String(format: "%.0f%%", hit)).font(tagFont).foregroundStyle(tint)
                         }
+                        .padding(.horizontal, 6).padding(.vertical, 2.5)
+                        .background(Capsule().fill(bg))
+                        .overlay(Capsule().strokeBorder(border, lineWidth: 0.5))
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 2.5)
-                    .background(Capsule().fill(tint.opacity(0.12)))
-                    .overlay(Capsule().strokeBorder(tint.opacity(0.25), lineWidth: 0.5))
-                    .help(priceRef.map { L("没有公开价格，按 %@ 的单价估算", L10n.data($0)) }
-                          ?? L("每百万 token 的输入 / 输出单价，读 = 缓存读"))
+                    if let tierGroup {
+                        if tierGroup.rows.count == 1 {
+                            CodexTierChip(group: tierGroup, tint: tint, presenter: tierPresenter)
+                        }
+                    } else if pin > 0 || pout > 0 {
+                        HStack(spacing: 2) {
+                            // 没有公开价、借别的模型估算的，加「≈」，悬停说明参照了谁
+                            Text(priceRef == nil ? "$" : "≈$").font(tagFont).foregroundStyle(tint)
+                            Text("\(String(format: "%.2g", pin))/\(String(format: "%.2g", pout))")
+                                .font(tagFont).foregroundStyle(tint)
+                            // 缓存读常占 Token 的绝大部分：不写出它的单价，按输入 / 输出价
+                            // 比较两个模型会得出反直觉的结论（例如 Opus 5.5 与 Sonnet 5.5 同为 0.2）。
+                            if pcr > 0 {
+                                Text("·").font(tagFont).foregroundStyle(tint.opacity(0.6))
+                                Text(L("读")).font(labelFont).foregroundStyle(Theme.tSecondary)
+                                Text(String(format: "%.2g", pcr)).font(tagFont).foregroundStyle(tint)
+                            }
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 2.5)
+                        .background(Capsule().fill(tint.opacity(0.12)))
+                        .overlay(Capsule().strokeBorder(tint.opacity(0.25), lineWidth: 0.5))
+                        .help(priceRef.map { L("没有公开价格，按 %@ 的单价估算", L10n.data($0)) }
+                              ?? L("每百万 token 的输入 / 输出单价，读 = 缓存读"))
+                    }
+                }
+                if let tierGroup, tierGroup.rows.count > 1 {
+                    CodexTierLedger(group: tierGroup, tint: tint, presenter: tierPresenter)
                 }
             }
         }
@@ -2838,7 +2854,10 @@ struct PanelView: View {
             var rows: [[RowItem]] = [[]]
             var x: CGFloat = 0
             for sv in subviews {
-                let size = sv.sizeThatFits(.unspecified)
+                var size = sv.sizeThatFits(.unspecified)
+                if maxW > 0 && size.width > maxW {
+                    size = sv.sizeThatFits(.init(width: maxW, height: nil))
+                }
                 if !rows[rows.count - 1].isEmpty && x + size.width > maxW {
                     rows.append([])
                     x = 0

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=37
+# TOKEI_COLLECTOR_REVISION=38
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -677,6 +677,9 @@ def _effective_pricing_map(catalog=None, overrides=None, official=None):
         profile = official.get(model, {}).get("long_context")
         if profile:
             result[model]["long_context"] = profile
+        tiers = official.get(model, {}).get("service_tiers", _CODEX_OFFLINE_TIERS.get(model))
+        if tiers:
+            result[model]["service_tiers"] = tiers
     return result
 
 
@@ -1864,7 +1867,12 @@ def _ledger_merge_sources(kept, current, tool=None):
         legacy["cost_cny"] = 0.0
         legacy["models"] = {}
     if tool == "codex" and "legacy" in sources:
-        sources["legacy"] = _codex_legacy_day(sources["legacy"])
+        # Old aggregate days have no source IDs. A cheaper corrected rate must
+        # not leave the old price difference behind after all tokens are covered.
+        if current and _ledger_token_sum(sources["legacy"], tool) == 0:
+            del sources["legacy"]
+        else:
+            sources["legacy"] = _codex_legacy_day(sources["legacy"])
     result = {}
     for snapshot in sources.values():
         result = _ledger_values(result, snapshot)
@@ -4218,27 +4226,95 @@ def _codex_service_tier(value):
     return "unknown"
 
 
-def _codex_estimated_cost(model, inp, cached, out):
+def _codex_rate(model, service_tier, inp=0, *, long_context=None):
+    """Resolve the same per-request rates for the cost and the expanded model row."""
     priced_model = _codex_price_model(model)
-    base = _raw_price(priced_model)
     price_id = _pricing_id(priced_model)
-    profile = _OFFICIAL_PRICING_DB.get(price_id, {}).get("long_context")
-    overrides = _OVERRIDES if isinstance(_OVERRIDES, dict) else {}
-    custom_models = overrides.get("models")
-    custom = custom_models.get(price_id) if isinstance(custom_models, dict) else None
-    if (isinstance(profile, dict)
-            and (custom is None or custom == _BUILTIN_OVERRIDE_MODELS.get(price_id))
-            and isinstance(profile.get("threshold"), int) and 0 < profile["threshold"] <= 10_000_000
-            and all(_valid_price_number(profile.get(k)) for k in ("in", "out", "cache_read"))):
-        tier = profile if inp > profile["threshold"] else base
-        return ((inp - cached) * tier["in"] + cached * tier["cache_read"]
-                + out * tier["out"]) / 1e6
-    high_context = inp > 272_000
-    input_price = base["in"] * (2 if high_context else 1)
-    output_price = base["out"] * (1.5 if high_context else 1)
-    cache_price = base["cache_read"] * (2 if high_context else 1)
-    return ((inp - cached) / 1e6 * input_price + cached / 1e6 * cache_price
-            + out / 1e6 * output_price)
+    official = _OFFICIAL_PRICING_DB.get(price_id, {})
+    overrides = _OVERRIDES.get("models") if isinstance(_OVERRIDES, dict) else None
+    custom = overrides.get(price_id) if isinstance(overrides, dict) else None
+    manual = custom is not None and custom != _BUILTIN_OVERRIDE_MODELS.get(price_id)
+    tiers = official.get("service_tiers", _CODEX_OFFLINE_TIERS.get(price_id, {}))
+    selected = None
+    if (not manual and not _codex_is_reserve_model(model)
+            and service_tier in ("fast", "ultrafast") and isinstance(tiers, dict)
+            and _normalize(model) == price_id):
+        selected = tiers.get(service_tier)
+        if not _valid_codex_rate(selected):
+            selected = None
+
+    def long_rate(rate):
+        profile = rate.get("long_context")
+        if (_valid_codex_rate(profile) and type(profile.get("threshold")) is int
+                and 0 < profile["threshold"] <= 10_000_000):
+            return profile
+        return None
+
+    standard_long = None if manual else long_rate(official)
+    profile = long_rate(selected) if selected else standard_long
+    threshold = (profile or standard_long or {}).get("threshold", 272_000)
+    if long_context is None:
+        long_context = inp > threshold
+    if long_context and selected and not profile and "service_tiers" in official:
+        # Some models publish Fast for short prompts only.
+        selected = None
+        profile = standard_long
+    base = selected or _raw_price(priced_model)
+    if long_context:
+        base = profile or {"in": base["in"] * 2, "out": base["out"] * 1.5,
+                           "cache_read": base["cache_read"] * 2}
+    # The UI distinguishes an estimated base rate from a published premium rate.
+    fallback = service_tier in ("fast", "ultrafast") and selected is None
+    return base, long_context, fallback, threshold
+
+
+def _codex_token_cost(price, inp, cached, out):
+    return ((inp - cached) * price["in"] + cached * price["cache_read"]
+            + out * price["out"]) / 1e6
+
+
+def _codex_estimated_cost(model, inp, cached, out, service_tier=None):
+    price, _, _, _ = _codex_rate(model, _codex_service_tier(service_tier), inp)
+    return _codex_token_cost(price, inp, cached, out)
+
+
+def _format_codex_models(bucket):
+    """One model row, with each distinct speed/context and its own unit prices."""
+    models = bucket.get("models", {})
+    rows = _format_token_models(models, price_model=_codex_price_model)
+    representatives = _model_merge_representatives(models)
+    grouped = {}
+    for model, stats in bucket.get("tier_usage", {}).items():
+        mid = _model_identity_id(representatives.get(model, model))
+        grouped[mid] = _ledger_values(grouped.get(mid, {}), stats)
+    for row in rows:
+        mid = row["model_id"]
+        if _codex_is_reserve_model(mid):
+            continue
+        tiers = []
+        tokens = 0
+        for key, stats in sorted(grouped.get(mid, {}).items()):
+            if not stats.get("requests"):
+                continue
+            speed, _, context = key.partition(":")
+            price, high, fallback, threshold = _codex_rate(mid, speed, long_context=context == "long")
+            tokens += stats["tokens"]
+            tiers.append({"tier": speed, "long_context": high, "fallback": fallback,
+                          "requests": stats["requests"], "cost": stats["cost"],
+                          "pin": price["in"], "pout": price["out"], "pcr": price["cache_read"]})
+            if high:
+                tiers[-1]["threshold"] = threshold
+        # Pre-tier ledger entries may outlive their source. Keep their cost,
+        # without attributing historical tokens to the other requests' speed.
+        if tokens < row["in"] + row["cr"] + row["out"]:
+            tiers.append({"tier": "unknown", "requests": 0, "long_context": False,
+                          "cost": max(0, row["cost"] - sum(t["cost"] for t in tiers)),
+                          "fallback": True, "pin": 0, "pout": 0, "pcr": 0})
+        if tiers:
+            row["service_tiers"] = tiers
+            for field in ("pin", "pout", "pcr"):
+                row[field] = tiers[0][field] if len(tiers) == 1 else 0
+    return rows
 
 
 def _scale_codex_cached_days(entry, changed_models, multipliers):
@@ -4255,6 +4331,9 @@ def _scale_codex_cached_days(entry, changed_models, multipliers):
 
     targets = []
     for day in days:
+        if day.get("tier_usage"):
+            # Individual service tiers can change independently.
+            return None
         models = day.get("models")
         if not isinstance(models, dict):
             continue
@@ -4329,7 +4408,9 @@ def _codex_add_event(days, event):
     dk = event[1]
     li, lc, lo, lr, _ = event[6:11]
     model = event[11] if len(event) > 11 else None
-    cost = _codex_estimated_cost(model, li, lc, lo)
+    speed = _codex_service_tier(event[15] if len(event) > 15 else None)
+    price, high, _, _ = _codex_rate(model, speed, li)
+    cost = _codex_token_cost(price, li, lc, lo)
     day = days.setdefault(dk, _codex_day())
     day["in"] += li
     day["cached"] += lc
@@ -4337,6 +4418,13 @@ def _codex_add_event(days, event):
     day["reason"] += lr
     day["cost"] += cost
     _add_model_usage(day["models"], model, max(li - lc, 0), lo, lc, 0, lr, cost)
+    if model and not _codex_is_reserve_model(model):
+        key = speed + (":long" if high else "")
+        tiers = day.setdefault("tier_usage", {}).setdefault(model, {})
+        stats = tiers.setdefault(key, {"requests": 0, "tokens": 0, "cost": 0.0})
+        stats["requests"] += 1
+        stats["tokens"] += li + lo
+        stats["cost"] += cost
     if len(event) > 13 and event[13]:
         _perf_add(day.setdefault("perf", {}), model, lo, event[13],
                   event[14] if len(event) > 14 else None)
@@ -4384,6 +4472,8 @@ def _codex_split_day(day):
         target["cost"] += cost
         _add_model_usage(target["models"], model, li, lo, lc,
                          usage.get("cw", 0), lr, cost)
+        if model in day.get("tier_usage", {}):
+            target.setdefault("tier_usage", {})[model] = day["tier_usage"][model]
         allocated = model_hours.get(model)
         if isinstance(allocated, list):
             for hour, amount in enumerate(allocated[:24]):
@@ -4540,6 +4630,7 @@ def _codex_set_event_tier(event, speed):
     if event[15] == speed:
         return False
     event[15] = speed
+    event[10] = _codex_estimated_cost(event[11], *event[6:9], speed)
     return True
 
 
@@ -5537,7 +5628,7 @@ def scan_codex(bounds, cache, local_only=False):
                         # 同一文件可先走主额度后切 Reserve:事件级额度优先于文件级模型。
                         if _codex_is_reserve_limits(rl):
                             model = _CODEX_RESERVE_MODEL
-                        cost = _codex_estimated_cost(model, li, lc, lo)
+                        cost = _codex_estimated_cost(model, li, lc, lo, speed)
                         totals = total_key if total_key is not None else (None, None, None, None)
                         # 这个请求的计时：有首字时间就算纯生成（并给出首字延迟），否则算端到端
                         end_ms = ts.timestamp() * 1000
@@ -5746,6 +5837,8 @@ def scan_codex(bounds, cache, local_only=False):
                 bucket["reason"] += day.get("reason", 0)
                 bucket["cost"] += day.get("cost", 0.0)
                 bucket["sessions"].update(sessions.get(dk, ()))
+                if day.get("tier_usage"):
+                    bucket["tier_usage"] = _ledger_values(bucket.get("tier_usage", {}), day["tier_usage"])
                 for model, usage in (day.get("models") or {}).items():
                     _add_model_usage(
                         bucket["models"], model, usage.get("in", 0),
@@ -18826,7 +18919,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
         return {"hit": hit, "in": b.get("in", 0) - b.get("cached", 0), "cached": b.get("cached", 0),
                 "out": b.get("out", 0), "reason": b.get("reason", 0), "cost": b.get("cost", 0.0),
                 "sessions": len(b.get("sessions", set())),
-                "models": _format_token_models(b.get("models", {}), price_model=_codex_price_model),
+                "models": _format_codex_models(b),
                 "perf": _perf_summary(b.get("perf"))}
 
     def gemini_range(b):
@@ -21769,9 +21862,12 @@ def _quota_codex_events(spans, cache=None):
                 # The main Codex day ledger excludes Reserve; keep its events out too.
                 if len(row) > 11 and _codex_is_reserve_model(row[11]):
                     continue
+                cost = row[10] if len(row) > 10 else None
+                if len(row) > 15:
+                    # A price refresh only rebuilds day totals, not the compact rows.
+                    cost = _codex_estimated_cost(row[11], *row[6:9], row[15])
                 events.append((int(dt.timestamp()), str(row[1]),
-                               int(row[6] or 0) + int(row[8] or 0),
-                               _quota_cost_value(row[10]) if len(row) > 10 else None))
+                               int(row[6] or 0) + int(row[8] or 0), _quota_cost_value(cost)))
         except (OSError, ValueError):
             continue
     return events

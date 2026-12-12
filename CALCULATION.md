@@ -380,15 +380,19 @@ cost = (input - cached)/1M × price_in
      + output/1M × price_out
 ```
 
-每个请求单独记录速度。优先使用用量记录中的 `service_tier`，否则取同一线程之前最近一次
+每个请求单独选价。优先使用用量记录中的 `service_tier`，否则取同一线程之前最近一次
 `thread_settings_applied` 中的 `thread_settings.service_tier`。其中 `priority` 和
 `fast` 对应 Fast，`ultrafast` 对应 Ultrafast，`default` 和 `standard` 对应 Standard。
-缺失或无法识别的速度标为「速度未知」。不会用当前配置或生成速度推算历史设置。
+缺失或无法识别的速度标为「速度未知」，按基础价估算。不会用当前配置或生成速度推算历史设置。
+所选速度只用于估算 API 等价费用，服务端实际处理档位和订阅扣费可能不同。
 
-高上下文加价(input > 272K tokens):
-- 输入价 × 2
-- 缓存价 × 2
-- 输出价 × 1.5
+按单次请求的完整输入量（含缓存）判断长上下文，优先采用该档位的官方阈值和单价。
+没有对应的加速价时使用基础价，用户自定义价格优先。没有长上下文价格表时沿用原有估算规则，
+即输入超过 272K 时输入和缓存读单价乘以 2，输出单价乘以 1.5。Luna Reserve 单独计价。
+
+采集器 revision 38 会在长上下文档位附上计价阈值。
+Codex parser 10 会重读可用日志。只剩旧账本的用量保留原始费用，
+不补造速度或请求数。
 
 ### Gemini CLI 成本公式
 

@@ -712,6 +712,33 @@ struct HermesRange: Codable {
     var models: [TokenModelStat] = []
     var perf: PerfStat? = nil
 }
+/// Codex speed selected in the local log, priced separately for each context length.
+struct CodexServiceTier: Codable, Equatable {
+    let tier: String
+    let long_context: Bool
+    let fallback: Bool
+    var requests: Int
+    var cost: Double
+    let pin: Double
+    let pout: Double
+    let pcr: Double
+    var threshold: Int? = nil
+
+    // Rates identify a row across refreshes even as request counts and costs grow.
+    struct Rate: Hashable {
+        let speed: String
+        let longContext, fallback: Bool
+        let input, output, cached: Double
+        let threshold: Int?
+    }
+    var rate: Rate {
+        Rate(speed: tier, longContext: long_context, fallback: fallback,
+             input: pin, output: pout, cached: pcr, threshold: threshold)
+    }
+
+    func sameRate(as other: Self) -> Bool { rate == other.rate }
+}
+
 struct TokenModelStat: Codable, Identifiable {
     var modelId: String?
     var name: String
@@ -729,6 +756,7 @@ struct TokenModelStat: Codable, Identifiable {
     var pcr: Double = 0
     /// 这个模型没有公开价、按别的模型估算成本时，参照的那个模型名。
     var pref: String? = nil
+    var serviceTiers: [CodexServiceTier]?
     var id: String { modelId ?? name }
 
     init(from decoder: Decoder) throws {
@@ -748,10 +776,12 @@ struct TokenModelStat: Codable, Identifiable {
         pout = try c.decodeIfPresent(Double.self, forKey: .pout) ?? 0
         pcr = try c.decodeIfPresent(Double.self, forKey: .pcr) ?? 0
         pref = try c.decodeIfPresent(String.self, forKey: .pref)
+        serviceTiers = try c.decodeIfPresent([CodexServiceTier].self, forKey: .serviceTiers)
     }
 
     private enum CodingKeys: String, CodingKey {
         case modelId = "model_id"
+        case serviceTiers = "service_tiers"
         case name, tokens, `in`, out, cr, cw, reason, cost, cost_cny, pin, pout, pcr, pref
         case credits
     }

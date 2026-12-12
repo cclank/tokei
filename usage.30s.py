@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=36
+# TOKEI_COLLECTOR_REVISION=37
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -380,6 +380,9 @@ _DEFAULT_PRICES = {
     "openai/gpt-5.6-luna":           {"in": 0.2,   "out": 1.2,  "cache_read": 0.02,   "cache_write": 0.25},
     "openai/gpt-5.5":                {"in": 5.0,   "out": 30.0, "cache_read": 0.5,    "cache_write": 0.0},
     "openai/gpt-6-astra":            {"in": 10.0,  "out": 50.0, "cache_read": 1.0,    "cache_write": 12.5},
+    "openai/gpt-6.2-astra":          {"in": 8.0,   "out": 40.0, "cache_read": 0.4,    "cache_write": 10.0},
+    "openai/gpt-6.3-astra":          {"in": 8.0,   "out": 40.0, "cache_read": 0.4,    "cache_write": 10.0},
+    "openai/gpt-6.2-sol":            {"in": 2.0,   "out": 10.0, "cache_read": 0.1,    "cache_write": 2.5},
     "openai/gpt-6-sol":              {"in": 2.0,   "out": 10.0, "cache_read": 0.2,    "cache_write": 2.5},
     "openai/gpt-6.1-sol":            {"in": 2.0,   "out": 10.0, "cache_read": 0.1,    "cache_write": 2.5},
     "openai/gpt-6.1-terra":          {"in": 1.0,   "out": 5.0,  "cache_read": 0.05,   "cache_write": 1.25},
@@ -489,17 +492,66 @@ def _valid_price_number(value):
             and math.isfinite(value) and 0 <= value < 1_000_000)
 
 
+# Per-model rates before the first refresh with separate tables.
+# https://developers.openai.com/api/docs/pricing (2026-12-12)
+_CODEX_OFFLINE_TIERS = {
+    "openai/" + model: {
+        key: dict(zip(("in", "out", "cache_read"), rates))
+        for key, rates in (("fast", fast), ("ultrafast", ultra)) if rates
+    } for model, fast, ultra in (
+        ("gpt-6.3-astra", (16, 80, .8), None),
+        ("gpt-6.2-astra", (16, 80, .8), (24, 120, 1.2)),
+        ("gpt-6.2-sol", (4, 20, .2), (6, 30, .3)),
+        ("gpt-6.1-terra", (2, 10, .1), None),
+        ("gpt-6.1-sol", (4, 20, .2), (12, 60, .6)),
+        ("gpt-6-astra", (20, 100, 2), (60, 300, 6)),
+        ("gpt-6-sol", (4, 20, .4), None),
+        ("gpt-6-luna", (.2, 1, .02), None),
+        ("gpt-5.6-sol", (10, 60, 1), None),
+        ("gpt-5.6-terra", (4, 24, .4), None),
+        ("gpt-5.6-luna", (.4, 2.4, .04), None),
+        ("gpt-5.5", (12.5, 75, 1.25), None),
+        ("gpt-5.4", (5, 30, .5), None),
+        ("gpt-5.4-mini", (1.5, 9, .15), None),
+        ("gpt-5.2", (3.5, 28, .35), None),
+        ("gpt-5.1", (2.5, 20, .25), None),
+        ("gpt-4.1", (3.5, 14, .875), None),
+        ("gpt-4.1-mini", (.7, 2.8, .175), None),
+        ("gpt-4o", (4.25, 17, 2.125), None),
+        ("gpt-4o-mini", (.25, 1, .125), None),
+    )
+}
+
+
+def _valid_codex_rate(price):
+    return (isinstance(price, dict)
+            and all(_valid_price_number(price.get(k)) for k in ("in", "out", "cache_read"))
+            and price["in"] > 0 and price["out"] > 0)
+
+
 def _load_official_pricing():
     payload = _load_json(OFFICIAL_PRICING_FILE, {})
     models = payload.get("models", {}) if isinstance(payload, dict) else {}
     if not isinstance(models, dict):
         return {}
-    return {model: price for model, price in models.items()
-            if isinstance(model, str) and model.startswith("openai/")
-            and isinstance(price, dict) and price.get("source") == _OPENAI_PRICING_URL
-            and all(_valid_price_number(price.get(k)) for k in ("in", "out", "cache_read"))
-            and ("cache_write" not in price or _valid_price_number(price["cache_write"]))
-            and price["in"] > 0 and price["out"] > 0}
+    result = {}
+    for model, price in models.items():
+        if (not isinstance(model, str) or not model.startswith("openai/")
+                or not _valid_codex_rate(price) or price.get("source") != _OPENAI_PRICING_URL
+                or not _valid_price_number(price.get("cache_write", 0))):
+            continue
+        # The previous importer could store a Fast/Ultrafast row as Standard.
+        # Discard only known bad matches, keeping unrelated offline prices intact.
+        if "service_tiers" not in price and any(
+                all(price[k] == v for k, v in rate.items())
+                for rate in _CODEX_OFFLINE_TIERS.get(model, {}).values()):
+            continue
+        if "service_tiers" in price:
+            tiers = price["service_tiers"]
+            price["service_tiers"] = {k: tiers[k] for k in ("fast", "ultrafast")
+                                      if isinstance(tiers, dict) and _valid_codex_rate(tiers.get(k))}
+        result[model] = price
+    return result
 
 
 _OFFICIAL_PRICING_DB = _load_official_pricing()
@@ -19614,16 +19666,35 @@ def _update_catalog_prices():
 
 
 def _parse_openai_prices(markdown):
-    """只读取官方 Standard 表，避免混入 Batch / Fast 的折扣或倍数。"""
-    start = markdown.find("### Standard pricing data")
-    end = markdown.find("### Batch pricing data", start)
-    if start < 0 or end < 0:
+    """Parse each service tier independently, regardless of the order of the tables."""
+    headings = list(re.finditer(r"^#{1,3}[ \t]+(.+?)\s*$", markdown, re.MULTILINE))
+    sections = {}
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
+        sections[heading[1]] = (heading.start(), markdown[heading.end():end])
+    if "Standard pricing data" not in sections or "Batch pricing data" not in sections:
         raise ValueError("OpenAI Standard pricing section not found")
+    start, standard = sections["Standard pricing data"]
     if not re.search(r"Prices per (?:1M|1,000,000) tokens", markdown[:start], re.IGNORECASE):
         raise ValueError("OpenAI pricing unit is not per million tokens")
     threshold_match = re.search(r"Short context:\s*≤\s*([\d.]+)\s*([KM]?)\s+input tokens", markdown)
     threshold = (int(float(threshold_match[1]) * {"": 1, "K": 1000, "M": 1_000_000}[threshold_match[2]])
                  if threshold_match else None)
+    models = _parse_openai_table(standard, threshold)
+    if len(models) < 3:
+        raise ValueError("OpenAI pricing table is incomplete")
+    for price in models.values():
+        price["service_tiers"] = {}
+    for name in ("Fast", "Ultrafast"):
+        section = sections.get(name + " pricing data")
+        if section:
+            for model, price in _parse_openai_table(section[1], threshold).items():
+                if model in models:
+                    models[model]["service_tiers"][name.lower()] = price
+    return models
+
+
+def _parse_openai_table(section, threshold):
     headers, models = [], {}
 
     def dollars(value):
@@ -19633,7 +19704,7 @@ def _parse_openai_prices(markdown):
         price = float(match[1].replace(",", ""))
         return price if _valid_price_number(price) else None
 
-    for line in markdown[start:end].splitlines():
+    for line in section.splitlines():
         if not line.strip().startswith("|"):
             continue
         cells = [cell.strip().strip("`") for cell in line.strip().strip("|").split("|")]
@@ -19672,8 +19743,6 @@ def _parse_openai_prices(markdown):
                 "cache_read": long_cache,
             }
         models["openai/" + model[1]] = price
-    if len(models) < 3:
-        raise ValueError("OpenAI pricing table is incomplete")
     return models
 
 

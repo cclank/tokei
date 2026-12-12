@@ -292,10 +292,10 @@ hit% = cached / input × 100
 
 ## 4. 成本估算
 
-### 定价来源(三级查找)
+### 定价来源
 
 ```
-优先级: pricing_overrides.json > pricing.json > _DEFAULT_PRICES(内置兜底)
+优先级: 用户自定义价格 > OpenAI 已核实价格 > 内置修正 > pricing.json > _DEFAULT_PRICES(内置兜底)
 ```
 
 - `pricing.json` — 从 OpenRouter API 同步(`--update-prices`),每 1M token 美元单价

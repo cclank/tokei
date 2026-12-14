@@ -3082,6 +3082,20 @@ def _merge_claude_model(models, name, usage):
             model[key] = model.get(key, 0) + value
 
 
+def _claude_local_zone():
+    # macOS 上无参数 astimezone() 会为每条历史事件重新查询系统时区。
+    # 每批只读一次完整规则（含历史夏令时），下次扫描仍能跟随系统切换。
+    # 显式 TZ 可能是 POSIX 规则，交给系统解释。
+    if os.name != "posix" or "TZ" in os.environ:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        with open("/etc/localtime", "rb") as source:
+            return ZoneInfo.from_file(source)
+    except (ImportError, OSError, ValueError, EOFError):
+        return None
+
+
 def scan_claude(bounds, cache):
     fc = cache.setdefault("claude", {})
     changed = False
@@ -3151,11 +3165,12 @@ def scan_claude(bounds, cache):
                "proj": entry.get("proj")}
         for path, entry in fc.items()
     }
+    local_zone = _claude_local_zone()
     for path, event in selected_events:
         dt = parse_ts(event.get("timestamp", ""))
         if dt is None:
             continue
-        dt = dt.astimezone()
+        dt = dt.astimezone(local_zone)
         day_key = dt.date().isoformat()
         aggregate = aggregates[path]
         if not aggregate["proj"] and event.get("cwd"):
@@ -21593,11 +21608,12 @@ def _quota_claude_events(cache=None):
     """去重后的 Claude 事件 → [(epoch, 本地日, tokens, cost)]。去重同 scan_claude。"""
     file_cache = (cache if cache is not None else _load_scan_cache()).get("claude") or {}
     events = []
+    local_zone = _claude_local_zone()
     for _path, event in _dedupe_claude_events(_claude_events_with_side(file_cache)):
         dt = parse_ts(event.get("timestamp", ""))
         if dt is None:
             continue
-        dt = dt.astimezone()
+        dt = dt.astimezone(local_zone)
         events.append((int(dt.timestamp()), dt.date().isoformat(),
                        _claude_event_total(event), _quota_cost_value(event.get("cost"))))
     return events

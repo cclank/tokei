@@ -473,6 +473,7 @@ const CONFETTI_PALETTE: RGB[] = [
   Theme.gemini,
   Theme.zcode,
   Theme.mimocode,
+  Theme.deveco,
   Theme.codebuddy,
   Theme.openclaw,
 ];

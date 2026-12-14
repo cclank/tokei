@@ -45,6 +45,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Hermes** | Token、成本、缓存命中率、模型 |
 | **ZCode** | Token（输入/输出/缓存/推理）、成本、模型 |
 | **MiMoCode** | Token（输入/输出/缓存/推理）、成本、模型 |
+| **DevEco Code** | Token（输入/输出/缓存/推理）、模型、会话、项目；内置华为通道免费，只展示消息里记录的成本 |
 | **OpenClaw** | Token、成本、任务、模型 |
 | **Pi Coding Agent CLI** | Token、成本、缓存命中率、模型、项目 |
 | **Prime Agent** | Token、成本、缓存命中率、模型、项目（含 RLM 子代理） |
@@ -238,6 +239,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Qoder CN | `~/.qoder-cn/projects/**/*.jsonl`（可用 `TOKEI_QODERCLI_CN_DIR` 覆盖） |
 | ZCode | `~/.zcode/cli/db/db.sqlite` |
 | MiMoCode | `~/Library/Application Support/mimocode/mimocode*.db` 或 `~/.local/share/mimocode/mimocode*.db` |
+| DevEco Code | `~/.local/share/deveco/deveco*.db`（Windows：`%LOCALAPPDATA%\deveco`；可用 `TOKEI_DEVECO_DATA_DIR` 或 `DEVECO_STORAGE_ROOT` 覆盖） |
 | Devin | Token：`~/.local/share/devin/cli/sessions.db`；额度：`~/Library/Application Support/{Devin,Windsurf}/User/globalStorage/state.vscdb`（桌面端启动时写入的套餐缓存，落款取自 `logs/` 目录名） |
 | MiniMax Code | Token：`~/.minimax/v2/sqlite/runtime-state.sqlite`（`local_runtime_token_usage`）；模型：同级 `observability/logs/runtime-*.log`；额度：macOS Keychain Token Plan Key + 官方 `coding_plan/remains` 接口（填 Key 后才查询） |
 
@@ -410,7 +412,7 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 
 **Features:** Real-time monitoring (30s refresh, seven menu bar styles, three density modes) · Cost estimation (317 models, OpenRouter pricing) · Dashboard (daily chart, weekly heatmap) · Time ranges (today/week/month/year) · Project-level tracking · Multi-device sync (Git-based, Mac + Linux) · Annual Wrapped · Keep awake · Sit reminder · Privacy-first (local usage logs, explicit quota controls) · [Compare with CodexBar](https://tokei.lanshuagent.com#compare)
 
-**Supported tools:** Claude Code, Codex CLI, Gemini CLI / Antigravity, Cursor, Zed, Sub2API, z.ai / GLM, Grok Build, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse Code, Command Code, QwenWork, Devin, MiniMax Code
+**Supported tools:** Claude Code, Codex CLI, Gemini CLI / Antigravity, Cursor, Zed, Sub2API, z.ai / GLM, Grok Build, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse Code, Command Code, QwenWork, Devin, MiniMax Code, DevEco Code
 
 For full documentation, visit [tokei.lanshuagent.com](https://tokei.lanshuagent.com).
 

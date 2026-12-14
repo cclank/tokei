@@ -22,6 +22,7 @@ export const Theme = {
   hermes: [0.4, 0.82, 0.6],
   zcode: [0.52, 0.8, 0.34],
   mimocode: [0.95, 0.5, 0.26],
+  deveco: [0.0, 0.49, 1.0],
   openclaw: [0.85, 0.45, 0.68],
   pi: [0.74, 0.58, 0.95],
   primeAgent: [0.96, 0.58, 0.28],

@@ -24,6 +24,7 @@ struct PanelView: View {
     @State private var hermesModelsOpen = false
     @State private var zcodeModelsOpen = false
     @State private var mimocodeModelsOpen = false
+    @State private var devecoModelsOpen = false
     @State private var piModelsOpen = false
     @State private var primeAgentModelsOpen = false
     @State private var workBuddyModelsOpen = false
@@ -88,6 +89,7 @@ struct PanelView: View {
     @AppStorage("showHermes") private var showHermes = true
     @AppStorage("showZcode") private var showZcode = true
     @AppStorage("showMimoCode") private var showMimoCode = true
+    @AppStorage("showDevEcoCode") private var showDevEcoCode = true
     @AppStorage("showOpenClaw") private var showOpenClaw = true
     @AppStorage("showPi") private var showPi = true
     @AppStorage("showPrimeAgent") private var showPrimeAgent = true
@@ -142,7 +144,7 @@ struct PanelView: View {
             doubaoWork: showDoubaoWork,
             qoder: showQoder, qoderwork: showQoderWork, qodercli: showQoderCli,
             qodercliCN: showQoderCliCN,
-            hermes: showHermes, zcode: showZcode, mimocode: showMimoCode,
+            hermes: showHermes, zcode: showZcode, mimocode: showMimoCode, deveco: showDevEcoCode,
             openclaw: showOpenClaw, pi: showPi, primeAgent: showPrimeAgent,
             workbuddy: showWorkBuddy, workbuddyAI: showWorkBuddyAI,
             codebuddy: showCodeBuddy,
@@ -156,7 +158,7 @@ struct PanelView: View {
     private var visibleCount: Int {
         [showClaude, showCodex, showGemini, showCursor, showZed, showSub2API, showZai,
          showGrok, showGrokBot, showDoubaoWork, showQoder, showQoderWork, showQoderCli, showQoderCliCN, showHermes,
-         showZcode, showMimoCode,
+         showZcode, showMimoCode, showDevEcoCode,
          showOpenClaw, showPi, showWorkBuddy, showWorkBuddyAI, showDeepSeekHarness,
          showCodeBuddy,
          showOpenCode, showQwenCode,
@@ -459,6 +461,7 @@ struct PanelView: View {
         let qclir = u.qodercli.ranges.get(sel), qclicnr = u.qodercliCN.ranges.get(sel)
         let hr = u.hermes.ranges.get(sel)
         let zr = u.zcode.ranges.get(sel), mr = u.mimocode.ranges.get(sel)
+        let der = u.deveco.ranges.get(sel)
         let lr = u.openclaw.ranges.get(sel), pr = u.pi.ranges.get(sel)
         let par = u.prime_agent.ranges.get(sel)
         let wr = u.workbuddy.ranges.get(sel), wair = u.workbuddyAI.ranges.get(sel)
@@ -560,6 +563,8 @@ struct PanelView: View {
                          tint: Theme.zcode, content: AnyView(tokenUsageBlock(title: "ZCode", zr, tint: Theme.zcode, modelsOpen: $zcodeModelsOpen, toolID: "zcode"))),
             ToolCardItem(id: "mimocode", name: "MiMoCode", visible: showMimoCode, active: mr.sessions > 0,
                          tint: Theme.mimocode, content: AnyView(tokenUsageBlock(title: "MiMoCode", mr, tint: Theme.mimocode, modelsOpen: $mimocodeModelsOpen, toolID: "mimocode"))),
+            ToolCardItem(id: "deveco", name: "DevEco Code", visible: showDevEcoCode, active: der.sessions > 0,
+                         tint: Theme.deveco, content: AnyView(tokenUsageBlock(title: "DevEco Code", der, tint: Theme.deveco, modelsOpen: $devecoModelsOpen, toolID: "deveco"))),
             ToolCardItem(id: "openclaw", name: "OpenClaw", visible: showOpenClaw,
                          active: lr.tasks > 0 || lr.in + lr.out + lr.cr + lr.cw + lr.reason > 0,
                          tint: Theme.openclaw, content: AnyView(openclawBlock(lr, modelsOpen: $openClawModelsOpen))),
@@ -3530,6 +3535,7 @@ struct PanelView: View {
                 settingsRow("Hermes", tint: Theme.hermes, isOn: $showHermes)
                 settingsRow("ZCode", tint: Theme.zcode, isOn: $showZcode)
                 settingsRow("MiMoCode", tint: Theme.mimocode, isOn: $showMimoCode)
+                settingsRow("DevEco Code", tint: Theme.deveco, isOn: $showDevEcoCode)
                 settingsRow("OpenClaw", tint: Theme.openclaw, isOn: $showOpenClaw)
                 settingsRow("Pi", tint: Theme.pi, isOn: $showPi)
                 settingsRow("Prime Agent", tint: Theme.primeAgent, isOn: $showPrimeAgent)
@@ -4796,7 +4802,7 @@ struct PanelView: View {
             let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed",
                          "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
-                         "zcode", "mimocode", "openclaw", "pi", "workbuddy", "workbuddy_ai",
+                         "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
                          "codebuddy",
                          "deepseek_harness",
                          "opencode", "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "copilot", "prime_agent",

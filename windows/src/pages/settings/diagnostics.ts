@@ -7,7 +7,7 @@ const TOOLS = [
   "claude", "codex", "gemini", "antigravity", "cursor", "zed",
   "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
   "qodercli_cn", "hermes",
-  "zcode", "mimocode", "openclaw", "pi", "workbuddy", "workbuddy_ai",
+  "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
   "codebuddy",
   "deepseek_harness",
   "opencode", "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "copilot", "prime_agent",

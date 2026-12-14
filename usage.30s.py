@@ -252,6 +252,9 @@ ZCODE_DB = os.path.abspath(os.path.expanduser(os.environ.get(
     "TOKEI_ZCODE_DB", os.path.join(HOME, ".zcode", "cli", "db", "db.sqlite"))))
 MIMOCODE_DB = os.path.abspath(os.path.expanduser(os.environ.get("TOKEI_MIMOCODE_DB", ""))) \
     if os.environ.get("TOKEI_MIMOCODE_DB") else ""
+# DevEco Code（华为鸿蒙 AI Agent，OpenCode 分支）：app 名 deveco，XDG 规则同 OpenCode。
+DEVECO_DB = os.path.abspath(os.path.expanduser(os.environ.get("TOKEI_DEVECO_DB", ""))) \
+    if os.environ.get("TOKEI_DEVECO_DB") else ""
 OPENCLAW_STATE_DIR = os.path.abspath(os.path.expanduser(
     os.environ.get("OPENCLAW_STATE_DIR", os.path.join(HOME, ".openclaw"))))
 # Devin（Cognition）。桌面端是改名后的 Windsurf 编辑器：bundle id 仍是
@@ -2137,6 +2140,10 @@ def _empty_devin():
 
 
 def _empty_mimocode():
+    return _empty_opencode()
+
+
+def _empty_deveco():
     return _empty_opencode()
 
 
@@ -16307,6 +16314,94 @@ def scan_mimocode(bounds, cache):
     return {"ranges": B}
 
 
+# ---------- DevEco Code ----------
+# 华为 DevEco Code 是 OpenCode 面向鸿蒙开发的分支，消息库沿用同一套 schema
+#（session / session_message / part），数据根目录只是把 app 名换成 deveco。
+# 默认 ~/.local/share/deveco/deveco.db；发布渠道用 deveco-<channel>.db。
+# 内置华为通道免费（官方限流 50 次/分钟），只展示消息里记录的成本，
+# 不给免费模型按价格表捏造美元成本。
+def _deveco_data_dirs():
+    override = os.environ.get("TOKEI_DEVECO_DATA_DIR")
+    if override:
+        return [os.path.abspath(os.path.expanduser(override))]
+    storage_root = os.environ.get("DEVECO_STORAGE_ROOT")
+    if storage_root:
+        return [os.path.abspath(os.path.expanduser(
+            os.path.join(storage_root, "data")))]
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        return [os.path.abspath(os.path.expanduser(os.path.join(xdg_data, "deveco")))]
+    linux = os.path.join(HOME, ".local", "share", "deveco")
+    windows = [os.path.join(LOCALAPPDATA, "deveco"), os.path.join(APPDATA, "deveco")]
+    if os.name == "nt":
+        return list(dict.fromkeys(os.path.abspath(path) for path in windows + [linux]))
+    return [os.path.abspath(linux)]
+
+
+def _deveco_db_paths():
+    # DevEco 自己也认 DEVECO_DB：绝对路径直接用，相对名字落在数据目录下。
+    for configured in (DEVECO_DB, os.environ.get("DEVECO_DB", "")):
+        if not configured:
+            continue
+        candidate = os.path.abspath(os.path.expanduser(configured))
+        if not os.path.isabs(configured):
+            candidate = os.path.join(_deveco_data_dirs()[0], configured)
+        if os.path.isfile(candidate):
+            return [os.path.realpath(candidate)]
+        return []
+    for data_dir in _deveco_data_dirs():
+        default = os.path.join(data_dir, "deveco.db")
+        if os.path.isfile(default):
+            return [os.path.realpath(default)]
+        channels = []
+        for path in glob.glob(os.path.join(data_dir, "deveco-*.db")):
+            channel = os.path.basename(path)[len("deveco-"):-len(".db")]
+            if channel and all(ch.isalnum() or ch in "._-" for ch in channel):
+                channels.append(path)
+        if channels:
+            active = max(channels, key=lambda path: os.path.getmtime(path))
+            return [os.path.realpath(active)]
+    return []
+
+
+# 解析口径与 MiMoCode 共用 _scan_opencode_database，版本号跟随同一特性等级。
+_DEVECO_SCAN_VERSION = 5
+
+
+def scan_deveco(bounds, cache):
+    ledger_touch("deveco")
+    fc = cache.setdefault("deveco", {})
+    B = _empty_token_ranges()
+    db_paths = _deveco_db_paths()
+    if not db_paths:
+        if fc:
+            fc.clear()
+            cache["_dirty"] = True
+        return {"ranges": B}
+
+    db_path = db_paths[0]
+    cache_key = "db:" + db_path
+    signature = _sqlite_signature(db_path)
+    entry = fc.get(cache_key)
+    if (not entry or entry.get("sig") != signature
+            or entry.get("version") != _DEVECO_SCAN_VERSION):
+        days, _ = _scan_opencode_database(db_path, estimate_missing_cost=False)
+        entry = {"sig": signature, "days": days, "version": _DEVECO_SCAN_VERSION}
+        fc.clear()
+        fc[cache_key] = entry
+        cache["_dirty"] = True
+
+    for day_key, day in ledger_reconcile("deveco", entry.get("days", {})).items():
+        try:
+            day_date = date.fromisoformat(day_key)
+        except ValueError:
+            continue
+        for range_key in classify_date(day_date, bounds):
+            _merge_token_day(B[range_key], day)
+            B[range_key]["sessions"].update(day.get("sessions", []))
+    return {"ranges": B}
+
+
 # ---------- Qwen Code ----------
 # 新版逐请求日志提供实时、按小时数据；旧版会话汇总用于补齐历史。
 # 两种来源按 sessionId 去重，逐请求日志覆盖同一会话的汇总快照。
@@ -18655,6 +18750,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
     dv = _safe_scan("devin", lambda: scan_devin(bounds, cache), _empty_devin, errors)
     mm = _safe_scan("minimax", lambda: scan_minimax(bounds, cache), _empty_minimax, errors)
     mc = _safe_scan("mimocode", lambda: scan_mimocode(bounds, cache), _empty_mimocode, errors)
+    dec = _safe_scan("deveco", lambda: scan_deveco(bounds, cache), _empty_deveco, errors)
     oc = _safe_scan("openclaw", lambda: scan_openclaw(bounds, cache), _empty_openclaw, errors)
     pi = _safe_scan("pi", lambda: scan_pi(bounds, cache), _empty_pi, errors)
     prime = _safe_scan("prime_agent", lambda: scan_prime_agent(bounds, cache), _empty_prime_agent, errors)
@@ -18856,6 +18952,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
     dvranges = {k: token_usage_range(dv["ranges"][k], _format_devin_models) for k in RANGE_KEYS}
     mmranges = {k: token_usage_range(mm["ranges"][k]) for k in RANGE_KEYS}
     mcranges = {k: token_usage_range(mc["ranges"][k]) for k in RANGE_KEYS}
+    decranges = {k: token_usage_range(dec["ranges"][k]) for k in RANGE_KEYS}
     wbranges = {k: token_usage_range(wb["ranges"][k]) for k in RANGE_KEYS}
     wbairanges = {k: token_usage_range(wbai["ranges"][k]) for k in RANGE_KEYS}
     cbranges = {k: token_usage_range(cb["ranges"][k]) for k in RANGE_KEYS}
@@ -18995,6 +19092,9 @@ def compute(local_only=False, *, opencode_go_quota=False):
         },
         "mimocode": {
             "ranges": mcranges,
+        },
+        "deveco": {
+            "ranges": decranges,
         },
         "openclaw": {
             "ranges": oranges,
@@ -20109,7 +20209,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
 
     _empty = lambda: {"claude": 0.0, "codex": 0.0, "codex_reserve": 0.0,
                        "gemini": 0.0, "grok": 0.0,
-                       "zcode": 0.0, "mimocode": 0.0, "devin": 0.0, "minimax": 0.0,
+                       "zcode": 0.0, "mimocode": 0.0, "deveco": 0.0, "devin": 0.0, "minimax": 0.0,
                        "pi": 0.0,
                        "workbuddy": 0.0, "workbuddy_ai": 0.0, "codebuddy": 0.0,
                        "deepseek_harness": 0.0,
@@ -20276,6 +20376,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
                 m[key] += mv.get(key, 0)
 
     for tool_key, suffix in (("zcode", "ZCode"), ("mimocode", "MiMoCode"),
+                             ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
         for dk, day_data in _iter_cached_token_days(cache.get(tool_key, {})):
             if cutoff and dk < cutoff:
@@ -20490,7 +20591,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
     # 输出结构保持完全不变(qoderwork/qoder_ide/qodercli 无成本列,只参与 token 合并)。
     _LEDGER_COST_COLUMNS = frozenset((
         "claude", "codex", "codex_reserve", "gemini", "grok", "hermes", "openclaw", "zcode",
-        "mimocode", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
+        "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
         "deepseek_harness",
         "opencode", "qwencode", "musecode", "cmdcode", "copilot"))
     for tool, tool_days in _load_ledger().get("tools", {}).items():
@@ -20545,6 +20646,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
               "hermes": round(v["hermes"], 2),
               "openclaw": round(v["openclaw"], 2),
               "zcode": round(v["zcode"], 2), "mimocode": round(v["mimocode"], 2),
+              "deveco": round(v["deveco"], 2),
               "devin": round(v["devin"], 2), "minimax": round(v["minimax"], 2),
               "pi": round(v["pi"], 2),
               "workbuddy": round(v["workbuddy"], 2),
@@ -20829,8 +20931,9 @@ def build_wrapped(period="all", refresh=True, _cache=None):
             name = f"{nice_model(model)} (OpenCode)"
             model_tok[name] = model_tok.get(name, 0) + token_total(usage)
 
-    # --- ZCode / MiMoCode / Devin / MiniMax Code ---
+    # --- ZCode / MiMoCode / DevEco Code / Devin / MiniMax Code ---
     for tool_key, suffix in (("zcode", "ZCode"), ("mimocode", "MiMoCode"),
+                             ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
         for dk, day in _iter_cached_token_days(cache.get(tool_key, {})):
             if cutoff and dk < cutoff:
@@ -22241,6 +22344,7 @@ _PROJECT_DAY_SOURCES = (
     ("hermes",   "Hermes"),
     ("opencode", "OpenCode"),
     ("mimocode", "MiMoCode"),
+    ("deveco",   "DevEco Code"),
 )
 
 # 缓存是 records 而非 days 的工具，各自的去重逻辑已在迭代器里。

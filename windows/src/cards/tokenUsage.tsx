@@ -178,6 +178,14 @@ export const mimocodeCard = tokenCard({
   visibleKey: "showMimoCode",
   tint: Theme.mimocode,
 });
+export const devecoCard = tokenCard({
+  id: "deveco",
+  key: "deveco",
+  name: "DevEco Code",
+  title: "DevEco Code",
+  visibleKey: "showDevEcoCode",
+  tint: Theme.deveco,
+});
 export const piCard = tokenCard({ id: "pi", key: "pi", name: "Pi", title: "Pi Coding Agent", visibleKey: "showPi", tint: Theme.pi });
 export const primeAgentCard = tokenCard({
   id: "prime_agent",

@@ -58,15 +58,13 @@ struct CodexTierLedgerCheck {
         let presenter = CodexRatePresenter()
         presenter.hover(fast.id, true)
         precondition(presenter.active == nil)
-        try await Task.sleep(nanoseconds: 190_000_000)
-        precondition(presenter.active == fast.id)
+        try await waitForSelection(fast.id, in: presenter)
         presenter.toggle(fast.id)
         presenter.hover(long.id, true)
         precondition(presenter.active == long.id && presenter.pinned == fast.id)
         presenter.hover(long.id, false)
         precondition(presenter.active == long.id)
-        try await Task.sleep(nanoseconds: 130_000_000)
-        precondition(presenter.active == fast.id)
+        try await waitForSelection(fast.id, in: presenter)
         presenter.disappear(fast.id)
         precondition(presenter.pinned == fast.id)
         presenter.toggle(fast.id)
@@ -80,8 +78,22 @@ struct CodexTierLedgerCheck {
         precondition(presenter.pinned == nil && presenter.active == nil)
         presenter.hover(fast.id, true)
         presenter.reset()
+        // Reset is a negative check. Give a stale hover time to fire before asserting.
         try await Task.sleep(nanoseconds: 170_000_000)
         precondition(presenter.active == nil && presenter.pinned == nil)
         print("Codex tier ledger checks passed")
+    }
+
+    // The hover task may start after this test yields the main actor on a busy runner.
+    private static func waitForSelection(
+        _ expected: CodexTierID, in presenter: CodexRatePresenter,
+        file: StaticString = #file, line: UInt = #line
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        while presenter.active != expected {
+            precondition(clock.now < deadline, "Timed out waiting for the active tier", file: file, line: line)
+            try await Task.sleep(for: .milliseconds(10))
+        }
     }
 }

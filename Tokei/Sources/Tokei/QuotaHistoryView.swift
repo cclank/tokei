@@ -30,17 +30,6 @@ private enum QuotaHistorySpan: Int, CaseIterable, Identifiable {
         case .year: return L("1年")
         }
     }
-    var axisStride: Int {
-        switch self {
-        case .hour: return 1
-        case .sixHours: return 2
-        case .day: return 6
-        case .week: return 24
-        default: return 24
-        }
-    }
-    /// 跨度超过一天时,每个刻度都写 HH:mm 会重复出现 00:00,改标日期。
-    var axisShowsDate: Bool { rawValue >= 168 }
     /// 额度% 快照只留 7 天,再长的跨度没有曲线可画,改用账本里的每日消耗。
     var showsDailyTokens: Bool { self == .month || self == .year }
     var days: Int { max(rawValue / 24, 1) }
@@ -48,6 +37,7 @@ private enum QuotaHistorySpan: Int, CaseIterable, Identifiable {
 
 private struct QuotaHistoryFrame {
     var now: Date
+    var reference: Date
     var start: Date
     var projection: QuotaHistoryProjection
     var latestRecovery: QuotaChangeEvent?
@@ -64,6 +54,28 @@ struct QuotaHistoryView: View {
     @ObservedObject private var detail = QuotaDetailRepository.shared
     @State private var tool: QuotaHistoryTool = .claude
     @State private var span: QuotaHistorySpan = .day
+    @State private var adjusted: QuotaViewport?
+
+    private var viewport: QuotaViewport {
+        adjusted ?? QuotaViewport(duration: Double(span.rawValue * 3600))
+    }
+
+    private func select(_ preset: QuotaHistorySpan) {
+        adjusted = nil
+        span = preset
+    }
+
+    private var navigation: Binding<QuotaViewport> {
+        Binding(get: { viewport }, set: { value in
+            if value.end == nil, let preset = QuotaHistorySpan.allCases.first(where: {
+                Double($0.rawValue * 3600) == value.duration
+            }) {
+                select(preset)
+            } else {
+                adjusted = value
+            }
+        })
+    }
     @State private var antigravityWindow: AntigravityHistoryWindow = .geminiWeek
     @State private var cycleTool: String?
     @State private var antigravityCycleWindow: AntigravityHistoryWindow = .geminiWeek
@@ -132,7 +144,7 @@ struct QuotaHistoryView: View {
     @ViewBuilder
     private var quotaCurveSection: some View {
         let frame = makeFrame()
-        Card(tint: tool.tint) {
+        Card(tint: tool.tint, liftsOnHover: false) {
             VStack(alignment: .leading, spacing: 12) {
                 if tool == .antigravity {
                     Picker("Antigravity", selection: $antigravityWindow) {
@@ -148,8 +160,13 @@ struct QuotaHistoryView: View {
                 if let recovery = frame.latestRecovery {
                     recoveryNotice(recovery, start: frame.start)
                 }
+                chartControls(frame)
                 if frame.projection.lineData.isEmpty {
-                    emptyState
+                    if adjusted != nil {
+                        Text(L("所选时间段没有额度记录")).frame(maxWidth: .infinity, minHeight: 210)
+                    } else {
+                        emptyState
+                    }
                 } else {
                     quotaChart(frame)
                 }
@@ -174,7 +191,7 @@ struct QuotaHistoryView: View {
             }
             Spacer(minLength: 4)
             if event.timestamp < start {
-                Button(L("查看曲线")) { span = .week }
+                Button(L("查看曲线")) { select(.week) }
                     .font(.system(size: Theme.fontSize(10), weight: .semibold))
                     .buttonStyle(.plain)
                     .foregroundStyle(tool.tint)
@@ -667,10 +684,14 @@ struct QuotaHistoryView: View {
                 .frame(width: 136)
                 .controlSize(.mini)
             }
-            Picker("", selection: $span) {
+            Picker("", selection: Binding<QuotaHistorySpan?>(
+                get: { adjusted == nil ? span : nil },
+                set: { if let preset = $0 { select(preset) } }
+            )) {
                 ForEach(QuotaHistorySpan.allCases.filter { tool != .antigravity || !$0.showsDailyTokens }) { span in
-                    Text(span.label).tag(span)
+                    Text(span.label).tag(Optional(span))
                 }
+                if adjusted != nil { Text(L("自定")).tag(QuotaHistorySpan?.none) }
             }
             .pickerStyle(.segmented)
             .frame(width: tool == .antigravity ? 148 : 216)
@@ -678,11 +699,42 @@ struct QuotaHistoryView: View {
         }
     }
 
+    private func chartControls(_ frame: QuotaHistoryFrame) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                navigation.wrappedValue = viewport.transformed(shift: -0.8, now: frame.reference)
+            } label: { Label(L("向前平移"), systemImage: "chevron.left") }
+            .disabled(frame.start <= frame.reference.addingTimeInterval(-QuotaViewport.maximum))
+            Text(Self.eventTimeFormatter.string(from: frame.start) + " – " +
+                 Self.eventTimeFormatter.string(from: frame.now))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+            Button {
+                navigation.wrappedValue = viewport.transformed(shift: 0.8, now: frame.reference)
+            } label: { Label(L("向后平移"), systemImage: "chevron.right") }
+            .disabled(viewport.end == nil)
+            Spacer()
+            Button {
+                navigation.wrappedValue = viewport.transformed(scale: 0.5, now: frame.reference)
+            } label: { Label(L("缩小"), systemImage: "minus.magnifyingglass") }
+            .disabled(viewport.duration >= QuotaViewport.maximum)
+            Button {
+                navigation.wrappedValue = viewport.transformed(scale: 2, now: frame.reference)
+            } label: { Label(L("放大"), systemImage: "plus.magnifyingglass") }
+            .disabled(viewport.duration <= QuotaViewport.minimum)
+            Button(L("重置视图")) { select(.day) }
+        }
+        .font(.system(size: Theme.fontSize(10.5)))
+        .foregroundStyle(Theme.tSecondary)
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .help(L("双指开合缩放，横滑或拖动平移，双击恢复最近 24 小时"))
+    }
+
     private func summary(_ projection: QuotaHistoryProjection) -> some View {
         HStack(spacing: 13) {
             ForEach(projection.windowNames, id: \.self) { window in
                 quotaSummary(
-                    title: summaryTitle(for: window),
+                    title: viewport.end == nil ? summaryTitle(for: window) : L("区间末 · %@", L(window)),
                     value: projection.latestValues[window],
                     tint: seriesColor(for: window)
                 )
@@ -725,7 +777,7 @@ struct QuotaHistoryView: View {
             projection: frame.projection,
             start: frame.start,
             end: frame.now,
-            span: span,
+            viewport: navigation, referenceTime: frame.reference,
             colors: Dictionary(
                 uniqueKeysWithValues: frame.projection.windowNames.map {
                     ($0, seriesColor(for: $0))
@@ -763,11 +815,11 @@ struct QuotaHistoryView: View {
             } else {
                 ForEach(Array(projection.changeEvents.prefix(8))) { event in
                     HStack(spacing: 8) {
-                        Text((span.axisShowsDate ? Self.eventTimeFormatter : Self.timeFormatter)
+                        Text((viewport.duration > 86400 || viewport.end != nil ? Self.eventTimeFormatter : Self.timeFormatter)
                             .string(from: event.timestamp))
                             .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                             .foregroundStyle(Theme.tTertiary)
-                            .frame(width: span.axisShowsDate ? 78 : 40, alignment: .leading)
+                            .frame(width: viewport.duration > 86400 || viewport.end != nil ? 78 : 40, alignment: .leading)
                         // 列宽按这个工具最长的窗口名来定：中文 42 点够用，
                         // 译文（Semaine · Fable）会折成两行，各行也要对齐。
                         ZStack(alignment: .leading) {
@@ -808,12 +860,12 @@ struct QuotaHistoryView: View {
             } else {
                 ForEach(Array(projection.activityEvents.prefix(8))) { event in
                     HStack(spacing: 8) {
-                        Text(Self.timeFormatter.string(
+                        Text(Self.eventTimeFormatter.string(
                             from: Date(timeIntervalSince1970: TimeInterval(event.timestamp))
                         ))
                             .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                             .foregroundStyle(Theme.tTertiary)
-                            .frame(width: 40, alignment: .leading)
+                            .frame(width: 86, alignment: .leading)
                         activityText(event.activity)
                         Spacer()
                     }
@@ -830,17 +882,19 @@ struct QuotaHistoryView: View {
     }
 
     private func makeFrame() -> QuotaHistoryFrame {
-        let now = Date()
-        let start = now.addingTimeInterval(TimeInterval(-span.rawValue * 60 * 60))
+        let reference = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60)
+        let range = viewport.bounds(now: reference)
+        let start = range.lowerBound
+        let now = range.upperBound
         return QuotaHistoryFrame(
-            now: now,
+            now: now, reference: reference,
             start: start,
             projection: QuotaHistoryProjection(
-                points: history.points(since: start),
+                points: history.points(since: start).filter { Double($0.timestamp) <= now.timeIntervalSince1970 },
                 tool: tool,
                 selectedWindow: tool == .antigravity ? antigravityWindow.title : nil
             ),
-            latestRecovery: QuotaHistoryProjection.latestRecovery(
+            latestRecovery: viewport.end != nil ? nil : QuotaHistoryProjection.latestRecovery(
                 from: history.points, tool: tool,
                 selectedWindow: tool == .antigravity ? antigravityWindow.title : nil
             ),
@@ -1044,10 +1098,24 @@ private struct QuotaHistoryChart: View {
     let projection: QuotaHistoryProjection
     let start: Date
     let end: Date
-    let span: QuotaHistorySpan
+    @Binding var viewport: QuotaViewport
+    let referenceTime: Date
+    @State private var pointer = QuotaPointer()
     let colors: [String: Color]
 
     @State private var hover: (sample: QuotaHoverSample, x: CGFloat)?
+
+    private var axisTicks: [Date] {
+        let seconds = end.timeIntervalSince(start)
+        let step = [900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 432000, 604800]
+            .first { Double($0) * 6 >= seconds } ?? 604800
+        let origin = Calendar.current.startOfDay(for: start)
+        let first = ceil(start.timeIntervalSince(origin) / Double(step)) * Double(step)
+        // Leave enough room for the rightmost date label instead of showing an ellipsis.
+        return stride(from: first, through: end.timeIntervalSince(origin) - seconds * 0.07, by: Double(step)).map {
+            origin.addingTimeInterval($0)
+        }
+    }
 
     var body: some View {
         let recoveryIDs = Set(projection.recoveryEvents.map(\.id))
@@ -1085,7 +1153,8 @@ private struct QuotaHistoryChart: View {
                     }
             }
         }
-        .chartXScale(domain: start ... end)
+        .transaction { $0.animation = nil }
+        .chartXScale(domain: start ... end, range: .plotDimension(padding: 0))
         .chartYScale(domain: 0 ... 100, range: .plotDimension(padding: 5))
         // 图例显示译名；颜色仍按数据里的窗口标识取，两边同一个顺序对上。
         .chartForegroundStyleScale(
@@ -1094,11 +1163,11 @@ private struct QuotaHistoryChart: View {
         )
         .chartLegend(position: .top, alignment: .trailing, spacing: 10)
         .chartXAxis {
-            AxisMarks(values: .stride(by: .hour, count: span.axisStride)) { value in
+            AxisMarks(values: axisTicks) { value in
                 AxisGridLine().foregroundStyle(Color.white.opacity(0.06))
                 AxisTick().foregroundStyle(Color.white.opacity(0.18))
                 AxisValueLabel(
-                    format: span.axisShowsDate
+                    format: viewport.duration >= 3 * 86400
                         ? .dateTime.month(.twoDigits).day(.twoDigits)
                         : .dateTime.hour().minute()
                 )
@@ -1119,6 +1188,8 @@ private struct QuotaHistoryChart: View {
             }
         }
         .frame(height: 235)
+        .onChange(of: start) { _ in hover = nil }
+        .onChange(of: projection.windowNames) { _ in hover = nil }
         .chartOverlay { proxy in
             GeometryReader { geometry in
                 let plot = geometry[proxy.plotAreaFrame]
@@ -1128,6 +1199,8 @@ private struct QuotaHistoryChart: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let location):
+                            pointer.fraction = plot.contains(location) && plot.width > 0
+                                ? (location.x - plot.minX) / plot.width : nil
                             guard plot.contains(location),
                                   let date: Date = proxy.value(atX: location.x - plot.minX),
                                   let sample = projection.nearestHoverSample(to: date),
@@ -1138,9 +1211,16 @@ private struct QuotaHistoryChart: View {
                             }
                             hover = (sample: sample, x: x + plot.minX)
                         case .ended:
+                            pointer.fraction = nil
                             hover = nil
                         }
                     }
+                if !OffscreenRender.suppressTips {
+                    QuotaInputRegion(viewport: $viewport, now: referenceTime, pointer: pointer)
+                        .frame(width: plot.width, height: plot.height)
+                        .position(x: plot.midX, y: plot.midY)
+                        .allowsHitTesting(false)
+                }
                 if let hover {
                     hoverBubble(at: hover, plot: plot)
                 }
@@ -1215,7 +1295,7 @@ private struct QuotaHistoryChart: View {
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
+        formatter.dateFormat = "MM-dd HH:mm"
         return formatter
     }()
 }

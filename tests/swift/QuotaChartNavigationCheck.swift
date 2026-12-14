@@ -1,0 +1,124 @@
+import SwiftUI
+
+// Synthetic events are dispatched within this test app and its own popover.
+private final class ProbeEvent: NSEvent {
+    var kind: NSEvent.EventType = .scrollWheel
+    weak var owner: NSWindow?
+    var pos = CGPoint.zero
+    override var window: NSWindow? { owner }
+    override var windowNumber: Int { owner!.windowNumber }
+    override var type: NSEvent.EventType { kind }
+    override var locationInWindow: NSPoint { pos }
+    var scale: CGFloat = 0.5
+    var dx: CGFloat = 88
+    var dy: CGFloat = 0
+    var clicks = 1
+    override var clickCount: Int { clicks }
+    override var magnification: CGFloat { scale }
+    override var scrollingDeltaX: CGFloat { dx }
+    override var scrollingDeltaY: CGFloat { dy }
+    override var hasPreciseScrollingDeltas: Bool { true }
+    override var phase: NSEvent.Phase { .changed }
+}
+@main struct QuotaChartNavigationCheck {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: -2000,y: -2000,width: 640,height: 400),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.alphaValue = 0
+        let now = Date()
+        var current = QuotaViewport()
+        let binding = Binding(get: { current }, set: { current = $0 })
+        let live = QuotaViewport()
+        let full = live.transformed(scale: 0.01, now: now)
+        precondition(full.duration == 7 * 86400)
+        precondition(full.transformed(shift: -1, now: now) == full)
+        precondition(live.transformed(scale: 100, now: now).duration == 3600)
+        let past = live.transformed(shift: -1, now: now)
+        precondition(past.bounds(now: now.addingTimeInterval(60)) == past.bounds(now: now))
+        precondition(past.transformed(shift: 2, now: now).end == nil)
+        let chart = Color.blue.frame(width: 500, height: 200)
+            .overlay {
+                QuotaInputRegion(viewport: binding, now: now, pointer: QuotaPointer())
+                    .allowsHitTesting(false)
+            }
+        let host = NSHostingView(rootView: ScrollView { chart; Color.gray.frame(height: 450) })
+        let anchor = NSView(frame: NSRect(x: 0,y: 0,width: 80,height: 40))
+        window.contentView = anchor
+        window.orderFrontRegardless()
+        let popover = NSPopover()
+        popover.behavior = .applicationDefined
+        popover.animates = false
+        let vc = NSViewController()
+        vc.view = host
+        popover.contentViewController = vc
+        popover.contentSize = CGSize(width: 640, height: 400)
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        host.window?.alphaValue = 0
+        host.layoutSubtreeIfNeeded()
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.12)) }
+        settle()
+        let probe = ProbeEvent()
+        guard let panel = host.window, panel !== window else { exit(3) }
+        probe.owner = panel
+        func findRegion(_ v: NSView) -> QuotaInputRegion.Region? {
+            if let r = v as? QuotaInputRegion.Region { return r }
+            for child in v.subviews { if let r = findRegion(child) { return r } }
+            return nil
+        }
+        guard let region = findRegion(host) else { exit(4) }
+        precondition(region.bounds.width < 560 && region.bounds.width > 400)
+        probe.pos = region.convert(CGPoint(x: region.bounds.midX, y: region.bounds.midY), to: nil)
+        region.pointer?.fraction = 0.25
+        defer { popover.close(); window.orderOut(nil) }
+        probe.kind = .scrollWheel
+        app.sendEvent(probe); settle()
+        let panned = current.end != nil
+        guard panned else { exit(1) }
+        probe.kind = .magnify
+        app.sendEvent(probe); settle()
+        precondition(current.duration < 86400)
+        let zoomed = current
+        let beforeZoom = now.addingTimeInterval(-86400 * 88 / region.bounds.width)
+        let zoomCenter = beforeZoom.addingTimeInterval(-86400 * 0.75)
+        precondition(abs(zoomed.bounds(now: now).lowerBound.addingTimeInterval(zoomed.duration * 0.25).timeIntervalSince(zoomCenter)) < 1)
+        probe.kind = .scrollWheel
+        probe.dy = 25
+        app.sendEvent(probe); settle()
+        precondition(current == zoomed, "scroll noise during pinch moved the chart")
+        probe.dy = 0
+        probe.kind = .magnify
+        region.pointer?.fraction = 0.8
+        probe.pos.x += 120
+        probe.scale = -0.1
+        app.sendEvent(probe); settle()
+        precondition(current.duration > zoomed.duration)
+        let newCenter = current.bounds(now: now).lowerBound.addingTimeInterval(current.duration * 0.25)
+        precondition(abs(newCenter.timeIntervalSince(zoomCenter)) < 1, "pinch changed anchor")
+        probe.pos.x -= 120
+        let fixed = current
+        probe.kind = .scrollWheel
+        probe.dy = 200
+        app.sendEvent(probe); settle()
+        precondition(current == fixed)
+        probe.dy = 0
+        let inside = probe.pos
+        probe.pos = host.convert(CGPoint(x: 320, y: host.isFlipped ? 300 : 100), to: nil)
+        app.sendEvent(probe); settle()
+        precondition(current == fixed)
+        probe.pos = inside
+        probe.kind = .leftMouseDown
+        app.sendEvent(probe)
+        probe.kind = .leftMouseDragged
+        probe.pos.x += 60
+        app.sendEvent(probe)
+        probe.kind = .leftMouseUp
+        app.sendEvent(probe); settle()
+        precondition(current.bounds(now: now).upperBound < fixed.bounds(now: now).upperBound)
+        probe.clicks = 2
+        probe.kind = .leftMouseDown
+        app.sendEvent(probe); settle()
+        precondition(current == QuotaViewport())
+        print("quota navigation checks passed")
+    }
+}

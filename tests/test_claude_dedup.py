@@ -150,11 +150,23 @@ class ClaudeIncrementalParseTests(unittest.TestCase):
             self.scan(tmp, cache)
             expected = USAGE._quota_claude_events(cache)
             original_hours = cache["claude"][str(path)]["day_hours"]
-            with mock.patch.object(USAGE, "parse_ts", side_effect=Timestamp.fromisoformat):
+            with mock.patch.object(USAGE, "parse_ts", side_effect=Timestamp.fromisoformat), \
+                 mock.patch.object(USAGE, "_claude_local_zone", wraps=USAGE._claude_local_zone) as zone:
                 self.scan(tmp, cache)
+                zone.assert_called_once_with()
+                zone.reset_mock()
                 self.assertEqual(USAGE._quota_claude_events(cache), expected)
+                zone.assert_called_once_with()
             self.assertEqual(cache["claude"][str(path)]["day_hours"], original_hours)
             self.assertEqual(Timestamp.implicit_zones, 0)
+
+    def test_truncated_localtime_file_falls_back(self):
+        import io
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ), mock.patch("builtins.open", return_value=io.BytesIO(b"TZif2")):
+            os.environ.pop("TZ", None)
+            self.assertIsNone(USAGE._claude_local_zone())
 
     def test_local_zone_respects_dst_and_system_fallback(self):
         import os

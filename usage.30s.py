@@ -3092,7 +3092,7 @@ def _claude_local_zone():
         from zoneinfo import ZoneInfo
         with open("/etc/localtime", "rb") as source:
             return ZoneInfo.from_file(source)
-    except (ImportError, OSError, ValueError, EOFError):
+    except (ImportError, OSError, ValueError, EOFError, struct.error):
         return None
 
 

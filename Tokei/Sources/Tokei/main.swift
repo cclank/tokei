@@ -582,6 +582,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            // This launch path uses the manual updater, so honor the collector's opt-out here.
+            let env = ProcessInfo.processInfo.environment
+            if ["0", "false", "off"].contains(env["TOKEI_AUTO_PRICING"]?.lowercased() ?? "") { return }
+            let configURL = pricingURL.deletingLastPathComponent().appendingPathComponent("config.json")
+            if let data = try? Data(contentsOf: configURL),
+               let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               config["auto_pricing_enabled"] as? Bool == false { return }
+
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             proc.arguments = ["python3", DataLoader.scriptPath, "--update-prices"]

@@ -90,6 +90,8 @@ private final class ProbeEvent: NSEvent {
         probe.kind = .magnify
         region.pointer?.fraction = 0.8
         probe.pos.x += 120
+        // A pause within the same gesture must not replace its initial anchor.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.55))
         probe.scale = -0.1
         app.sendEvent(probe); settle()
         precondition(current.duration > zoomed.duration)

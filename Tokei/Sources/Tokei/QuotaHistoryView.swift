@@ -157,18 +157,21 @@ struct QuotaHistoryView: View {
                     .fixedSize()
                 }
                 summary(frame.projection)
+                chartControls(frame)
+                if history.points.isEmpty {
+                    emptyState
+                } else {
+                    // Keep the input region mounted even when panning through a gap.
+                    quotaChart(frame)
+                        .overlay {
+                            if frame.projection.lineData.isEmpty {
+                                Text(L("所选时间段没有额度记录"))
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                }
                 if let recovery = frame.latestRecovery {
                     recoveryNotice(recovery, start: frame.start)
-                }
-                chartControls(frame)
-                if frame.projection.lineData.isEmpty {
-                    if adjusted != nil {
-                        Text(L("所选时间段没有额度记录")).frame(maxWidth: .infinity, minHeight: 210)
-                    } else {
-                        emptyState
-                    }
-                } else {
-                    quotaChart(frame)
                 }
             }
         }
@@ -815,11 +818,12 @@ struct QuotaHistoryView: View {
             } else {
                 ForEach(Array(projection.changeEvents.prefix(8))) { event in
                     HStack(spacing: 8) {
-                        Text((viewport.duration > 86400 || viewport.end != nil ? Self.eventTimeFormatter : Self.timeFormatter)
+                        let showDate = viewport.duration > 86400 || viewport.end != nil
+                        Text((showDate ? Self.eventTimeFormatter : Self.timeFormatter)
                             .string(from: event.timestamp))
                             .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                             .foregroundStyle(Theme.tTertiary)
-                            .frame(width: viewport.duration > 86400 || viewport.end != nil ? 78 : 40, alignment: .leading)
+                            .frame(width: showDate ? 78 : 40, alignment: .leading)
                         // 列宽按这个工具最长的窗口名来定：中文 42 点够用，
                         // 译文（Semaine · Fable）会折成两行，各行也要对齐。
                         ZStack(alignment: .leading) {
@@ -1107,8 +1111,8 @@ private struct QuotaHistoryChart: View {
 
     private var axisTicks: [Date] {
         let seconds = end.timeIntervalSince(start)
-        let step = [900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 432000, 604800]
-            .first { Double($0) * 6 >= seconds } ?? 604800
+        let step = [900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800]
+            .first { Double($0) * 6 >= seconds } ?? 172800
         let origin = Calendar.current.startOfDay(for: start)
         let first = ceil(start.timeIntervalSince(origin) / Double(step)) * Double(step)
         // Leave enough room for the rightmost date label instead of showing an ellipsis.
@@ -1189,6 +1193,7 @@ private struct QuotaHistoryChart: View {
         }
         .frame(height: 235)
         .onChange(of: start) { _ in hover = nil }
+        .onChange(of: end) { _ in hover = nil }
         .onChange(of: projection.windowNames) { _ in hover = nil }
         .chartOverlay { proxy in
             GeometryReader { geometry in

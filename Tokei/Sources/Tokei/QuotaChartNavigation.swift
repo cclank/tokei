@@ -40,7 +40,7 @@ struct QuotaInputRegion: NSViewRepresentable {
     func makeNSView(context: Context) -> Region { Region() }
     func updateNSView(_ view: Region, context: Context) {
         view.pointer = pointer
-        if view.binding?.wrappedValue != nil && view.lastRendered != viewport {
+        if view.lastRendered != viewport {
             view.cancelPending()
         }
         view.lastRendered = viewport
@@ -109,7 +109,7 @@ struct QuotaInputRegion: NSViewRepresentable {
             let time = ProcessInfo.processInfo.systemUptime
             let inside = bounds.contains(point) && visibleRect.contains(point)
             let continuing = event.type == .magnify && !event.phase.contains(.began)
-                && anchor != nil && time - lastPinch < 0.5
+                && anchor != nil && (!event.phase.isEmpty || time - lastPinch < 0.5)
             // Absorb interleaved and trailing trackpad deltas even at a plot edge.
             if inside && event.type == .scrollWheel && time - lastPinch < 0.24 { return true }
             guard inside || continuing else { return false }

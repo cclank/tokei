@@ -19615,10 +19615,12 @@ def _update_catalog_prices():
 
 def _parse_openai_prices(markdown):
     """只读取官方 Standard 表，避免混入 Batch / Fast 的折扣或倍数。"""
-    start = markdown.find("### Standard pricing data")
-    end = markdown.find("### Batch pricing data", start)
-    if start < 0 or end < 0:
+    # Tier order changes. Only accept tables before the next Markdown heading.
+    section = re.search(r"(?m)^### Standard pricing data[ \t]*\r?$", markdown)
+    boundary = re.compile(r"(?m)^#{1,6}[ \t]+").search(markdown, section.end()) if section else None
+    if not boundary:
         raise ValueError("OpenAI Standard pricing section not found")
+    start, end = section.start(), boundary.start()
     if not re.search(r"Prices per (?:1M|1,000,000) tokens", markdown[:start], re.IGNORECASE):
         raise ValueError("OpenAI pricing unit is not per million tokens")
     threshold_match = re.search(r"Short context:\s*≤\s*([\d.]+)\s*([KM]?)\s+input tokens", markdown)
@@ -19671,7 +19673,10 @@ def _parse_openai_prices(markdown):
                 "threshold": threshold, "in": dollars(values["longcontextinput"]), "out": long_out,
                 "cache_read": long_cache,
             }
-        models["openai/" + model[1]] = price
+        key = "openai/" + model[1]
+        if key in models:
+            raise ValueError("Duplicate OpenAI Standard price")
+        models[key] = price
     if len(models) < 3:
         raise ValueError("OpenAI pricing table is incomplete")
     return models

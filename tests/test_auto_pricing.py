@@ -57,6 +57,21 @@ class AutoPricingTests(unittest.TestCase):
         self.assertEqual(p["long_context"], {"threshold": 272000, "in": 2, "out": 7.5, "cache_read": .1})
         self.assertEqual(prices["openai/gpt-5.4-mini"]["out"], 4.5)
 
+    def test_standard_stops_before_other_tiers_even_when_batch_is_last(self):
+        for tier in ("Fast", "Ultrafast", "New tier"):
+            page = PAGE.replace("### Batch pricing data", f"""### {tier} pricing data
+| Model | Input | Output | Cached input |
+| --- | --- | --- | --- |
+| gpt-9.1-terra | $24 | $120 | $1.20 |
+| gpt-9.2-test | $16 | $80 | $0.80 |
+### Batch pricing data""")
+            self.assertEqual(U._parse_openai_prices(page), U._parse_openai_prices(PAGE))
+
+    def test_duplicate_standard_prices_rejected(self):
+        duplicate = next(row for row in PAGE.splitlines() if row.startswith("| gpt-5.4-mini"))
+        with self.assertRaises(ValueError):
+            U._parse_openai_prices(PAGE.replace(duplicate, duplicate + "\n" + duplicate))
+
     def test_changed_or_truncated_page_does_not_create_zero_prices(self):
         for page in ("", "<html>unavailable</html>", PAGE.replace("Standard pricing data", "renamed"),
                      PAGE.replace("Prices per 1M tokens.", "Prices per 1K tokens."),

@@ -19623,8 +19623,9 @@ def _update_catalog_prices():
 def _parse_openai_prices(markdown):
     """只读取官方 Standard 表，避免混入 Batch / Fast 的折扣或倍数。"""
     start = markdown.find("### Standard pricing data")
-    end = markdown.find("### Batch pricing data", start)
-    if start < 0 or end < 0:
+    # Standard may contain several tables. Fast and Ultrafast can appear before Batch.
+    boundary = re.compile(r"^#{1,3}[ \t]+", re.MULTILINE).search(markdown, start + 1)
+    if start < 0 or boundary is None:
         raise ValueError("OpenAI Standard pricing section not found")
     if not re.search(r"Prices per (?:1M|1,000,000) tokens", markdown[:start], re.IGNORECASE):
         raise ValueError("OpenAI pricing unit is not per million tokens")
@@ -19640,7 +19641,7 @@ def _parse_openai_prices(markdown):
         price = float(match[1].replace(",", ""))
         return price if _valid_price_number(price) else None
 
-    for line in markdown[start:end].splitlines():
+    for line in markdown[start:boundary.start()].splitlines():
         if not line.strip().startswith("|"):
             continue
         cells = [cell.strip().strip("`") for cell in line.strip().strip("|").split("|")]

@@ -857,7 +857,7 @@ def _known_id_or_raw(model: str):
 
 
 def _model_identity_id(model: str):
-    """Resolve only exact catalog identities; never guess an unknown model family."""
+    """Keep model identity independent of fallback pricing."""
     s = (model or "").strip()
     if not s or s.lower() == "<synthetic>":
         return None
@@ -873,6 +873,9 @@ def _model_identity_id(model: str):
         slug = entry.get("canonical_slug")
         if isinstance(slug, str) and _normalize(slug) == norm:
             return model_id
+    # Sync compares model_id across devices. A new GPT version can predate its price entry.
+    if norm and re.fullmatch(r"openai/gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*", norm):
+        return norm
     return s
 
 
@@ -13089,7 +13092,11 @@ def _model_merge_key(model):
     s = (model or "").strip().lower()
     if not s or s == "unknown" or s.startswith("group/"):
         return s
-    return s.rsplit("/", 1)[-1].replace(".", "-")
+    provider, _, name = s.rpartition("/")
+    if re.match(r"gpt-\d", name):
+        # 裸 GPT 名归到 OpenAI，显式指定的其他供应商各自保留。
+        return (provider or "openai") + "/" + name.replace(".", "-")
+    return name.replace(".", "-")
 
 
 def _model_merge_representatives(models):

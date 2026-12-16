@@ -19833,9 +19833,18 @@ def _parse_openai_prices(markdown):
     start, standard = sections["Standard pricing data"]
     if not re.search(r"Prices per (?:1M|1,000,000) tokens", markdown[:start], re.IGNORECASE):
         raise ValueError("OpenAI pricing unit is not per million tokens")
-    threshold_match = re.search(r"Short context:\s*≤\s*([\d.]+)\s*([KM]?)\s+input tokens", markdown)
-    threshold = (int(float(threshold_match[1]) * {"": 1, "K": 1000, "M": 1_000_000}[threshold_match[2]])
-                 if threshold_match else None)
+
+    def tokens(match):
+        return int(float(match[1]) * {"": 1, "K": 1000, "M": 1_000_000}[match[2]])
+
+    stated = re.search(r"Short context:\s*≤\s*([\d.]+)\s*([KM]?)\s+input tokens", markdown)
+    # Newer pages drop that note and label rows such as "gpt-5.5 (<272K context length)".
+    # Use a label for the whole page only when every label in the tier tables agrees.
+    tier_text = [standard] + [sections[name][1] for name in ("Fast pricing data", "Ultrafast pricing data")
+                              if name in sections]
+    labelled = {tokens(match) for text in tier_text
+                for match in re.finditer(r"\(<\s*([\d.]+)\s*([KM]?)\s+context length\)", text)}
+    threshold = tokens(stated) if stated else (next(iter(labelled)) if len(labelled) == 1 else None)
     models = _parse_openai_table(standard, threshold)
     if len(models) < 3:
         raise ValueError("OpenAI pricing table is incomplete")

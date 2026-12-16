@@ -66,6 +66,22 @@ class AutoPricingTests(unittest.TestCase):
         malformed = PAGE.replace("$0.05 | $1.25", "TBD | $1.25", 1)
         self.assertNotIn("openai/gpt-9.1-terra", U._parse_openai_prices(malformed))
 
+    def test_a_model_listed_twice_in_one_section_rejects_the_page(self):
+        # A repeated model means the layout changed, for example a Fast table that lost its
+        # heading and now sits inside Standard. Without this, the later row would win silently.
+        mini = "| gpt-5.4-mini | $0.75 | $4.50 | $0.075 |"
+        fast = "| gpt-9.1-terra | $2.00 | $10.00 | $0.10 |"
+        headless_fast = "**Fast**\n\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n" + fast
+        pages = {
+            "Standard row repeated": PAGE.replace(mini, mini + "\n" + mini),
+            "Fast table without a heading": PAGE.replace(
+                "### Batch pricing data", headless_fast + "\n\n### Batch pricing data"),
+            "Fast row repeated": PAGE.replace(fast, fast + "\n" + fast),
+        }
+        for name, page in pages.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                U._parse_openai_prices(page)
+
     def test_verified_prices_replace_copied_defaults_but_keep_manual_values(self):
         model = "openai/gpt-6.1-terra"
         official = {model: {"in": 2.0, "out": 7.0, "cache_read": .1, "cache_write": 2.5}}

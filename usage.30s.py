@@ -19851,7 +19851,7 @@ def _parse_openai_prices(markdown):
 
 
 def _parse_openai_table(section, threshold):
-    headers, models = [], {}
+    headers, models, seen = [], {}, set()
 
     def dollars(value):
         match = re.fullmatch(r"\$([\d,]+(?:\.\d+)?)", value.strip())
@@ -19872,6 +19872,11 @@ def _parse_openai_table(section, threshold):
         model = re.fullmatch(r"((?:gpt-\d|o\d)[a-z0-9.-]*)(?:\s+\([^|]+\))?", cells[0])
         if not model:
             continue
+        # A repeated model means the layout changed, e.g. another tier's table lost its
+        # heading. Reject the page so the last valid prices stay instead of the later row.
+        if model[1] in seen:
+            raise ValueError("OpenAI pricing section lists a model twice")
+        seen.add(model[1])
         values = dict(zip(headers, cells))
         long_table = "shortcontextinput" in values
         prefix = "shortcontext" if long_table else ""

@@ -5,7 +5,7 @@ Mac 和 Windows 在完整用量采集后启动独立的后台核价进程，通�
 当前来源：
 
 - OpenRouter 公开模型目录覆盖各厂商模型。
-- OpenAI 官方公开价格页：<https://developers.openai.com/api/docs/pricing>。按标题分别读取 Standard、Fast 和 Ultrafast 表，排除 Batch 和 Flex。Standard 仍是基础价。Codex 根据每次请求对应的速度设置和上下文长度选价，其他工具沿用基础价。
+- OpenAI 官方公开价格页：<https://developers.openai.com/api/docs/pricing>。按标题分别读取 Standard、Fast 和 Ultrafast 表，排除 Batch 和 Flex。Standard 仍是基础价。同一档位中若有模型重复出现，该次核价失败并保留已有价格。Codex 根据每次请求对应的速度设置和上下文长度选价，其他工具沿用基础价。
 
 旧版核价可能把 Fast 或 Ultrafast 单价保存为基础价。升级后，采集器会忽略与已知加速价完全匹配的旧版错误记录，离线时使用目录或内置价格。下次核价成功后，三个档位分别保存。速度设置来自本地 Codex 日志，核价时不会发送这些设置。
 

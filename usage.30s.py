@@ -21566,6 +21566,10 @@ def build_wrapped(period="all", refresh=True, _cache=None):
         "weekday": weekday,
         "projects": projects,
         "max_projs_day": max_projs_day,
+        # Aggregate counts only. Peers need no additional project identities or activity timestamps.
+        "project_count": len(proj_tok),
+        "project_tokens": claude_tokens,
+        "loop_streak": loop_streak,
         "night_share": night_share,
         "first_day": cutoff if cutoff else (active[0] if active else ""),
         "achievements": ach,

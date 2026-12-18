@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import date, datetime
@@ -12,6 +14,17 @@ except ImportError:
 
 
 class DashboardCacheTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
+    def test_merged_achievements_follow_device_and_period_scope(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "Tokei/Sources/Tokei"
+        self.assertIn("data.rebuildAchievements(", (source / "DashboardView.swift").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "wrapped-check"
+            subprocess.run(["swiftc", "-parse-as-library", str(source / "WrappedData.swift"),
+                            str(root / "tests/swift/WrappedDataCheck.swift"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=20)
+
     def test_store_prewarms_once_after_pending_refreshes_finish(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "Tokei" / "Sources" / "Tokei" / "main.swift").read_text()

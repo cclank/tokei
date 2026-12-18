@@ -812,6 +812,7 @@ struct DashboardView: View {
             .filter { !$0.isEmpty }
         data.first_day = firstCandidates.min() ?? data.first_day
         data.period = period.rawValue
+        data.rebuildAchievements(sources: [baseWrapped].compactMap { $0 } + peerWrapped, projectsByDay: peakProjects)
         return data
     }
 

@@ -252,6 +252,14 @@ struct CodexRange: Codable {
         cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
         sessions = try c.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
         models = try c.decodeIfPresent([TokenModelStat].self, forKey: .models) ?? []
+        // A peer without the latest catalog may still send bare GPT IDs. Normalize only
+        // Codex numeric GPT versions and leave custom provider prefixes intact.
+        for i in models.indices {
+            guard let id = models[i].modelId?.lowercased(), id.hasPrefix("gpt-"),
+                  id.range(of: #"^gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*$"#, options: .regularExpression) != nil
+            else { continue }
+            models[i].modelId = "openai/" + id
+        }
         perf = try? c.decodeIfPresent(PerfStat.self, forKey: .perf)
     }
 }

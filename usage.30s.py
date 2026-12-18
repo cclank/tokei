@@ -376,7 +376,7 @@ _DEFAULT_PRICES = {
     "anthropic/claude-opus-4.8":     {"in": 5.0,   "out": 25.0, "cache_read": 0.5,    "cache_write": 6.25},
     "anthropic/claude-sonnet-4.6":   {"in": 3.0,   "out": 15.0, "cache_read": 0.3,    "cache_write": 3.75},
     "anthropic/claude-haiku-4.5":    {"in": 1.0,   "out": 5.0,  "cache_read": 0.1,    "cache_write": 1.25},
-    "openai/gpt-5.6-sol":            {"in": 4.0,   "out": 20.0, "cache_read": 0.4,    "cache_write": 5.0},
+    "openai/gpt-5.6-sol":            {"in": 5.0,   "out": 30.0, "cache_read": 0.5,    "cache_write": 6.25},
     "openai/gpt-5.6-terra":          {"in": 2.0,   "out": 12.0, "cache_read": 0.2,    "cache_write": 2.5},
     "openai/gpt-5.6-luna":           {"in": 0.2,   "out": 1.2,  "cache_read": 0.02,   "cache_write": 0.25},
     "openai/gpt-5.5":                {"in": 5.0,   "out": 30.0, "cache_read": 0.5,    "cache_write": 0.0},
@@ -494,7 +494,7 @@ def _valid_price_number(value):
 
 
 # Per-model rates before the first refresh with separate tables.
-# https://developers.openai.com/api/docs/pricing (2026-12-12)
+# https://developers.openai.com/api/docs/pricing.md (2026-12-18)
 _CODEX_OFFLINE_TIERS = {
     "openai/" + model: {
         key: dict(zip(("in", "out", "cache_read"), rates))
@@ -560,16 +560,26 @@ _OFFICIAL_PRICING_DB = _load_official_pricing()
 # 已安装版本会保留用户自己的 pricing_overrides.json。关键官方修正也随脚本内置，
 # 这样升级后立即生效；用户仍可覆盖单价，已确认的官方别名保持固定映射。
 _BUILTIN_OVERRIDE_MODELS = {
-    # OpenAI Standard API rates, verified 2026-09-23 (Sol 6.1 09-30, Terra 6.1 10-27):
+    # OpenAI Standard API rates, verified 2026-12-18:
     # https://developers.openai.com/api/docs/pricing
     **{model: dict(_DEFAULT_PRICES[model]) for model in (
         "openai/gpt-6-astra", "openai/gpt-6-sol", "openai/gpt-6.1-sol",
-        "openai/gpt-6.1-terra", "openai/gpt-6-luna",
+        "openai/gpt-6.1-terra", "openai/gpt-6-luna", "openai/gpt-5.6-sol",
     )},
-    "openai/gpt-5.6-sol": {
-        "in": 4.0, "out": 20.0, "cache_read": 0.4, "cache_write": 5.0,
-    },
 }
+# Only the exact, previously distributed four-field default can be migrated automatically.
+def _is_bundled_rate(model, price):
+    return (price == _BUILTIN_OVERRIDE_MODELS.get(model)
+            or (model == "openai/gpt-5.6-sol"
+                and price == {"in": 4.0, "out": 20.0, "cache_read": 0.4, "cache_write": 5.0}))
+
+
+_CODEX_OFFLINE_FLAT = frozenset("openai/" + model for model in (
+    "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2", "gpt-5.2-pro", "gpt-5.1",
+    "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini",
+))
+_CODEX_OFFLINE_SHORT_FAST = {"openai/gpt-5.5", "openai/gpt-5.4"}
+
 _ANTIGRAVITY_EFFORT_ALIASES = {}
 for model_id, levels in (
     ("google/gemini-4-neon", ("low", "medium", "high", "xhigh")),
@@ -629,7 +639,7 @@ def _merge_pricing_overrides(overrides, official=None):
     if isinstance(user_models, dict):
         for model, price in user_models.items():
             # 安装时复制的内置默认值允许被新核实的官方价更新；真正的自定义值仍优先。
-            if model in official and price == _BUILTIN_OVERRIDE_MODELS.get(model):
+            if model in _BUILTIN_OVERRIDE_MODELS and _is_bundled_rate(model, price):
                 continue
             if isinstance(price, dict):
                 models[model] = {**models.get(model, {}), **price}
@@ -711,12 +721,6 @@ _BUILTIN_REPRICE_MODELS = (
         "deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp",
     }
 )
-_BUILTIN_REPRICE_MULTIPLIERS = {
-    # OpenRouter previously supplied 2/10/0.2; current OpenAI direct rates are
-    # exactly 2x for every token class, including long-context multipliers.
-    "openai/gpt-5.6-sol": 2.0,
-}
-
 # 家族关键字 → 代表性 canonical id(精确匹配失败时回退)。
 _FAMILY = [
     ("fable",    "anthropic/claude-fable-5.1"),
@@ -1455,7 +1459,9 @@ def _load_scan_cache():
             else:
                 pending.update(_BUILTIN_REPRICE_MODELS)
                 pending.update(_OFFICIAL_PRICING_DB)
-                multipliers.update(_BUILTIN_REPRICE_MULTIPLIERS)
+            # Sol's input and output rates changed by different factors. Replay the compact
+            # events instead of scaling whole days, including pending pre-upgrade migrations.
+            multipliers.pop("openai/gpt-5.6-sol", None)
             previous_aliases = c.get("_pricing_aliases")
             if isinstance(previous_aliases, dict):
                 for alias in set(previous_aliases) | set(_OV_ALIASES):
@@ -4236,7 +4242,7 @@ def _codex_rate(model, service_tier, inp=0, *, long_context=None):
     official = _OFFICIAL_PRICING_DB.get(price_id, {})
     overrides = _OVERRIDES.get("models") if isinstance(_OVERRIDES, dict) else None
     custom = overrides.get(price_id) if isinstance(overrides, dict) else None
-    manual = custom is not None and custom != _BUILTIN_OVERRIDE_MODELS.get(price_id)
+    manual = custom is not None and not _is_bundled_rate(price_id, custom)
     tiers = official.get("service_tiers", _CODEX_OFFLINE_TIERS.get(price_id, {}))
     selected = None
     if (not manual and not _codex_is_reserve_model(model)
@@ -4259,11 +4265,13 @@ def _codex_rate(model, service_tier, inp=0, *, long_context=None):
     # Published flat rates stay flat even above the context boundary.
     # When Standard has a long rate but Fast does not, show the existing
     # Standard long estimate and flag that estimate as a fallback.
-    if not manual and "service_tiers" in official and not (profile or standard_long):
+    if (not manual and not (profile or standard_long)
+            and ("service_tiers" in official or price_id in _CODEX_OFFLINE_FLAT)):
         long_context = False
     elif long_context is None:
         long_context = inp > threshold
-    if long_context and selected and not profile and "service_tiers" in official:
+    if (long_context and selected and not profile
+            and ("service_tiers" in official or price_id in _CODEX_OFFLINE_SHORT_FAST)):
         # Some models publish Fast for short prompts only.
         selected = None
         profile = standard_long

@@ -89,6 +89,23 @@ struct DoubaoWorkCheck {
         let local = try fixture(stat([a, b]))
         let remote = try fixture(stat([b, c]))
         let now = ISO8601DateFormatter().date(from: "2026-10-29T12:00:00Z")!
+        // Exercise the same full Usage fixture against a peer with pre-tier model IDs.
+        var oldPeerUsage = remote, currentUsage = local
+        oldPeerUsage.codex.ranges.today = try JSONDecoder().decode(CodexRange.self, from: Data(#"""
+        {"models":[{"name":"Sol","model_id":"gpt-6.2-sol","in":5,"cost":1},
+                   {"name":"Sol","model_id":"proxy/gpt-6.2-sol","in":9,"cost":4}]}
+        """#.utf8))
+        currentUsage.codex.ranges.today = try JSONDecoder().decode(CodexRange.self, from: Data(#"""
+        {"models":[{"name":"Sol","model_id":"openai/gpt-6.2-sol","in":7,"cost":2,"service_tiers":[
+          {"tier":"fast","long_context":false,"requests":1,"cost":2,"pin":4,"pout":20,"pcr":0.2,"fallback":false}]}]}
+        """#.utf8))
+        for (lhs, rhs) in [(oldPeerUsage, currentUsage), (currentUsage, oldPeerUsage)] {
+            let rows = SyncManager.merge(local: lhs, peers: [peer(rhs, now: now)], now: now).codex.ranges.today.models
+            let sol = rows.first { $0.modelId == "openai/gpt-6.2-sol" }
+            try expect(rows.count == 2 && sol?.in == 12 && sol?.cost == 3, "stable Codex identity and cost")
+            try expect(Set(sol?.serviceTiers?.map(\.tier) ?? []) == ["unknown", "fast"],
+                       "keep unknown legacy costs separate from premium rates")
+        }
         let epoch = Int(now.timeIntervalSince1970)
         let quotaJSON = quotaSnapshot(at: epoch)
         var withQuotaJSON = stat([a, b])

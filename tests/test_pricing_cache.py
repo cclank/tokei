@@ -471,13 +471,26 @@ class PricingCacheTests(unittest.TestCase):
         self.assertIn("anthropic/claude-haiku-5.5", loaded["_pricing_changed_models"])
         self.assertNotIn("anthropic/claude-opus-5.5", loaded["_pricing_changed_models"])
 
+    def test_codex_offline_defaults_and_installed_sol_rate_migration(self):
+        model = "openai/gpt-5.6-sol"
+        old = {"in": 4.0, "out": 20.0, "cache_read": 0.4, "cache_write": 5.0}
+        with mock.patch.object(USAGE, "_OFFICIAL_PRICING_DB", {}):
+            updated, _ = USAGE._merge_pricing_overrides({"models": {model: old}})
+            self.assertEqual(updated[model], USAGE._DEFAULT_PRICES[model])
+            custom, _ = USAGE._merge_pricing_overrides({"models": {model: dict(old, out=23.0)}})
+            self.assertEqual(custom[model]["out"], 23.0)
+            for mid in USAGE._CODEX_OFFLINE_FLAT:
+                self.assertFalse(USAGE._codex_rate(mid, "standard", 272001)[1])
+            for mid in USAGE._CODEX_OFFLINE_SHORT_FAST:
+                self.assertEqual(USAGE._codex_rate(mid, "fast", 272001)[1:3], (True, True))
+
     def test_current_official_and_snapshot_prices_resolve_exactly(self):
         self.assertEqual(USAGE._resolve_id("gpt-5.6"), "openai/gpt-5.6-sol")
         self.assertEqual(USAGE._raw_price("gpt-5.6"), {
-            "in": 4.0,
-            "out": 20.0,
-            "cache_read": 0.4,
-            "cache_write": 5.0,
+            "in": 5.0,
+            "out": 30.0,
+            "cache_read": 0.5,
+            "cache_write": 6.25,
         })
         self.assertEqual(
             USAGE._resolve_id("qwen3.8-max-0902"),

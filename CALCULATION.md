@@ -292,10 +292,10 @@ hit% = cached / input × 100
 
 ## 4. 成本估算
 
-### 定价来源(三级查找)
+### 定价来源
 
 ```
-优先级: pricing_overrides.json > pricing.json > _DEFAULT_PRICES(内置兜底)
+优先级: 用户自定义价格 > OpenAI 已核实价格 > 内置修正 > pricing.json > _DEFAULT_PRICES(内置兜底)
 ```
 
 - `pricing.json` — 从 OpenRouter API 同步(`--update-prices`),每 1M token 美元单价
@@ -380,10 +380,24 @@ cost = (input - cached)/1M × price_in
      + output/1M × price_out
 ```
 
-高上下文加价(input > 272K tokens):
-- 输入价 × 2
-- 缓存价 × 2
-- 输出价 × 1.5
+每个请求单独选价。优先使用用量记录中的 `service_tier`，否则取同一线程之前最近一次
+`thread_settings_applied` 中的 `thread_settings.service_tier`。其中 `priority` 和
+`fast` 对应 Fast，`ultrafast` 对应 Ultrafast，`default` 和 `standard` 对应 Standard。
+缺失或无法识别的速度标为「速度未知」，按基础价估算。不会用当前配置或生成速度推算历史设置。
+所选速度只用于估算 API 等价费用，服务端实际处理档位和订阅扣费可能不同。
+
+按单次请求的完整输入量（含缓存）判断长上下文，优先采用该档位的官方阈值和单价。
+没有对应的加速价时使用基础价，用户自定义价格优先。没有长上下文价格表时沿用原有估算规则，
+即输入超过 272K 时输入和缓存读单价乘以 2，输出单价乘以 1.5。Luna Reserve 单独计价。
+
+macOS 和 Windows 版展开「按模型」后，单一档位显示速度和请求数，多个档位按行列出请求数与费用。
+色条按请求数分段，斜纹表示长上下文。没有请求数的记录不参与分段。
+悬停或用键盘聚焦可查看单价，点击或按回车、空格可固定，按 Esc 关闭。
+Windows 版在当前窗口内显示价格浮层，左右空间不足时改在上方或下方显示。
+极小窗口中，如果完整价目表会遮挡当前行，浮层只显示当前档位。按 Esc 先关闭浮层，再按一次收起快捷面板。
+采集器 revision 38 会在长上下文档位附上计价阈值，旧快照缺少阈值时不显示该提示。
+Codex parser 10 会重读可用日志。只剩旧账本的用量保留原始费用，
+不补造速度或请求数。
 
 ### Gemini CLI 成本公式
 

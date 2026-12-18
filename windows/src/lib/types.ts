@@ -88,6 +88,18 @@ export interface ClaudeStat {
   qf_stale?: boolean | null;
 }
 
+export interface CodexServiceTier {
+  tier: string;
+  threshold?: number;
+  long_context: boolean;
+  fallback: boolean;
+  requests: number;
+  cost: number;
+  pin: number;
+  pout: number;
+  pcr: number;
+}
+
 export interface TokenModelStat {
   model_id?: string | null;
   name: string;
@@ -105,6 +117,7 @@ export interface TokenModelStat {
   pcr?: number;
   /** 没有公开价、按别的模型估算时参照的模型名。 */
   pref?: string | null;
+  service_tiers?: CodexServiceTier[];
 }
 
 export interface CodexRange {

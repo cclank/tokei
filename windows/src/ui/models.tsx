@@ -5,6 +5,7 @@ import * as Fmt from "../lib/fmt";
 import { data, L } from "../lib/i18n";
 import { modelPerf, type PerfModelStat, type PerfStat, type TokenModelStat } from "../lib/types";
 import { Icon } from "./Icon";
+import { CodexTierInspector, CodexTierLedger } from "./CodexTierLedger";
 import { Disclosure, HStack, Spacer } from "./kit";
 import { fill, fs, rgba, T, type RGB } from "./theme";
 
@@ -31,6 +32,7 @@ export interface ModelRow {
   /** 输入 / 输出已含缓存、推理（DeepSeek Harness 那种口径）。 */
   componentsAreSubtotals?: boolean;
   priceRef?: string | null;
+  serviceTiers?: TokenModelStat["service_tiers"];
   perf?: PerfModelStat;
   hasBreakdown: boolean;
 }
@@ -44,7 +46,9 @@ function DetailTag({ value, label, tint }: { value: string; label: string; tint:
   );
 }
 
-function TintTag({ tint, children, title, strong = false }: { tint: RGB; children: ReactNode; title?: string; strong?: boolean }) {
+function TintTag({ tint, children, title, strong = false }: {
+  tint: RGB; children: ReactNode; title?: string; strong?: boolean;
+}) {
   return (
     <span
       className="tag"
@@ -115,7 +119,9 @@ export function ModelDetailRow({ row, tint }: { row: ModelRow; tint: RGB }) {
             <span style={tagValue}>{row.hit.toFixed(0)}%</span>
           </TintTag>
         )}
-        {(row.pin > 0 || row.pout > 0) && (
+        {row.serviceTiers?.length ? (
+          <CodexTierLedger model={row} tint={tint} />
+        ) : (row.pin > 0 || row.pout > 0) && (
           <TintTag
             tint={tint}
             strong
@@ -165,7 +171,7 @@ export function ModelDisclosure({
       else next.add(id);
       return next;
     });
-  return (
+  const content = (
     <>
       <Disclosure open={open} onToggle={() => setOpen((v) => !v)} label={L("按模型 (%@)", rows.length)} tint={tint} />
       {open && (
@@ -251,6 +257,9 @@ export function ModelDisclosure({
       )}
     </>
   );
+  return rows.some(row => row.serviceTiers?.length) ? (
+    <CodexTierInspector rows={rows} open={open} expanded={expanded}>{content}</CodexTierInspector>
+  ) : content;
 }
 
 export function tokenModelHit(m: TokenModelStat): number {
@@ -290,6 +299,7 @@ export function tokenModelRows(
       tokReason: reason,
       componentsAreSubtotals: inclusiveIO,
       priceRef: m.pref,
+      serviceTiers: m.service_tiers,
       perf: modelPerf(perf, m.name),
       hasBreakdown:
         m.in + m.out + cr + cw + reason > 0 || (m.cost ?? 0) > 0 || (m.credits ?? 0) > 0 || (m.pin ?? 0) > 0 || (m.pout ?? 0) > 0,

@@ -59,6 +59,7 @@ private enum SyncManagerIntegrationCheck {
         try testPeerClaudeQuotaIsReplacedAsOneGroup()
         try testPeerClaudeQuotaTieBreakAndMultiplePeers()
         try testClaudeWebToolCountsMergeWithOldSnapshot()
+        try testCodexServiceTierMerge()
         try testForeignRebaseStopsBeforeSnapshotOrCommit()
         try testDetachedHeadStopsBeforeSnapshot()
         try testSecondTransactionCannotEnterLockedRepository()
@@ -75,7 +76,7 @@ private enum SyncManagerIntegrationCheck {
         try testSaveConfigRejectsDeviceIdentityChangeInIsolatedHome()
         try testInheritedGitDirectoryCannotRedirectSync()
         try testPeerLoaderReportsBadFilesIndependently()
-        print("SyncManager integration checks passed: 22")
+        print("SyncManager integration checks passed: 23")
     }
 
     private static func testQwenWorkAbsoluteQuotaDecoding() throws {
@@ -294,6 +295,27 @@ private enum SyncManagerIntegrationCheck {
                                        now: quotaNow).claude.ranges.today.models
         try expect(merged.count == 1 && merged.first?.web_searches == 6 && merged.first?.web_fetches == 1,
                    "merge should retain both tool counts in a single model row")
+    }
+
+    private static func testCodexServiceTierMerge() throws {
+        let old = #"{"name":"GPT-6.3 Astra","in":100000,"cost":0.8,"pin":8,"pout":40}"#
+        let fast = #"{"name":"GPT-6.3 Astra","in":100000,"cost":1.6,"pin":16,"pout":80,"service_tiers":[{"tier":"fast","requests":1,"cost":1.6,"pin":16,"pout":80,"pcr":0.8,"long_context":false,"fallback":false}]}"#
+        func sample(_ json: String) throws -> Usage {
+            var value = try usage { _ in }
+            let model = try JSONDecoder().decode(TokenModelStat.self, from: Data(json.utf8))
+            value.codex.ranges.today = CodexRange(in: model.in, cost: model.cost, models: [model])
+            return value
+        }
+        let first = try sample(fast)
+        let merged = SyncManager.merge(local: first,
+            peers: [peer("fast", try sample(fast)), peer("old", try sample(old))], now: quotaNow)
+        let row = merged.codex.ranges.today.models.first
+        try expect(row?.serviceTiers?.count == 2 && row?.pin == 0 && row?.cost == 4,
+                   "mixed Codex snapshots must retain costs without claiming a single rate")
+        try expect(row?.serviceTiers?.first(where: { $0.tier == "fast" })?.requests == 2,
+                   "identical Fast rates did not merge")
+        try expect(row?.serviceTiers?.first(where: { $0.tier == "unknown" })?.cost == 0.8,
+                   "pre-tier peer usage was attributed to a known tier")
     }
 
     private static func peer(_ id: String, _ usage: Usage) -> PeerDevice {

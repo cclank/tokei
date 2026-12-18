@@ -851,6 +851,29 @@ final class SyncManager {
         dst.sort { $0.cost > $1.cost }
     }
 
+    private static func mergeServiceTiers(_ dst: inout TokenModelStat, _ src: TokenModelStat) {
+        // Old peers report only a total. Do not infer speed from their unit prices.
+        func tiers(_ row: TokenModelStat) -> [CodexServiceTier] {
+            row.serviceTiers ?? [CodexServiceTier(tier: "unknown", long_context: false,
+                fallback: true, requests: 0, cost: row.cost, pin: 0, pout: 0, pcr: 0)]
+        }
+        var merged = tiers(dst)
+        for tier in tiers(src) {
+            if let i = merged.firstIndex(where: { $0.sameRate(as: tier) }) {
+                merged[i].requests += tier.requests
+                merged[i].cost += tier.cost
+            } else {
+                merged.append(tier)
+            }
+        }
+        dst.serviceTiers = merged
+        if merged.count > 1 {
+            dst.pin = 0
+            dst.pout = 0
+            dst.pcr = 0
+        }
+    }
+
     private static func mergeTokenModels(_ dst: inout [TokenModelStat], _ src: [TokenModelStat]) {
         for m in src {
             let index: Int?
@@ -860,6 +883,9 @@ final class SyncManager {
                 index = dst.firstIndex { $0.modelId == nil && $0.name == m.name }
             }
             if let idx = index {
+                if dst[idx].serviceTiers != nil || m.serviceTiers != nil {
+                    mergeServiceTiers(&dst[idx], m)
+                }
                 dst[idx].in += m.in
                 dst[idx].out += m.out
                 dst[idx].cr += m.cr
@@ -869,7 +895,7 @@ final class SyncManager {
                 dst[idx].credits += m.credits
                 dst[idx].cost_cny = (dst[idx].cost_cny ?? 0) + (m.cost_cny ?? 0)
                 // 本机这条没带单价（旧版采集器）而对端带了，就用对端的，免得合并后单价消失
-                if dst[idx].pin == 0 && dst[idx].pout == 0 && (m.pin > 0 || m.pout > 0) {
+                if dst[idx].serviceTiers == nil && dst[idx].pin == 0 && dst[idx].pout == 0 && (m.pin > 0 || m.pout > 0) {
                     dst[idx].pin = m.pin
                     dst[idx].pout = m.pout
                     dst[idx].pcr = m.pcr

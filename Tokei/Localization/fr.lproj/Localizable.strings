@@ -370,6 +370,18 @@
 "正在开始记录额度轨迹" = "Début de l'enregistrement de l'historique des quotas";
 "正在检查" = "Vérification en cours";
 "每天用了多少额度" = "Quota utilisé par jour";
+"速度未知" = "Vitesse inconnue";
+"长上下文" = "Contexte long";
+"旧记录未保存速度" = "Vitesse absente des anciens relevés.";
+"按基础单价估算" = "Estimation au tarif de base.";
+"根据记录的速度设置估算" = "Estimation selon la vitesse enregistrée.";
+"每百万 token 的美元单价" = "USD par million de tokens";
+"缓存输入" = "Cache";
+"%@ / %@ 个请求（%@%%）· 占成本的 %@%%" = "%@ requêtes sur %@ (%@ %%) · %@ %% du coût";
+"占成本的 %@%%" = "%@ %% du coût";
+"%@ 个请求 · %@" = "%@ requêtes · %@";
+"长上下文适用于输入超过 %@ 个 token 的请求。" = "Contexte long au-delà de %@ tokens en entrée.";
+"请求数 %@" = "%@ req.";
 "每百万 token 的输入 / 输出单价，读 = 缓存读" = "Prix entrée / sortie par million de tokens ; cache = lecture du cache";
 "沉睡" = "En veille";
 "没有公开价格，按 %@ 的单价估算" = "Pas de prix public ; estimé au tarif de %@";

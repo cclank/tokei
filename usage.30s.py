@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=36
+# TOKEI_COLLECTOR_REVISION=38
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -41,6 +41,7 @@
 #                 inputTokens 含 cached,与 Codex 同口径)
 
 import calendar
+from bisect import bisect_right
 import os
 import sys
 import glob
@@ -380,6 +381,9 @@ _DEFAULT_PRICES = {
     "openai/gpt-5.6-luna":           {"in": 0.2,   "out": 1.2,  "cache_read": 0.02,   "cache_write": 0.25},
     "openai/gpt-5.5":                {"in": 5.0,   "out": 30.0, "cache_read": 0.5,    "cache_write": 0.0},
     "openai/gpt-6-astra":            {"in": 10.0,  "out": 50.0, "cache_read": 1.0,    "cache_write": 12.5},
+    "openai/gpt-6.2-astra":          {"in": 8.0,   "out": 40.0, "cache_read": 0.4,    "cache_write": 10.0},
+    "openai/gpt-6.3-astra":          {"in": 8.0,   "out": 40.0, "cache_read": 0.4,    "cache_write": 10.0},
+    "openai/gpt-6.2-sol":            {"in": 2.0,   "out": 10.0, "cache_read": 0.1,    "cache_write": 2.5},
     "openai/gpt-6-sol":              {"in": 2.0,   "out": 10.0, "cache_read": 0.2,    "cache_write": 2.5},
     "openai/gpt-6.1-sol":            {"in": 2.0,   "out": 10.0, "cache_read": 0.1,    "cache_write": 2.5},
     "openai/gpt-6.1-terra":          {"in": 1.0,   "out": 5.0,  "cache_read": 0.05,   "cache_write": 1.25},
@@ -489,17 +493,66 @@ def _valid_price_number(value):
             and math.isfinite(value) and 0 <= value < 1_000_000)
 
 
+# Per-model rates before the first refresh with separate tables.
+# https://developers.openai.com/api/docs/pricing (2026-12-12)
+_CODEX_OFFLINE_TIERS = {
+    "openai/" + model: {
+        key: dict(zip(("in", "out", "cache_read"), rates))
+        for key, rates in (("fast", fast), ("ultrafast", ultra)) if rates
+    } for model, fast, ultra in (
+        ("gpt-6.3-astra", (16, 80, .8), None),
+        ("gpt-6.2-astra", (16, 80, .8), (24, 120, 1.2)),
+        ("gpt-6.2-sol", (4, 20, .2), (6, 30, .3)),
+        ("gpt-6.1-terra", (2, 10, .1), None),
+        ("gpt-6.1-sol", (4, 20, .2), (12, 60, .6)),
+        ("gpt-6-astra", (20, 100, 2), (60, 300, 6)),
+        ("gpt-6-sol", (4, 20, .4), None),
+        ("gpt-6-luna", (.2, 1, .02), None),
+        ("gpt-5.6-sol", (10, 60, 1), None),
+        ("gpt-5.6-terra", (4, 24, .4), None),
+        ("gpt-5.6-luna", (.4, 2.4, .04), None),
+        ("gpt-5.5", (12.5, 75, 1.25), None),
+        ("gpt-5.4", (5, 30, .5), None),
+        ("gpt-5.4-mini", (1.5, 9, .15), None),
+        ("gpt-5.2", (3.5, 28, .35), None),
+        ("gpt-5.1", (2.5, 20, .25), None),
+        ("gpt-4.1", (3.5, 14, .875), None),
+        ("gpt-4.1-mini", (.7, 2.8, .175), None),
+        ("gpt-4o", (4.25, 17, 2.125), None),
+        ("gpt-4o-mini", (.25, 1, .125), None),
+    )
+}
+
+
+def _valid_codex_rate(price):
+    return (isinstance(price, dict)
+            and all(_valid_price_number(price.get(k)) for k in ("in", "out", "cache_read"))
+            and price["in"] > 0 and price["out"] > 0)
+
+
 def _load_official_pricing():
     payload = _load_json(OFFICIAL_PRICING_FILE, {})
     models = payload.get("models", {}) if isinstance(payload, dict) else {}
     if not isinstance(models, dict):
         return {}
-    return {model: price for model, price in models.items()
-            if isinstance(model, str) and model.startswith("openai/")
-            and isinstance(price, dict) and price.get("source") == _OPENAI_PRICING_URL
-            and all(_valid_price_number(price.get(k)) for k in ("in", "out", "cache_read"))
-            and ("cache_write" not in price or _valid_price_number(price["cache_write"]))
-            and price["in"] > 0 and price["out"] > 0}
+    result = {}
+    for model, price in models.items():
+        if (not isinstance(model, str) or not model.startswith("openai/")
+                or not _valid_codex_rate(price) or price.get("source") != _OPENAI_PRICING_URL
+                or not _valid_price_number(price.get("cache_write", 0))):
+            continue
+        # The previous importer could store a Fast/Ultrafast row as Standard.
+        # Discard only known bad matches, keeping unrelated offline prices intact.
+        if "service_tiers" not in price and any(
+                all(price[k] == v for k, v in rate.items())
+                for rate in _CODEX_OFFLINE_TIERS.get(model, {}).values()):
+            continue
+        if "service_tiers" in price:
+            tiers = price["service_tiers"]
+            price["service_tiers"] = {k: tiers[k] for k in ("fast", "ultrafast")
+                                      if isinstance(tiers, dict) and _valid_codex_rate(tiers.get(k))}
+        result[model] = price
+    return result
 
 
 _OFFICIAL_PRICING_DB = _load_official_pricing()
@@ -624,6 +677,9 @@ def _effective_pricing_map(catalog=None, overrides=None, official=None):
         profile = official.get(model, {}).get("long_context")
         if profile:
             result[model]["long_context"] = profile
+        tiers = official.get(model, {}).get("service_tiers", _CODEX_OFFLINE_TIERS.get(model))
+        if tiers:
+            result[model]["service_tiers"] = tiers
     return result
 
 
@@ -1133,7 +1189,7 @@ _SCAN_CACHE_FILE = _DEFAULT_SCAN_CACHE_FILE
 _SCAN_CACHE_VERSION = 21
 _SCAN_CACHE_MIGRATABLE_VERSION = 19
 _CODEX_EVENT_CACHE_SUFFIX = ".codex-events"
-_CODEX_PARSER_VERSION = 9
+_CODEX_PARSER_VERSION = 10
 _CODEX_ACCOUNTING_VERSION = 7
 
 
@@ -1811,7 +1867,12 @@ def _ledger_merge_sources(kept, current, tool=None):
         legacy["cost_cny"] = 0.0
         legacy["models"] = {}
     if tool == "codex" and "legacy" in sources:
-        sources["legacy"] = _codex_legacy_day(sources["legacy"])
+        # Old aggregate days have no source IDs. A cheaper corrected rate must
+        # not leave the old price difference behind after all tokens are covered.
+        if current and _ledger_token_sum(sources["legacy"], tool) == 0:
+            del sources["legacy"]
+        else:
+            sources["legacy"] = _codex_legacy_day(sources["legacy"])
     result = {}
     for snapshot in sources.values():
         result = _ledger_values(result, snapshot)
@@ -4153,27 +4214,107 @@ def _codex_price_model(model):
     return model if _has_known_price(model) else "openai/gpt-5.5"
 
 
-def _codex_estimated_cost(model, inp, cached, out):
+_CODEX_SERVICE_TIERS = {"default": "standard", "standard": "standard", "priority": "fast",
+                        "fast": "fast", "ultrafast": "ultrafast"}
+
+
+def _codex_service_tier(value):
+    # "priority" is the original wire name for Fast. An omitted tier is not
+    # evidence of a Standard request, especially in older or forked rollouts.
+    if isinstance(value, str):
+        return _CODEX_SERVICE_TIERS.get(value.strip().lower(), "unknown")
+    return "unknown"
+
+
+def _codex_rate(model, service_tier, inp=0, *, long_context=None):
+    """Resolve the same per-request rates for the cost and the expanded model row."""
     priced_model = _codex_price_model(model)
-    base = _raw_price(priced_model)
     price_id = _pricing_id(priced_model)
-    profile = _OFFICIAL_PRICING_DB.get(price_id, {}).get("long_context")
-    overrides = _OVERRIDES if isinstance(_OVERRIDES, dict) else {}
-    custom_models = overrides.get("models")
-    custom = custom_models.get(price_id) if isinstance(custom_models, dict) else None
-    if (isinstance(profile, dict)
-            and (custom is None or custom == _BUILTIN_OVERRIDE_MODELS.get(price_id))
-            and isinstance(profile.get("threshold"), int) and 0 < profile["threshold"] <= 10_000_000
-            and all(_valid_price_number(profile.get(k)) for k in ("in", "out", "cache_read"))):
-        tier = profile if inp > profile["threshold"] else base
-        return ((inp - cached) * tier["in"] + cached * tier["cache_read"]
-                + out * tier["out"]) / 1e6
-    high_context = inp > 272_000
-    input_price = base["in"] * (2 if high_context else 1)
-    output_price = base["out"] * (1.5 if high_context else 1)
-    cache_price = base["cache_read"] * (2 if high_context else 1)
-    return ((inp - cached) / 1e6 * input_price + cached / 1e6 * cache_price
-            + out / 1e6 * output_price)
+    official = _OFFICIAL_PRICING_DB.get(price_id, {})
+    overrides = _OVERRIDES.get("models") if isinstance(_OVERRIDES, dict) else None
+    custom = overrides.get(price_id) if isinstance(overrides, dict) else None
+    manual = custom is not None and custom != _BUILTIN_OVERRIDE_MODELS.get(price_id)
+    tiers = official.get("service_tiers", _CODEX_OFFLINE_TIERS.get(price_id, {}))
+    selected = None
+    if (not manual and not _codex_is_reserve_model(model)
+            and service_tier in ("fast", "ultrafast") and isinstance(tiers, dict)
+            and _normalize(model) == price_id):
+        selected = tiers.get(service_tier)
+        if not _valid_codex_rate(selected):
+            selected = None
+
+    def long_rate(rate):
+        profile = rate.get("long_context")
+        if (_valid_codex_rate(profile) and type(profile.get("threshold")) is int
+                and 0 < profile["threshold"] <= 10_000_000):
+            return profile
+        return None
+
+    standard_long = None if manual else long_rate(official)
+    profile = long_rate(selected) if selected else standard_long
+    threshold = (profile or standard_long or {}).get("threshold", 272_000)
+    if long_context is None:
+        long_context = inp > threshold
+    if long_context and selected and not profile and "service_tiers" in official:
+        # Some models publish Fast for short prompts only.
+        selected = None
+        profile = standard_long
+    base = selected or _raw_price(priced_model)
+    if long_context:
+        base = profile or {"in": base["in"] * 2, "out": base["out"] * 1.5,
+                           "cache_read": base["cache_read"] * 2}
+    # The UI distinguishes an estimated base rate from a published premium rate.
+    fallback = service_tier in ("fast", "ultrafast") and selected is None
+    return base, long_context, fallback, threshold
+
+
+def _codex_token_cost(price, inp, cached, out):
+    return ((inp - cached) * price["in"] + cached * price["cache_read"]
+            + out * price["out"]) / 1e6
+
+
+def _codex_estimated_cost(model, inp, cached, out, service_tier=None):
+    price, _, _, _ = _codex_rate(model, _codex_service_tier(service_tier), inp)
+    return _codex_token_cost(price, inp, cached, out)
+
+
+def _format_codex_models(bucket):
+    """One model row, with each distinct speed/context and its own unit prices."""
+    models = bucket.get("models", {})
+    rows = _format_token_models(models, price_model=_codex_price_model)
+    representatives = _model_merge_representatives(models)
+    grouped = {}
+    for model, stats in bucket.get("tier_usage", {}).items():
+        mid = _model_identity_id(representatives.get(model, model))
+        grouped[mid] = _ledger_values(grouped.get(mid, {}), stats)
+    for row in rows:
+        mid = row["model_id"]
+        if _codex_is_reserve_model(mid):
+            continue
+        tiers = []
+        tokens = 0
+        for key, stats in sorted(grouped.get(mid, {}).items()):
+            if not stats.get("requests"):
+                continue
+            speed, _, context = key.partition(":")
+            price, high, fallback, threshold = _codex_rate(mid, speed, long_context=context == "long")
+            tokens += stats["tokens"]
+            tiers.append({"tier": speed, "long_context": high, "fallback": fallback,
+                          "requests": stats["requests"], "cost": stats["cost"],
+                          "pin": price["in"], "pout": price["out"], "pcr": price["cache_read"]})
+            if high:
+                tiers[-1]["threshold"] = threshold
+        # Pre-tier ledger entries may outlive their source. Keep their cost,
+        # without attributing historical tokens to the other requests' speed.
+        if tokens < row["in"] + row["cr"] + row["out"]:
+            tiers.append({"tier": "unknown", "requests": 0, "long_context": False,
+                          "cost": max(0, row["cost"] - sum(t["cost"] for t in tiers)),
+                          "fallback": True, "pin": 0, "pout": 0, "pcr": 0})
+        if tiers:
+            row["service_tiers"] = tiers
+            for field in ("pin", "pout", "pcr"):
+                row[field] = tiers[0][field] if len(tiers) == 1 else 0
+    return rows
 
 
 def _scale_codex_cached_days(entry, changed_models, multipliers):
@@ -4190,6 +4331,9 @@ def _scale_codex_cached_days(entry, changed_models, multipliers):
 
     targets = []
     for day in days:
+        if day.get("tier_usage"):
+            # Individual service tiers can change independently.
+            return None
         models = day.get("models")
         if not isinstance(models, dict):
             continue
@@ -4264,7 +4408,9 @@ def _codex_add_event(days, event):
     dk = event[1]
     li, lc, lo, lr, _ = event[6:11]
     model = event[11] if len(event) > 11 else None
-    cost = _codex_estimated_cost(model, li, lc, lo)
+    speed = _codex_service_tier(event[15] if len(event) > 15 else None)
+    price, high, _, _ = _codex_rate(model, speed, li)
+    cost = _codex_token_cost(price, li, lc, lo)
     day = days.setdefault(dk, _codex_day())
     day["in"] += li
     day["cached"] += lc
@@ -4272,6 +4418,13 @@ def _codex_add_event(days, event):
     day["reason"] += lr
     day["cost"] += cost
     _add_model_usage(day["models"], model, max(li - lc, 0), lo, lc, 0, lr, cost)
+    if model and not _codex_is_reserve_model(model):
+        key = speed + (":long" if high else "")
+        tiers = day.setdefault("tier_usage", {}).setdefault(model, {})
+        stats = tiers.setdefault(key, {"requests": 0, "tokens": 0, "cost": 0.0})
+        stats["requests"] += 1
+        stats["tokens"] += li + lo
+        stats["cost"] += cost
     if len(event) > 13 and event[13]:
         _perf_add(day.setdefault("perf", {}), model, lo, event[13],
                   event[14] if len(event) > 14 else None)
@@ -4319,6 +4472,8 @@ def _codex_split_day(day):
         target["cost"] += cost
         _add_model_usage(target["models"], model, li, lo, lc,
                          usage.get("cw", 0), lr, cost)
+        if model in day.get("tier_usage", {}):
+            target.setdefault("tier_usage", {})[model] = day["tier_usage"][model]
         allocated = model_hours.get(model)
         if isinstance(allocated, list):
             for hour, amount in enumerate(allocated[:24]):
@@ -4467,6 +4622,18 @@ def _codex_backfill_reserve_mirror(file_path, events, entry, mirror):
     return False
 
 
+def _codex_set_event_tier(event, speed):
+    if len(event) < 12 or not speed or _codex_is_reserve_model(event[11]):
+        return False
+    while len(event) <= 15:
+        event.append(None)
+    if event[15] == speed:
+        return False
+    event[15] = speed
+    event[10] = _codex_estimated_cost(event[11], *event[6:9], speed)
+    return True
+
+
 def _codex_link_segment_mirrors(file_cache):
     """Give dual-written events one response ID across resumed thread segments."""
     groups = {}
@@ -4478,6 +4645,11 @@ def _codex_link_segment_mirrors(file_cache):
     for paths in groups.values():
         if len(paths) < 2:
             continue
+        # A resumed page can start with usage before it records any settings.
+        # Only fill that gap from preceding snapshots belonging to the same thread.
+        timeline = sorted((ts, speed) for path in paths
+                          for ts, speed in file_cache[path].get("tier_changes", []))
+        times = [ts for ts, _ in timeline]
         loaded = {}
         identified = {}
         try:
@@ -4485,6 +4657,11 @@ def _codex_link_segment_mirrors(file_cache):
                 events = list(_iter_codex_cached_events(path))
                 loaded[path] = events
                 for event in events:
+                    if times and len(event) > 15 and event[15] is None:
+                        stamp = parse_ts(event[0])
+                        index = bisect_right(times, stamp.timestamp()) if stamp else 0
+                        if index and _codex_set_event_tier(event, timeline[index - 1][1]):
+                            changed_paths.add(path)
                     key = _codex_event_key(event)
                     response_id = event[12] if len(event) > 12 else None
                     if key is not None and response_id:
@@ -4504,6 +4681,8 @@ def _codex_link_segment_mirrors(file_cache):
                     event.append(None)
                 event[12] = matched_id
                 changed_paths.add(path)
+                if len(response_event) > 15 and response_event[15]:
+                    _codex_set_event_tier(event, response_event[15])
                 if (_codex_is_reserve_model(event[11])
                         or _codex_is_reserve_model(response_event[11])):
                     if _codex_reclassify_reserve_event(event):
@@ -4628,7 +4807,7 @@ def _codex_deduped_days(file_cache):
 _CODEX_MODEL_RECORD_TYPES = {"turn_context", "session_meta"}
 _CODEX_USAGE_RECORD_MARKERS = (
     b'"token_count"', b'"token_usage_record"', b'"task_started"',
-    b'"turn_context"', b'"session_meta"',
+    b'"turn_context"', b'"session_meta"', b'"thread_settings_applied"',
 )
 
 
@@ -4866,7 +5045,7 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                 end = len(chunk) if newline < 0 else newline
                 piece = memoryview(chunk)[start:end]
 
-                if kind == "token":
+                if kind in ("token", "settings"):
                     candidate.extend(piece)
                 elif kind == "item":
                     item_tail = (item_tail + bytes(piece))[-200:]
@@ -4919,10 +5098,11 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                     else:
                         timestamp = root_type = payload_type = model = None
                     if timestamp and (root_type == "token_usage_record" or
-                            (root_type == "event_msg" and payload_type in ("token_count", "task_started"))):
+                            (root_type == "event_msg" and payload_type in (
+                                "token_count", "task_started", "thread_settings_applied"))):
                         candidate = prefix
                         prefix = bytearray()
-                        kind = "token"
+                        kind = "settings" if payload_type == "thread_settings_applied" else "token"
                         if take < len(piece):
                             candidate.extend(piece[take:])
                     elif timestamp and root_type in _CODEX_MODEL_RECORD_TYPES:
@@ -4950,7 +5130,7 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                     break
 
                 if candidate is not None:
-                    yield "token", bytes(candidate)
+                    yield kind, bytes(candidate)
                 if kind == "item" and item_tail:
                     started = _CODEX_ITEM_STARTED.search(item_tail)
                     if started:
@@ -4962,7 +5142,7 @@ def _iter_codex_usage_records(path, chunk_size=64 * 1024, header_limit=1024,
                 start = newline + 1
 
     if candidate is not None:
-        yield "token", bytes(candidate)
+        yield kind, bytes(candidate)
 
 
 def _codex_complete_offset(path, size, chunk_size=64 * 1024):
@@ -5272,6 +5452,8 @@ def scan_codex(bounds, cache, local_only=False):
                 file_last_total = None
                 prev_total_key = None
                 file_model = None
+                file_tier = None
+                tier_changes = []
                 response_ids = set()
                 pending_responses = []
                 last_legacy_snapshot = None
@@ -5292,6 +5474,8 @@ def scan_codex(bounds, cache, local_only=False):
                 previous = entry.get("prev_total_key")
                 prev_total_key = tuple(previous) if isinstance(previous, (list, tuple)) else None
                 file_model = entry.get("active_model")
+                file_tier = entry.get("active_tier")
+                tier_changes = list(entry.get("tier_changes") or [])
                 response_ids = set(entry.get("response_ids") or [])
                 pending_responses = list(entry.get("pending_responses") or [])
                 last_legacy_snapshot = entry.get("last_legacy_snapshot")
@@ -5325,6 +5509,21 @@ def scan_codex(bounds, cache, local_only=False):
                     if not ts:
                         continue
                     payload = o.get("payload") or {}
+                    if record_kind == "settings":
+                        owner = payload.get("thread_id")
+                        # Forks can replay parent settings. The session_id field in
+                        # their metadata may be the parent's, so use the owning id.
+                        if (owner and session_id and owner != session_id) or (not owner and forked_from_id):
+                            continue
+                        settings = payload.get("thread_settings")
+                        if isinstance(settings, dict):
+                            speed = _codex_service_tier(settings.get("service_tier"))
+                            if speed != file_tier:
+                                tier_changes.append([ts.timestamp(), speed])
+                                file_tier = speed
+                            if not file_model and isinstance(settings.get("model"), str):
+                                file_model = settings["model"]
+                        continue
                     if payload.get("type") == "task_started":
                         pending_responses = []
                         last_legacy_snapshot = None
@@ -5332,6 +5531,8 @@ def scan_codex(bounds, cache, local_only=False):
                         perf_first = None
                         continue
                     is_response = o.get("type") == "token_usage_record"
+                    speed = (_codex_service_tier(payload["service_tier"])
+                             if "service_tier" in payload else file_tier)
                     response_id = None
                     if is_response:
                         usage = payload.get("usage") or {}
@@ -5359,6 +5560,8 @@ def scan_codex(bounds, cache, local_only=False):
                             if (response_id and prior_events
                                     and list(prior_events[-1][2:10]) == snapshot_key):
                                 prior_events[-1][12] = response_id
+                                if "service_tier" in payload:
+                                    _codex_set_event_tier(prior_events[-1], speed)
                                 if prior_events is not events:
                                     entry["event_cache_size"] = _codex_write_event_cache(f, prior_events)
                                     dedupe_paths.add(f)
@@ -5419,11 +5622,13 @@ def scan_codex(bounds, cache, local_only=False):
                         lr = last.get("reasoning_output_tokens", 0) or 0
                         # 无模型字段(老版本 CLI 日志/截断会话)标为 unknown,不冒充 gpt-5.5;
                         # 计费仍按 gpt-5.5 保守估算(下行 price_model 兜底)
-                        model = _model_identity_id(file_model) or "unknown"
+                        response_model = payload.get("model") if is_response else None
+                        model = _model_identity_id(response_model if isinstance(response_model, str)
+                                                   and response_model else file_model) or "unknown"
                         # 同一文件可先走主额度后切 Reserve:事件级额度优先于文件级模型。
                         if _codex_is_reserve_limits(rl):
                             model = _CODEX_RESERVE_MODEL
-                        cost = _codex_estimated_cost(model, li, lc, lo)
+                        cost = _codex_estimated_cost(model, li, lc, lo, speed)
                         totals = total_key if total_key is not None else (None, None, None, None)
                         # 这个请求的计时：有首字时间就算纯生成（并给出首字延迟），否则算端到端
                         end_ms = ts.timestamp() * 1000
@@ -5435,10 +5640,10 @@ def scan_codex(bounds, cache, local_only=False):
                         elif perf_trigger is not None and end_ms > perf_trigger:
                             gen = round((end_ms - perf_trigger) / 1000, 3)
                         # timestamp, local day, cumulative usage, incremental usage, cost,
-                        # model, response id, generation seconds, time to first token
+                        # model, response id, generation seconds, time to first token, selected tier
                         if li or lc or lo or lr:
                             events.append([ts.isoformat(), dk, *totals, li, lc, lo, lr, cost, model,
-                                           response_id, gen, ttft])
+                                           response_id, gen, ttft, speed])
                             perf_trigger = perf_first = None
             except OSError:
                 continue
@@ -5488,6 +5693,7 @@ def scan_codex(bounds, cache, local_only=False):
                 "reserve_limits": file_r_limits, "reserve_limits_ts": file_r_ts,
                 "last_total": file_last_total, "prev_total_key": prev_total_key,
                 "active_model": file_model, "parser_version": _CODEX_PARSER_VERSION,
+                "active_tier": file_tier, "tier_changes": tier_changes,
                 "accounting_version": _CODEX_ACCOUNTING_VERSION,
                 "response_ids": sorted(response_ids), "pending_responses": pending_responses,
                 "last_legacy_snapshot": last_legacy_snapshot,
@@ -5631,6 +5837,8 @@ def scan_codex(bounds, cache, local_only=False):
                 bucket["reason"] += day.get("reason", 0)
                 bucket["cost"] += day.get("cost", 0.0)
                 bucket["sessions"].update(sessions.get(dk, ()))
+                if day.get("tier_usage"):
+                    bucket["tier_usage"] = _ledger_values(bucket.get("tier_usage", {}), day["tier_usage"])
                 for model, usage in (day.get("models") or {}).items():
                     _add_model_usage(
                         bucket["models"], model, usage.get("in", 0),
@@ -18711,7 +18919,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
         return {"hit": hit, "in": b.get("in", 0) - b.get("cached", 0), "cached": b.get("cached", 0),
                 "out": b.get("out", 0), "reason": b.get("reason", 0), "cost": b.get("cost", 0.0),
                 "sessions": len(b.get("sessions", set())),
-                "models": _format_token_models(b.get("models", {}), price_model=_codex_price_model),
+                "models": _format_codex_models(b),
                 "perf": _perf_summary(b.get("perf"))}
 
     def gemini_range(b):
@@ -19614,17 +19822,45 @@ def _update_catalog_prices():
 
 
 def _parse_openai_prices(markdown):
-    """只读取官方 Standard 表，避免混入 Batch / Fast 的折扣或倍数。"""
-    start = markdown.find("### Standard pricing data")
-    end = markdown.find("### Batch pricing data", start)
-    if start < 0 or end < 0:
+    """Parse each service tier independently, regardless of the order of the tables."""
+    headings = list(re.finditer(r"^#{1,3}[ \t]+(.+?)\s*$", markdown, re.MULTILINE))
+    sections = {}
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
+        sections[heading[1]] = (heading.start(), markdown[heading.end():end])
+    if "Standard pricing data" not in sections or "Batch pricing data" not in sections:
         raise ValueError("OpenAI Standard pricing section not found")
+    start, standard = sections["Standard pricing data"]
     if not re.search(r"Prices per (?:1M|1,000,000) tokens", markdown[:start], re.IGNORECASE):
         raise ValueError("OpenAI pricing unit is not per million tokens")
-    threshold_match = re.search(r"Short context:\s*≤\s*([\d.]+)\s*([KM]?)\s+input tokens", markdown)
-    threshold = (int(float(threshold_match[1]) * {"": 1, "K": 1000, "M": 1_000_000}[threshold_match[2]])
-                 if threshold_match else None)
-    headers, models = [], {}
+
+    def tokens(match):
+        return int(float(match[1]) * {"": 1, "K": 1000, "M": 1_000_000}[match[2]])
+
+    stated = re.search(r"Short context:\s*≤\s*([\d.]+)\s*([KM]?)\s+input tokens", markdown)
+    # Newer pages drop that note and label rows such as "gpt-5.5 (<272K context length)".
+    # Use a label for the whole page only when every label in the tier tables agrees.
+    tier_text = [standard] + [sections[name][1] for name in ("Fast pricing data", "Ultrafast pricing data")
+                              if name in sections]
+    labelled = {tokens(match) for text in tier_text
+                for match in re.finditer(r"\(<\s*([\d.]+)\s*([KM]?)\s+context length\)", text)}
+    threshold = tokens(stated) if stated else (next(iter(labelled)) if len(labelled) == 1 else None)
+    models = _parse_openai_table(standard, threshold)
+    if len(models) < 3:
+        raise ValueError("OpenAI pricing table is incomplete")
+    for price in models.values():
+        price["service_tiers"] = {}
+    for name in ("Fast", "Ultrafast"):
+        section = sections.get(name + " pricing data")
+        if section:
+            for model, price in _parse_openai_table(section[1], threshold).items():
+                if model in models:
+                    models[model]["service_tiers"][name.lower()] = price
+    return models
+
+
+def _parse_openai_table(section, threshold):
+    headers, models, seen = [], {}, set()
 
     def dollars(value):
         match = re.fullmatch(r"\$([\d,]+(?:\.\d+)?)", value.strip())
@@ -19633,7 +19869,7 @@ def _parse_openai_prices(markdown):
         price = float(match[1].replace(",", ""))
         return price if _valid_price_number(price) else None
 
-    for line in markdown[start:end].splitlines():
+    for line in section.splitlines():
         if not line.strip().startswith("|"):
             continue
         cells = [cell.strip().strip("`") for cell in line.strip().strip("|").split("|")]
@@ -19645,6 +19881,11 @@ def _parse_openai_prices(markdown):
         model = re.fullmatch(r"((?:gpt-\d|o\d)[a-z0-9.-]*)(?:\s+\([^|]+\))?", cells[0])
         if not model:
             continue
+        # A repeated model means the layout changed, e.g. another tier's table lost its
+        # heading. Reject the page so the last valid prices stay instead of the later row.
+        if model[1] in seen:
+            raise ValueError("OpenAI pricing section lists a model twice")
+        seen.add(model[1])
         values = dict(zip(headers, cells))
         long_table = "shortcontextinput" in values
         prefix = "shortcontext" if long_table else ""
@@ -19672,8 +19913,6 @@ def _parse_openai_prices(markdown):
                 "cache_read": long_cache,
             }
         models["openai/" + model[1]] = price
-    if len(models) < 3:
-        raise ValueError("OpenAI pricing table is incomplete")
     return models
 
 
@@ -21637,9 +21876,12 @@ def _quota_codex_events(spans, cache=None):
                 # The main Codex day ledger excludes Reserve; keep its events out too.
                 if len(row) > 11 and _codex_is_reserve_model(row[11]):
                     continue
+                cost = row[10] if len(row) > 10 else None
+                if len(row) > 15:
+                    # A price refresh only rebuilds day totals, not the compact rows.
+                    cost = _codex_estimated_cost(row[11], *row[6:9], row[15])
                 events.append((int(dt.timestamp()), str(row[1]),
-                               int(row[6] or 0) + int(row[8] or 0),
-                               _quota_cost_value(row[10]) if len(row) > 10 else None))
+                               int(row[6] or 0) + int(row[8] or 0), _quota_cost_value(cost)))
         except (OSError, ValueError):
             continue
     return events

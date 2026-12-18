@@ -444,6 +444,18 @@
 "正在开始记录额度轨迹" = "Starting quota history recording";
 "正在检查" = "Checking";
 "每天用了多少额度" = "Daily quota usage";
+"速度未知" = "Unknown speed";
+"长上下文" = "Long context";
+"旧记录未保存速度" = "Older records have no speed setting.";
+"按基础单价估算" = "Estimated at the base rate.";
+"根据记录的速度设置估算" = "Estimated using the recorded speed setting.";
+"每百万 token 的美元单价" = "USD per 1M tokens";
+"缓存输入" = "Cached";
+"%@ / %@ 个请求（%@%%）· 占成本的 %@%%" = "%@ of %@ requests (%@%%) · %@%% of cost";
+"占成本的 %@%%" = "%@%% of cost";
+"%@ 个请求 · %@" = "%@ requests · %@";
+"长上下文适用于输入超过 %@ 个 token 的请求。" = "Long context applies above %@ input tokens.";
+"请求数 %@" = "%@ req";
 "每百万 token 的输入 / 输出单价，读 = 缓存读" = "Input / output price per 1M tokens; cache = cache read";
 "永动机" = "Perpetual Motion";
 "沉睡" = "Asleep";

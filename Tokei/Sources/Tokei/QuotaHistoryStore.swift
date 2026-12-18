@@ -64,7 +64,25 @@ private struct QuotaHistoryState: Codable {
 final class QuotaHistoryStore: ObservableObject {
     static let shared = QuotaHistoryStore()
 
-    @Published private(set) var points: [QuotaHistoryPoint]
+    @Published private(set) var points: [QuotaHistoryPoint] {
+        didSet { summary = nil }
+    }
+
+    // Panning changes the visible slice, not the seven-day totals or most recent reset.
+    private var summary: (tool: QuotaHistoryTool, window: String?, day: Date,
+                          daily: [QuotaDailyConsumption], recovery: QuotaChangeEvent?)?
+
+    func fullHistorySummary(tool: QuotaHistoryTool, window: String?, now: Date)
+        -> (daily: [QuotaDailyConsumption], recovery: QuotaChangeEvent?) {
+        let day = Calendar.current.startOfDay(for: now)
+        if let summary, summary.tool == tool, summary.window == window, summary.day == day {
+            return (summary.daily, summary.recovery)
+        }
+        let daily = QuotaHistoryProjection.dailyConsumption(from: points, tool: tool)
+        let recovery = QuotaHistoryProjection.latestRecovery(from: points, tool: tool, selectedWindow: window)
+        summary = (tool, window, day, daily, recovery)
+        return (daily, recovery)
+    }
 
     private let fileURL: URL
     private let retentionSeconds: Int

@@ -72,6 +72,10 @@ private final class ProbeEvent: NSEvent {
         region.pointer?.fraction = 0.25
         defer { popover.close(); window.orderOut(nil) }
         probe.kind = .scrollWheel
+        // Test pass-through directly. Synthetic NSEvents lack the OS scroll device context.
+        probe.dy = 200
+        precondition(!region.handle(probe), "vertical scroll did not reach the page")
+        probe.dy = 0
         app.sendEvent(probe); settle()
         let panned = current.end != nil
         guard panned else { exit(1) }
@@ -101,12 +105,12 @@ private final class ProbeEvent: NSEvent {
         let fixed = current
         probe.kind = .scrollWheel
         probe.dy = 200
-        app.sendEvent(probe); settle()
+        _ = region.handle(probe); settle()
         precondition(current == fixed)
         probe.dy = 0
         let inside = probe.pos
         probe.pos = host.convert(CGPoint(x: 320, y: host.isFlipped ? 300 : 100), to: nil)
-        app.sendEvent(probe); settle()
+        precondition(!region.handle(probe), "the chart swallowed an outside gesture")
         precondition(current == fixed)
         probe.pos = inside
         probe.kind = .leftMouseDown

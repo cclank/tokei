@@ -753,7 +753,6 @@ final class DataLoader {
     }
 
     static func runScriptRaw(args: [String] = ["--json", "--no-sync-snapshot"], timeout: TimeInterval = 8) -> ScriptResult {
-        let deepSeekSessions = prepareDeepSeekHarnessSessions()
         let proc = Process()
         if pythonPath == "/usr/bin/env" {
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -763,17 +762,25 @@ final class DataLoader {
             proc.arguments = ["-c", scriptLauncherPython, scriptPath] + args
         }
         var environment = ProcessInfo.processInfo.environment
-        environment["TOKEI_DSH_DECOMPRESSED_DIR"] = deepSeekSessions.path
-        let grokBotHelper = GrokBotHelperManager.resolvedHelperURL()?.path
-        environment["TOKEI_GROK_BOT_HELPER"] = grokBotHelper
-        environment["TOKEI_GROK_BOT_HELPER_BLOCKED"] =
-            grokBotHelper == nil || GrokBotHelperManager.isBackgroundAccessBlocked ? "1" : "0"
-        if let json = nativeClaudeQuotaJSON() {
-            environment["TOKEI_CLAUDE_QUOTA_JSON"] = json
+        let ledgerOnly = args.contains("--date-range")
+        if ledgerOnly {
+            // A date picker only reads the ledger. Never launch credential helpers or quota queries here.
+            environment = environment.filter { ["HOME", "PATH", "LANG", "LC_ALL", "TMPDIR"].contains($0.key) }
+            environment["TOKEI_AUTO_PRICING"] = "0"
         } else {
-            environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
+            let deepSeekSessions = prepareDeepSeekHarnessSessions()
+            environment["TOKEI_DSH_DECOMPRESSED_DIR"] = deepSeekSessions.path
+            let grokBotHelper = GrokBotHelperManager.resolvedHelperURL()?.path
+            environment["TOKEI_GROK_BOT_HELPER"] = grokBotHelper
+            environment["TOKEI_GROK_BOT_HELPER_BLOCKED"] =
+                grokBotHelper == nil || GrokBotHelperManager.isBackgroundAccessBlocked ? "1" : "0"
+            if let json = nativeClaudeQuotaJSON() {
+                environment["TOKEI_CLAUDE_QUOTA_JSON"] = json
+            } else {
+                environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
+            }
         }
-        let localOnly = args.contains("--local-only")
+        let localOnly = ledgerOnly || args.contains("--local-only")
         let openCodeGoLookup = args.contains("--json") &&
             args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" }
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")

@@ -1,14 +1,35 @@
 import Charts
 import SwiftUI
 
-private struct DateRangeUsage: Decodable {
-    struct Row: Decodable {
+private struct DateRangeUsage: Decodable, Sendable {
+    struct Row: Decodable, Sendable {
         let tokens: Int
         let cost, cost_cny: Double
         let input, cache, reason: Int?
     }
     let tools, models: [String: Row]
     let daily: [String: Int]
+}
+
+// Serialize reads across refreshes and suppress duplicate reads while the ledger is unchanged.
+private actor DateRangeLedgerReader {
+    static let shared = DateRangeLedgerReader()
+    private var cached: (from: String, to: String, modified: Date, report: DateRangeUsage)?
+
+    func read(from: String, to: String) -> DateRangeUsage? {
+        guard !Task.isCancelled else { return nil }
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tokei/ledger.json")
+        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let cached, cached.from == from, cached.to == to, cached.modified == modified {
+            return cached.report
+        }
+        let result = DataLoader.runScriptRaw(args: ["--date-range", from, to, "--local-only"])
+        guard result.exitCode == 0, !result.timedOut,
+              let report = try? JSONDecoder().decode(DateRangeUsage.self, from: Data(result.stdout.utf8))
+        else { return nil }
+        if let modified { cached = (from, to, modified, report) }
+        return report
+    }
 }
 
 struct DateRangeUsageView: View {
@@ -62,11 +83,11 @@ struct DateRangeUsageView: View {
         .onChange(of: [from, to]) { _ in report = nil }
         .task(id: [from, to, Calendar.current.isDateInToday(end) ? updated : ""]) {
             failed = false
-            let result = await Task.detached(priority: .userInitiated) {
-                DataLoader.runScriptRaw(args: ["--date-range", from, to, "--local-only"])
-            }.value
+            try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
-            report = try? JSONDecoder().decode(DateRangeUsage.self, from: Data(result.stdout.utf8))
+            let result = await DateRangeLedgerReader.shared.read(from: from, to: to)
+            guard !Task.isCancelled else { return }
+            report = result
             failed = report == nil
         }
     }

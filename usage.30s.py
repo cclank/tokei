@@ -20329,29 +20329,48 @@ def build_date_range(start, end):
         raise ValueError("Start date is after end date")
     tools, models, daily = {}, {}, {}
 
+    def count(usage, field):
+        value = usage.get(field)
+        if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value)):
+            return 0
+        return max(0, int(value))
+
     def add(rows, name, usage, tokens):
         row = rows.setdefault(name, {"tokens": 0, "cost": 0.0, "cost_cny": 0.0})
         row["tokens"] += tokens
+        if row["tokens"] > 2**63 - 1:
+            raise ValueError("Token count out of range")
         for field in ("cost", "cost_cny"):
-            row[field] += usage.get(field, 0) or 0
+            value = usage.get(field)
+            if type(value) in (int, float) and 0 < value < 2**63:
+                row[field] += value
         return row
 
     for tool, days in _load_ledger()["tools"].items():
+        if not isinstance(days, dict):
+            continue
         for key, day in days.items():
-            if not start <= key <= end:
+            if not start <= key <= end or not isinstance(day, dict):
                 continue
-            tokens = _ledger_token_sum(day, tool)
+            values = {field: count(day, field) for field in _LEDGER_TOKEN_FIELDS}
+            tokens = _ledger_token_sum(values, tool)
             if not tokens and not day.get("cost") and not day.get("cost_cny"):
                 continue
             daily[key] = daily.get(key, 0) + tokens
             row = add(tools, tool, day, tokens)
-            # cached is part of input; cr and cw are separate ledger buckets.
-            cached = day.get("cached", 0)
-            row["input"] = row.get("input", 0) + day.get("in", 0) - cached
-            row["cache"] = row.get("cache", 0) + cached + day.get("cr", 0) + day.get("cw", 0)
-            row["reason"] = row.get("reason", 0) + day.get("reason", 0) + day.get("thoughts", 0)
-            for model, usage in (day.get("models") or {}).items():
-                add(models, nice_model(model), usage, _ledger_token_sum(usage, tool))
+            # Cached input and reasoning can be subsets of input and output respectively.
+            cached = min(count(day, "cached"), values["in"])
+            row["input"] = row.get("input", 0) + values["in"] - cached
+            row["cache"] = row.get("cache", 0) + cached + values["cr"] + values["cw"]
+            generated = tokens - values["in"] - values["cr"] - values["cw"]
+            row["reason"] = row.get("reason", 0) + min(generated, values["reason"] + values["thoughts"])
+            if isinstance(day.get("models"), dict):
+                for model, usage in day["models"].items():
+                    if isinstance(usage, dict):
+                        counts = {field: count(usage, field) for field in _LEDGER_TOKEN_FIELDS}
+                        add(models, nice_model(model), usage, _ledger_token_sum(counts, tool))
+    if sum(daily.values()) > 2**63 - 1:
+        raise ValueError("Token count out of range")
     return {"tools": tools, "models": models, "daily": daily}
 
 

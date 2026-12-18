@@ -88,7 +88,7 @@ struct QuotaInputRegion: NSViewRepresentable {
             pending = nil
         }
 
-        private func handle(_ event: NSEvent) -> Bool {
+        func handle(_ event: NSEvent) -> Bool {
             guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor,
                   event.window == nil || event.window === window,
                   let binding else { return false }
@@ -123,9 +123,8 @@ struct QuotaInputRegion: NSViewRepresentable {
                 if !event.phase.intersection([.ended, .cancelled]).isEmpty { anchor = nil }
             case .scrollWheel:
                 let dx = event.scrollingDeltaX
-                // While over the plot, reserve two-finger input for the chart.
-                // A vertical swipe elsewhere still scrolls the page.
-                guard abs(dx) > abs(event.scrollingDeltaY) else { return event.hasPreciseScrollingDeltas }
+                // Vertical gestures belong to the enclosing scroll view even over the plot.
+                guard abs(dx) > abs(event.scrollingDeltaY) else { return false }
                 let pixels = event.hasPreciseScrollingDeltas ? dx : dx * 12
                 enqueue(current.transformed(shift: -pixels / width, now: now))
             case .leftMouseDown:

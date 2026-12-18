@@ -890,19 +890,18 @@ struct QuotaHistoryView: View {
         let range = viewport.bounds(now: reference)
         let start = range.lowerBound
         let now = range.upperBound
+        let window = tool == .antigravity ? antigravityWindow.title : nil
+        let summary = history.fullHistorySummary(tool: tool, window: window, now: reference)
         return QuotaHistoryFrame(
             now: now, reference: reference,
             start: start,
             projection: QuotaHistoryProjection(
                 points: history.points(since: start).filter { Double($0.timestamp) <= now.timeIntervalSince1970 },
                 tool: tool,
-                selectedWindow: tool == .antigravity ? antigravityWindow.title : nil
+                selectedWindow: window
             ),
-            latestRecovery: viewport.end != nil ? nil : QuotaHistoryProjection.latestRecovery(
-                from: history.points, tool: tool,
-                selectedWindow: tool == .antigravity ? antigravityWindow.title : nil
-            ),
-            daily: QuotaHistoryProjection.dailyConsumption(from: history.points, tool: tool)
+            latestRecovery: viewport.end == nil ? summary.recovery : nil,
+            daily: summary.daily
         )
     }
 
@@ -1171,7 +1170,7 @@ private struct QuotaHistoryChart: View {
                 AxisGridLine().foregroundStyle(Color.white.opacity(0.06))
                 AxisTick().foregroundStyle(Color.white.opacity(0.18))
                 AxisValueLabel(
-                    format: viewport.duration >= 3 * 86400
+                    format: end.timeIntervalSince(start) > 3 * 86400
                         ? .dateTime.month(.twoDigits).day(.twoDigits)
                         : .dateTime.hour().minute()
                 )

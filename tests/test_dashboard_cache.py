@@ -23,6 +23,27 @@ class DashboardCacheTests(unittest.TestCase):
             r"DashboardRepository\.shared\.load\(\.all, force: true\)",
         )
 
+    def test_date_range_invalid_subsets_do_not_create_negative_output(self):
+        day = {"in": 8, "cached": 22, "out": 3, "reason": 8, "cr": -1,
+               "cost": float("inf"), "models": {"missing": None}}
+        ledger = {"tools": {"codex": {"2026-01-01": day}}}
+        with mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+            row = USAGE.build_date_range("2026-01-01", "2026-01-01")["tools"]["codex"]
+            self.assertEqual([row[k] for k in ("tokens", "input", "cache", "reason", "cost")], [11, 0, 8, 3, 0])
+            day["in"] = 2**63
+            with self.assertRaises(ValueError):
+                USAGE.build_date_range("2026-01-01", "2026-01-01")
+
+    def test_date_range_loader_bypasses_provider_helpers(self):
+        loader = (Path(__file__).resolve().parents[1] / "Tokei/Sources/Tokei/DataLoader.swift").read_text()
+        invocation = loader.split("static func runScriptRaw", 1)[1].split("proc.environment =", 1)[0]
+        local, other = invocation.split("if ledgerOnly {", 1)[1].split("} else {", 1)
+        self.assertIn("environment.filter", local)
+        self.assertIn("let localOnly = ledgerOnly ||", other)
+        for helper in ("nativeClaudeQuotaJSON()", "GrokBotHelperManager.", "prepareDeepSeekHarnessSessions()"):
+            self.assertNotIn(helper, local)
+            self.assertIn(helper, other)
+
     def test_date_range_includes_both_days_and_counts_subsets_once(self):
         tools = {
             "gemini": {

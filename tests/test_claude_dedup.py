@@ -123,6 +123,82 @@ class ClaudeIncrementalParseTests(unittest.TestCase):
         finally:
             USAGE.CLAUDE_DIR = old_dir
 
+    def test_scan_and_quota_use_one_local_zone_per_batch(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TZ", None)
+            if USAGE._claude_local_zone() is None:
+                self.skipTest("system time zone file unavailable")
+
+        class Timestamp(datetime):
+            implicit_zones = 0
+
+            def astimezone(self, tz=None):
+                if tz is None:
+                    Timestamp.implicit_zones += 1
+                return super().astimezone(tz)
+
+        stamps = [Timestamp.fromisoformat(s) for s in (
+            "2026-01-02T00:30:00+00:00", "2026-07-01T23:30:00+00:00",
+            "2026-11-01T05:30:00+00:00", "2026-11-01T06:30:00+00:00")]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            os.environ.pop("TZ", None)
+            path = Path(tmp) / "session.jsonl"
+            self.write(path, [assistant(str(i), 10, timestamp=t) for i, t in enumerate(stamps)])
+            cache = {"v": USAGE._SCAN_CACHE_VERSION}
+            self.scan(tmp, cache)
+            expected = USAGE._quota_claude_events(cache)
+            original_hours = cache["claude"][str(path)]["day_hours"]
+            with mock.patch.object(USAGE, "parse_ts", side_effect=Timestamp.fromisoformat), \
+                 mock.patch.object(USAGE, "_claude_local_zone", wraps=USAGE._claude_local_zone) as zone:
+                self.scan(tmp, cache)
+                zone.assert_called_once_with()
+                zone.reset_mock()
+                self.assertEqual(USAGE._quota_claude_events(cache), expected)
+                zone.assert_called_once_with()
+            self.assertEqual(cache["claude"][str(path)]["day_hours"], original_hours)
+            self.assertEqual(Timestamp.implicit_zones, 0)
+
+    def test_truncated_localtime_file_falls_back(self):
+        import io
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ), mock.patch("builtins.open", return_value=io.BytesIO(b"TZif2")):
+            os.environ.pop("TZ", None)
+            self.assertIsNone(USAGE._claude_local_zone())
+
+    def test_local_zone_respects_dst_and_system_fallback(self):
+        import os
+        from unittest import mock
+        try:
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo("America/New_York")
+        except (ImportError, KeyError):
+            self.skipTest("zoneinfo unavailable")
+
+        stamps = [datetime.fromisoformat(s) for s in (
+            "2026-01-02T04:30:00+00:00", "2026-07-02T04:30:00+00:00",
+            "2026-11-01T05:30:00+00:00", "2026-11-01T06:30:00+00:00")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            self.write(path, [assistant(str(i), 10, timestamp=t) for i, t in enumerate(stamps)])
+            cache = {"v": USAGE._SCAN_CACHE_VERSION}
+            with mock.patch.object(USAGE, "_claude_local_zone", return_value=zone):
+                self.scan(tmp, cache)
+                events = USAGE._quota_claude_events(cache)
+            self.assertEqual([e[:2] for e in events],
+                             [(int(t.timestamp()), t.astimezone(zone).date().isoformat()) for t in stamps])
+            hours = cache["claude"][str(path)]["day_hours"]
+            self.assertEqual(hours["2026-01-01"][23], 10)
+            self.assertEqual(hours["2026-07-02"][0], 10)
+            self.assertEqual(hours["2026-11-01"][1], 20)
+        with mock.patch.dict(os.environ, TZ="UTC"):
+            self.assertIsNone(USAGE._claude_local_zone())
+        with mock.patch.dict(os.environ), mock.patch("builtins.open", side_effect=OSError):
+            os.environ.pop("TZ", None)
+            self.assertIsNone(USAGE._claude_local_zone())
+
     def test_appended_turns_match_a_full_parse_without_rereading_the_old_ones(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:

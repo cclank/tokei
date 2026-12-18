@@ -58,12 +58,16 @@ test("Antigravity appears in the leading cycle section with per-pool statistics 
   const early = decode([cycle({ ...ag, used_pct: 0.5 })]).cycles[0];
   assert.equal(detail.projectedTotal(early), 24691200);
   assert.equal(detail.projectedCost(early), 2500);
-  assert.match(section([cycle({ ...ag, used_pct: 0.5 })]), /用满额度约/);
+  const local = section([cycle({ ...ag, used_pct: 0.5 }), cycle({ ...ag, current: false })]);
+  assert.match(local, /本机本周期已用/);
+  assert.match(local, /额度用满时本机约/);
+  assert.match(local, /本机过去几个周期/);
+  assert.doesNotMatch(local, /用满额度约/);
   const cached = { ...ag, cached_reading_at: now - 300 };
   const cachedHtml = section([cached]);
   assert.match(cachedHtml, /上次读到/);
   assert.match(cachedHtml, /已用 25%/);
-  assert.doesNotMatch(cachedHtml, /用满额度约/);
+  assert.doesNotMatch(cachedHtml, /用满额度约|额度用满时本机约/);
   assert.equal(detail.projectedCost(decode([cached]).cycles[0]), null);
   assert.doesNotMatch(section([cycle({ ...ag, used_pct: 0.5 })]), /预测积累中/);
   for (const used of [0, -1, 101, NaN, Infinity]) {

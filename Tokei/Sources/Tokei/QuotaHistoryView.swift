@@ -393,7 +393,7 @@ struct QuotaHistoryView: View {
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(L("这个周期已经用了"))
+                    Text(cycle.usage_scope == "local" ? L("本机本周期已用") : L("这个周期已经用了"))
                         .font(.system(size: Theme.fontSize(9.5)))
                         .foregroundStyle(Theme.tTertiary)
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -421,7 +421,7 @@ struct QuotaHistoryView: View {
                 Spacer()
                 if let projected = cycle.projectedTotal {
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(L("用满额度约"))
+                        Text(cycle.usage_scope == "local" ? L("额度用满时本机约") : L("用满额度约"))
                             .font(.system(size: Theme.fontSize(9.5)))
                             .foregroundStyle(Theme.tTertiary)
                         Text(Fmt.human(projected))
@@ -496,7 +496,8 @@ struct QuotaHistoryView: View {
             : Array(cycles.prefix(Self.collapsedCycleLimit))
         let hiddenCount = max(0, cycles.count - Self.collapsedCycleLimit)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(compactTitle ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool)))
+            Text(cycles.first?.usage_scope == "local" ? L("本机过去几个周期") :
+                 compactTitle ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool)))
                 .font(.system(size: Theme.fontSize(11), weight: .semibold))
                 .foregroundStyle(Theme.tSecondary)
             if uneven {

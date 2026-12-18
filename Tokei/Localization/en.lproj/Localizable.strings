@@ -613,6 +613,9 @@
 "额度比例未知" = "Quota share unknown";
 "额度窗口" = "Quota window";
 "额度轨迹" = "Quota History";
+"本机本周期已用" = "Used here this cycle";
+"额度用满时本机约" = "This device at limit ≈";
+"本机过去几个周期" = "Past cycles on this device";
 "Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。" = "Antigravity tokens and costs come from sessions on this device; quota is account-wide.";
 "Antigravity 额度来自本机定时快照；不同额度窗口分别记录，缺失或过期读数会跳过。历史从开始采集后逐步积累。" = "Antigravity quota is sampled on this device. Each quota window is recorded separately; missing or expired readings are skipped. History builds up as sampling continues.";
 "首字延迟：从发出请求到收到第一个 token 的时间" = "Time to first token: from sending the request to receiving the first token";

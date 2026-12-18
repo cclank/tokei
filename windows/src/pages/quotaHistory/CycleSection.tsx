@@ -105,7 +105,7 @@ function CycleCard({ cycle }: { cycle: QuotaCycle }) {
         : <span style={{ fontSize: fs(9.5), color: T.tertiary }}>{L("暂未获取到额度数据")}</span>}
       <HStack gap={8} align="baseline">
         <VStack gap={2}>
-          <span style={{ fontSize: fs(9.5), color: T.tertiary }}>{L("这个周期已经用了")}</span>
+          <span style={{ fontSize: fs(9.5), color: T.tertiary }}>{cycle.usage_scope === "local" ? L("本机本周期已用") : L("这个周期已经用了")}</span>
           <HStack gap={7} align="baseline">
             <span style={{ fontSize: fs(25), fontWeight: 700, fontFamily: ROUNDED, color: T.primary, whiteSpace: "nowrap" }}>
               {(cycle.approx ? "≈" : "") + Fmt.human(cycle.tokens)}
@@ -121,7 +121,7 @@ function CycleCard({ cycle }: { cycle: QuotaCycle }) {
         {projected != null && (
           <VStack gap={2} style={{ alignItems: "flex-end" }}>
             <span title={L("按本周期已记录用量与额度比例折算，估算随模型组合和设备覆盖变化。")}
-              style={{ fontSize: fs(9.5), color: T.tertiary, whiteSpace: "nowrap" }}>{L("用满额度约")}</span>
+              style={{ fontSize: fs(9.5), color: T.tertiary, whiteSpace: "nowrap" }}>{cycle.usage_scope === "local" ? L("额度用满时本机约") : L("用满额度约")}</span>
             <span style={{ fontSize: fs(17), fontWeight: 700, fontFamily: ROUNDED, color: T.secondary, whiteSpace: "nowrap" }}>
               {Fmt.human(projected)}
             </span>
@@ -162,7 +162,7 @@ function CompletedCycles({
   return (
     <VStack gap={6}>
       <span style={{ fontSize: fs(11), fontWeight: 600, color: T.secondary }}>
-        {compactTitle ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool))}
+        {cycles[0]?.usage_scope === "local" ? L("本机过去几个周期") : compactTitle ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool))}
       </span>
       {uneven && (
         <span style={{ fontSize: fs(9), color: T.tertiary }}>{L("不足 7 天的是重置时间被提前重锚，额度提前回满，长度不一样不能直接比。")}</span>

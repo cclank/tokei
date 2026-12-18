@@ -513,7 +513,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let summary = summaryParts.joined(separator: " · ")
         let accessibility = summary.isEmpty ? "Tokei" : "Tokei · \(summary)"
-        b.toolTip = accessibility
         b.setAccessibilityLabel(accessibility)
     }
 

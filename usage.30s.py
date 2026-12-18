@@ -6215,38 +6215,59 @@ def _antigravity_step_timestamp(metadata):
 
 def _load_antigravity_db(path):
     """从 Antigravity conversations/*.db 的 gen_metadata 表解析逐步 token 用量"""
-    events = []
-    max_ts = ""
     sid = os.path.splitext(os.path.basename(path))[0]
     conn = None
     try:
         conn = _sqlite_open_readonly(path, timeout=1)
         conn.execute("BEGIN")
-        rows = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").fetchall()
+        # Only stream typed, bounded metadata. A damaged database must not
+        # suppress good sessions or replace a previously complete snapshot.
+        step_timestamps = {}
         try:
-            step_rows = conn.execute("SELECT idx, metadata FROM steps").fetchall()
-        except sqlite3.Error:
-            step_rows = []
+            steps = conn.execute(
+                "SELECT idx, metadata FROM steps WHERE typeof(idx)='integer' "
+                "AND typeof(metadata)='blob' AND length(metadata) BETWEEN 1 AND 1048576")
+            for index, (step_idx, metadata) in enumerate(steps):
+                if index >= 250_000:
+                    return None
+                stamp = _antigravity_step_timestamp(metadata)
+                if stamp is not None:
+                    step_timestamps[step_idx] = stamp
+        except sqlite3.OperationalError as error:
+            if "no such table" not in str(error):
+                return None
         try:
             ids = conn.execute("SELECT DISTINCT cascade_id FROM trajectory_meta "
-                               "WHERE cascade_id IS NOT NULL LIMIT 2").fetchall()
-        except sqlite3.Error:
-            ids = []  # Legacy databases use the conversation filename as their ID.
-        if len(ids) == 1 and isinstance(ids[0][0], str) and ids[0][0].strip():
+                               "WHERE typeof(cascade_id)='text' AND length(cascade_id) BETWEEN 1 AND 256 "
+                               "LIMIT 2").fetchall()
+        except sqlite3.OperationalError:
+            ids = []
+        if len(ids) == 1 and ids[0][0].strip():
             sid = ids[0][0].strip()
-    except Exception:
+        elif Path(path).parent.parent.parent.name == "agy-sessions":
+            # Older Orca profiles may reuse the same database basename.
+            profile = Path(path).parent.parent.name
+            sid = "orca-" + hashlib.sha256((profile + "/" + sid).encode()).hexdigest()[:32]
+        rows = conn.execute("SELECT idx, data FROM gen_metadata WHERE typeof(idx)='integer' "
+                            "AND typeof(data)='blob' AND length(data) BETWEEN 1 AND 4194304 ORDER BY idx")
+        return _antigravity_metadata_events(rows, sid, step_timestamps)
+    except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
         return None
     finally:
         if conn is not None:
             conn.close()
 
-    step_timestamps = {
-        int(step_idx): timestamp
-        for step_idx, metadata in step_rows
-        if (timestamp := _antigravity_step_timestamp(metadata)) is not None
-    }
 
-    for idx, data in rows:
+def _antigravity_metadata_events(rows, sid, step_timestamps):
+    events = []
+    max_ts = ""
+    budget = 128 * 1024 * 1024
+    for row_index, (idx, data) in enumerate(rows):
+        if row_index >= 100_000:
+            return None
+        budget -= len(data)
+        if budget < 0:
+            return None
         if not data:
             continue
         fields = _parse_proto_fields(data)
@@ -6274,6 +6295,8 @@ def _load_antigravity_db(path):
             iso_ts = datetime.fromtimestamp(ts_sec, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if iso_ts > max_ts:
                 max_ts = iso_ts
+            if len(events) >= 100_000:
+                return None
             events.append({
                 "timing": list(timing) if timing else None,
                 "id": f"{sid}.db:{idx}:{record_index}",

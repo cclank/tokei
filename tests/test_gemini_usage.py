@@ -574,6 +574,28 @@ class AntigravityRobustnessTests(unittest.TestCase):
                 self.assertEqual(usage["in"], 3160)
                 self.assertEqual(usage["sessions"], {"app-next"})
 
+    def test_legacy_orca_profiles_and_malformed_step_indices(self):
+        stamp = int(datetime.now().astimezone().timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "orca" / "agy-sessions"
+            ids = set()
+            for profile in ("personal", "work"):
+                path = self._write_db([self._step(stamp)], path=sessions / profile / "conversations" / "same.db")
+                db = sqlite3.connect(path)
+                try:
+                    db.execute("CREATE TABLE steps (idx, metadata)")
+                    db.execute("INSERT INTO steps VALUES (?, ?)", ("oops", self._field(1, 2, self._field(1, 0, stamp))))
+                    db.execute("INSERT INTO gen_metadata VALUES (2, 'invalid')")
+                    db.execute("INSERT INTO gen_metadata VALUES (3, zeroblob(4194305))")
+                    db.commit()
+                finally:
+                    db.close()
+                parsed = USAGE._load_antigravity_db(path)
+                self.assertEqual(len(parsed["events"]), 1)
+                self.assertNotIn(profile, parsed["sid"])
+                ids.add(parsed["sid"])
+            self.assertEqual(len(ids), 2)
+
     def test_orca_sessions_reach_today_once_alongside_native_copies(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

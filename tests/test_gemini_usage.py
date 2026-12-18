@@ -385,7 +385,7 @@ class GeminiUsageTests(unittest.TestCase):
             self.assertEqual(usage["out"], 150)  # 50 + 100
             self.assertEqual(usage["thoughts"], 60)  # 20 + 40
             perf = USAGE._perf_summary(usage.get("perf"))
-            self.assertEqual(perf["tps"], 150.0, "回复 token / 流式时长：150 / 1 秒")
+            self.assertEqual(perf["tps"], 210.0, "回复 + 思考 token / 流式时长：210 / 1 秒")
             self.assertEqual(usage["sessions"], {"session-12345"})
             self.assertEqual(cached_res["ranges"]["all"]["in"], 2700)
             self.assertTrue(cache["_dirty"])
@@ -480,8 +480,8 @@ class AntigravityRobustnessTests(unittest.TestCase):
             usage = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
             perf = USAGE._perf_summary(usage["perf"], name=USAGE.nice_model)
             self.assertEqual((usage["out"], usage["thoughts"]), (3166, 550))
-            self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 3166, 57.983, 54.6))
-            self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 53.8)
+            self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 3716, 57.983, 64.1))
+            self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 62.6)
             self.assertEqual(perf["tn"], 2)
             self.assertEqual(cache["gemini"][path]["events"][0]["timing"], [5.9404, 56.9831])
 
@@ -498,6 +498,37 @@ class AntigravityRobustnessTests(unittest.TestCase):
             kept = USAGE.scan_gemini(USAGE.range_bounds(), cache)["ranges"]["all"]
         self.assertEqual(kept["perf"], usage["perf"])
         self.assertEqual(kept["out"], 3166)
+
+    def test_thinking_only_step_counts_toward_stream_rate_without_changing_tokens(self):
+        isolate_ledger(self)
+        f = self._field
+        stamp = int(datetime.now().astimezone().timestamp())
+
+        def duration(nanoseconds):
+            seconds, nanos = divmod(nanoseconds, 1_000_000_000)
+            return f(1, 0, seconds) + f(2, 0, nanos)
+
+        def step(model, reply, thoughts, stream):
+            tokens = f(3, 0, reply + thoughts) + f(9, 0, thoughts) + f(10, 0, reply)
+            record = (f(19, 2, model) + f(4, 2, tokens)
+                      + f(9, 2, f(4, 2, f(1, 0, stamp)))
+                      + f(11, 2, duration(1_000_000_000)) + f(12, 2, duration(stream)))
+            return f(1, 2, record)
+
+        # 回复不足 _PERF_MIN_OUTPUT 的纯思考步骤：按回复计会被整条丢掉，按回复 + 思考计才进样本。
+        # A thinking-only step is below _PERF_MIN_OUTPUT on replies alone and must still count.
+        path = self._write_db([
+            step("gemini-4-neon", 0, 1500, 10_000_000_000),
+            step("gemini-4-hydrogen", 100, 0, 2_000_000_000),
+        ])
+
+        with mock.patch.object(USAGE, "_gemini_session_files", return_value=[path]):
+            usage = USAGE.scan_gemini(USAGE.range_bounds(), {})["ranges"]["all"]
+        perf = USAGE._perf_summary(usage["perf"], name=USAGE.nice_model)
+
+        self.assertEqual((usage["out"], usage["thoughts"]), (100, 1500))
+        self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 1600, 12.0, 133.3))
+        self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 150.0)
 
     def test_t3_profiles_merge_with_native_sessions_and_keep_archived_usage(self):
         with tempfile.TemporaryDirectory() as tmp:

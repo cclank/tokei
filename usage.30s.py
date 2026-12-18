@@ -6495,7 +6495,9 @@ def scan_gemini(bounds, cache):
             live_sessions.setdefault(day_key, set()).add(sid)
             timing = event.get("timing")
             if timing:
-                _perf_add(day.setdefault("perf", {}), model, out, timing[1], timing[0])
+                # 流式时长含思考，分子只算回复会让「想得越多看起来越慢」。
+                # The stream clock covers thinking, so the numerator must too.
+                _perf_add(day.setdefault("perf", {}), model, out + thoughts, timing[1], timing[0])
             day["in"] += inp; day["out"] += out; day["cached"] += cached
             day["thoughts"] += thoughts; day["cost"] += cost
             day["hours"][dt.hour] += inp + out + thoughts

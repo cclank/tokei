@@ -10,6 +10,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class QuotaHistoryTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
+    def test_chart_navigation_in_popover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "quota-navigation-check"
+            subprocess.run([
+                "swiftc", "-parse-as-library",
+                str(ROOT / "Tokei/Sources/Tokei/QuotaChartNavigation.swift"),
+                str(ROOT / "tests/swift/QuotaChartNavigationCheck.swift"),
+                "-o", str(binary),
+            ], check=True, cwd=ROOT)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("quota navigation checks passed", result.stdout)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_minute_aggregation_activity_and_retention(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "quota-history-check"

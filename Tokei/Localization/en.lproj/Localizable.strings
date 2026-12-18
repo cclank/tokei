@@ -618,7 +618,7 @@
 "TTFT 中位数" = "Median TTFT";
 "平均响应" = "Avg response";
 "输出 token 总数 ÷ 生成总时长，来自 %@ 个请求；拿不到首字时间的请求按整个请求的耗时算" = "Total output tokens ÷ total generation time over %@ requests; requests without a first-token time use their full duration";
-"共 %@ 个有效请求。回复 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。" = "Total reply tokens divided by total streaming time across %@ requests. Streaming runs from the first token to the end and includes thinking during the stream. TTFT shows the wait before the first token.";
+"共 %@ 个有效请求。回复与思考 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。" = "Total reply and thinking tokens divided by total streaming time across %@ requests. Streaming runs from the first token to the end and includes thinking during the stream. TTFT shows the wait before the first token.";
 "首字延迟：从发出请求到收到第一个 token 的时间，%@ 个请求的中位数" = "Time to first token: from sending the request to receiving the first token, median over %@ requests";
 "平均输出速度来自 %@ 个请求" = "Average output speed over %@ requests";
 "平均输出速度来自 %@ 个请求，TTFT 中位数来自其中 %@ 个" = "Average output speed over %@ requests; median TTFT over %@ of them";

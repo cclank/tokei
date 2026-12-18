@@ -48,6 +48,7 @@ test("Gemini uses the range and model rates and explains how streamed thinking i
   const speed = metrics.find(m => m.label === "平均输出速度");
   assert.equal(speed.value, "55 tok/s");
   assert.match(speed.help, /2 个有效请求/);
+  assert.match(speed.help, /回复与思考 token 合计/);
   assert.match(speed.help, /包含流中的思考时间/);
   assert.equal(children.find(child => child?.type === ModelDisclosure).props.rows[0].perf.tps, 53.8);
 });

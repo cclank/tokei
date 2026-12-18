@@ -4256,7 +4256,12 @@ def _codex_rate(model, service_tier, inp=0, *, long_context=None):
     standard_long = None if manual else long_rate(official)
     profile = long_rate(selected) if selected else standard_long
     threshold = (profile or standard_long or {}).get("threshold", 272_000)
-    if long_context is None:
+    # Published flat rates stay flat even above the context boundary.
+    # When Standard has a long rate but Fast does not, show the existing
+    # Standard long estimate and flag that estimate as a fallback.
+    if not manual and "service_tiers" in official and not (profile or standard_long):
+        long_context = False
+    elif long_context is None:
         long_context = inp > threshold
     if long_context and selected and not profile and "service_tiers" in official:
         # Some models publish Fast for short prompts only.
@@ -6116,7 +6121,7 @@ def _parse_proto_fields(data):
 #     4={2:输入(不含缓存), 3:输出(含思考), 5:缓存读, 9:思考, 10:回复},本机 38/38 条满足 3 = 9 + 10,
 #     11=首字延迟、12=首字到结束的流式时长(google.protobuf.Duration{1:秒, 2:纳秒}),
 # 9→4→1 = 生成开始时间(秒)。Google 一改编号这里就会静默解出错数,所以下面做了上界校验。
-# 速度 = 回复 token / 完整流式时长，包含流中的思考。首个流式 token 之前的等待单列 TTFT。
+# 速度 = (回复 + 思考) token / 完整流式时长，包含流中的思考。首个流式 token 之前的等待单列 TTFT。
 _ANTIGRAVITY_MAX_TOKENS = 100_000_000  # 单次生成的 token 上界,超了就是解析错位
 _ANTIGRAVITY_MIN_TS = 1_577_836_800    # 2020-01-01,更早的时间戳必然是错位
 
@@ -19845,6 +19850,8 @@ def _parse_openai_prices(markdown):
     sections = {}
     for index, heading in enumerate(headings):
         end = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
+        if heading[1] in ("Standard pricing data", "Fast pricing data", "Ultrafast pricing data") and heading[1] in sections:
+            raise ValueError("Duplicate OpenAI pricing section")
         sections[heading[1]] = (heading.start(), markdown[heading.end():end])
     if "Standard pricing data" not in sections or "Batch pricing data" not in sections:
         raise ValueError("OpenAI Standard pricing section not found")
@@ -19853,9 +19860,11 @@ def _parse_openai_prices(markdown):
         raise ValueError("OpenAI pricing unit is not per million tokens")
 
     def tokens(match):
-        return int(float(match[1]) * {"": 1, "K": 1000, "M": 1_000_000}[match[2]])
+        return int(float(match[1].replace(",", "")) * {"": 1, "K": 1000, "M": 1_000_000}[match[2]])
 
     stated = re.search(r"Short context:\s*≤\s*([\d.]+)\s*([KM]?)\s+input tokens", markdown)
+    if not stated:
+        stated = re.search(r"up to\s+([0-9][0-9,]*)\s*([KM]?)\s+input tokens, including cached input", markdown)
     # Newer pages drop that note and label rows such as "gpt-5.5 (<272K context length)".
     # Use a label for the whole page only when every label in the tier tables agrees.
     tier_text = [standard] + [sections[name][1] for name in ("Fast pricing data", "Ultrafast pricing data")

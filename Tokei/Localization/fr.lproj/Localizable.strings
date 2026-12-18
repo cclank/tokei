@@ -526,7 +526,7 @@
 "TTFT 中位数" = "TTFT médian";
 "平均响应" = "Réponse moy.";
 "输出 token 总数 ÷ 生成总时长，来自 %@ 个请求；拿不到首字时间的请求按整个请求的耗时算" = "Total des tokens de sortie ÷ durée totale de génération sur %@ requêtes ; les requêtes sans heure du premier token comptent leur durée complète";
-"共 %@ 个有效请求。回复 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。" = "Total des tokens de réponse divisé par la durée totale du flux sur %@ requêtes. Le flux va du premier token à la fin et inclut la réflexion durant cet intervalle. Le TTFT indique l’attente avant le premier token.";
+"共 %@ 个有效请求。回复与思考 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。" = "Total des tokens de réponse et de réflexion divisé par la durée totale du flux sur %@ requêtes. Le flux va du premier token à la fin et inclut la réflexion durant cet intervalle. Le TTFT indique l’attente avant le premier token.";
 "首字延迟：从发出请求到收到第一个 token 的时间，%@ 个请求的中位数" = "Délai du premier token : de l'envoi de la requête à la réception du premier token, médiane sur %@ requêtes";
 "平均输出速度来自 %@ 个请求" = "Vitesse de sortie moyenne sur %@ requêtes";
 "平均输出速度来自 %@ 个请求，TTFT 中位数来自其中 %@ 个" = "Vitesse de sortie moyenne sur %@ requêtes ; TTFT médian sur %@ d'entre elles";

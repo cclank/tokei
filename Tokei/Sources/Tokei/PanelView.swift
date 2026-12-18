@@ -980,7 +980,7 @@ struct PanelView: View {
                         .init("bolt.fill", L("缓存"), Fmt.human(r.cached)),
                     ]
                     if r.thoughts > 0 { items.append(.init("brain", L("推理"), Fmt.human(r.thoughts))) }
-                    let speedHelp = L("共 %@ 个有效请求。回复 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。", r.perf?.n ?? 0)
+                    let speedHelp = L("共 %@ 个有效请求。回复与思考 token 合计 ÷ 流式时长合计。流式时长从首个 token 到结束，包含流中的思考时间。首个 token 前的等待见 TTFT。", r.perf?.n ?? 0)
                     return items + perfMetrics(r.perf, speedHelp: speedHelp)
                 }(), tint: Theme.gemini)
                 if !r.models.isEmpty {

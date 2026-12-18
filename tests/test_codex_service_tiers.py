@@ -76,6 +76,21 @@ class TierTests(unittest.TestCase):
     def scan(self):
         return U.scan_codex(U.range_bounds(), self.cache, local_only=True)["ranges"]["all"]
 
+    def test_current_explicit_threshold_and_duplicate_heading(self):
+        modern = PAGE.replace("Short context: ≤272K input tokens.", "up to 272,000 input tokens, including cached input.")
+        self.assertEqual(U._parse_openai_prices(modern), self.prices)
+        with self.assertRaises(ValueError):
+            U._parse_openai_prices(modern + "\n### Fast pricing data\n")
+
+    def test_flat_prices_do_not_have_an_unpublished_surcharge(self):
+        self.prices[MODEL].pop("long_context")
+        self.prices[MODEL]["service_tiers"]["fast"].pop("long_context")
+        for speed, expected in (("standard", 1.24), ("priority", 2.48)):
+            self.assertAlmostEqual(U._codex_estimated_cost(MODEL, 300000, 200000, 9000, speed), expected)
+            price, high, fallback, _ = U._codex_rate(MODEL, U._codex_service_tier(speed), 300000)
+            self.assertFalse(high)
+            self.assertFalse(fallback)
+
     def test_named_tables_do_not_replace_standard_or_leak_between_models(self):
         p = self.prices[MODEL]
         self.assertEqual((p["in"], p["out"], p["cache_read"]), (8, 40, .4))

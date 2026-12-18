@@ -10,6 +10,7 @@ struct PanelView: View {
     /// 一次性量尺寸的 probe 从哪个页签画起；平时的面板总是从「今日」开始。
     static var initialRange: RangeKey = .today
     @State private var sel: RangeKey = PanelView.initialRange
+    @State private var customDates = false
     @State private var claudeModelsOpen = false
     @State private var tierPresenter = CodexRatePresenter()
     @State private var codexModelsOpen = false
@@ -259,6 +260,7 @@ struct PanelView: View {
                                    range: sel))
         // 换到宽度不同的页面时，由 App 按新页面重新摆放弹窗（issue #105）。
         .onChange(of: mode) { next in
+            customDates = false
             layout.pageDidChange(next.rawValue, width: pageWidth(for: next))
         }
     }
@@ -278,7 +280,9 @@ struct PanelView: View {
     private var panelContent: some View {
         VStack(alignment: .leading, spacing: 13) {
             header
-            if mode == .quotaHistory {
+            if customDates, let usage = store.usage {
+                DateRangeUsageView(labels: ledgerLabels(for: usage), updated: store.lastUpdated) { customDates = false }
+            } else if mode == .quotaHistory {
                 QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail)
             } else if mode == .dashboard {
                 DashboardView(store: store)
@@ -288,7 +292,10 @@ struct PanelView: View {
                 settingsContent
             } else if let u = store.usage {
                 let cards = toolCards(for: u)
-                SegmentedTabs(sel: $sel)
+                HStack(spacing: 6) {
+                    SegmentedTabs(sel: $sel)
+                    dateRangeButton
+                }
                 toolCardsLayout(cards.filter { $0.visible && $0.active }, usage: u)
                 inactiveToolsLine(cards)
             } else {
@@ -315,6 +322,31 @@ struct PanelView: View {
             }
         }
         .padding(Theme.outerPad)
+    }
+
+    private func ledgerLabels(for usage: Usage) -> [String: (String, Color)] {
+        var labels = Dictionary(uniqueKeysWithValues: toolCards(for: usage).map {
+            ($0.id.replacingOccurrences(of: "-", with: "_"), ($0.name, $0.tint))
+        })
+        labels["qoder_ide"] = labels["qoder"]
+        labels["codex_reserve"] = ("Luna Reserve", Theme.codex)
+        labels["gemini"] = ("Gemini / Antigravity", Theme.gemini)
+        return labels
+    }
+
+    private var dateRangeButton: some View {
+        Button { customDates = true } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "calendar")
+                if useWide { Text(L("自定义日期")) }
+            }
+            .font(.system(size: Theme.fontSize(11), weight: .medium))
+            .padding(7)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L("自定义日期"))
+        .tip(L("自定义日期"))
     }
 
     // MARK: - 品牌头部
@@ -369,7 +401,8 @@ struct PanelView: View {
                     .help(L("多设备同步已连续失败 %@ 次：%@\n%@", store.syncFailStreak, store.syncStatus, store.syncDetail))
             }
             Spacer()
-            if hasMultipleDevices {
+            if mode == .dashboard && !customDates && store.usage != nil { dateRangeButton }
+            if hasMultipleDevices && !customDates {
                 deviceScopePicker
             }
             Text(store.lastUpdated)
@@ -2996,6 +3029,7 @@ struct PanelView: View {
             ) {
                 copyUsageImage()
             }
+            .disabled(customDates)
             IconButton(icon: "arrow.clockwise", label: L("刷新")) { store.refresh() }
             IconButton(icon: "power", label: L("退出")) { NSApp.terminate(nil) }
         }

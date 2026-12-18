@@ -23,6 +23,34 @@ class DashboardCacheTests(unittest.TestCase):
             r"DashboardRepository\.shared\.load\(\.all, force: true\)",
         )
 
+    def test_date_range_includes_both_days_and_counts_subsets_once(self):
+        tools = {
+            "gemini": {
+                "2025-12-30": {"in": 999},
+                "2025-12-31": {"in": 100, "cached": 90, "out": 7, "thoughts": 3, "cost": 0.5,
+                               "models": {"gemini-3-pro": {"in": 100, "cached": 90, "out": 7, "thoughts": 3}}},
+                "2026-01-02": {"in": 999},
+            },
+            "codex": {"2026-01-01": {"in": 30, "cached": 10, "out": 8, "reason": 5}},
+            "opencode": {"2026-01-01": {"in": 2, "cr": 4, "cw": 1, "cost_cny": 0.25}},
+        }
+        with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": tools}):
+            result = USAGE.build_date_range("2025-12-31", "2026-01-01")
+            self.assertEqual(result["daily"], {"2025-12-31": 110, "2026-01-01": 45})
+            self.assertEqual(result["tools"]["gemini"]["cost"], 0.5)
+            self.assertEqual(result["tools"]["gemini"]["input"], 10)
+            self.assertEqual(result["tools"]["codex"]["tokens"], 38)
+            self.assertEqual(result["tools"]["opencode"]["cache"], 5)
+            self.assertEqual(result["tools"]["opencode"]["cost_cny"], 0.25)
+            self.assertEqual(sum(row["tokens"] for row in result["models"].values()), 110)
+            single = USAGE.build_date_range("2026-01-01", "2026-01-01")
+            self.assertEqual(single["daily"], {"2026-01-01": 45})
+            self.assertEqual(USAGE.build_date_range("2026-02-01", "2026-02-02")["tools"], {})
+            with self.assertRaises(ValueError):
+                USAGE.build_date_range("2026-01-02", "2026-01-01")
+            with self.assertRaises(ValueError):
+                USAGE.build_date_range("2026-02-30", "2026-03-01")
+
     def test_dashboard_days_are_cached_only_when_changed(self):
         cache = {"_dirty": False}
         days = {"2026-07-16": {"tokens": 321, "sessions": {"session-1"}}}

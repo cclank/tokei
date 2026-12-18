@@ -20322,6 +20322,39 @@ def update_unknown():
     return 0
 
 
+def build_date_range(start, end):
+    """Read local ledger days, including both dates, without rerunning scanners."""
+    start, end = date.fromisoformat(start).isoformat(), date.fromisoformat(end).isoformat()
+    if start > end:
+        raise ValueError("Start date is after end date")
+    tools, models, daily = {}, {}, {}
+
+    def add(rows, name, usage, tokens):
+        row = rows.setdefault(name, {"tokens": 0, "cost": 0.0, "cost_cny": 0.0})
+        row["tokens"] += tokens
+        for field in ("cost", "cost_cny"):
+            row[field] += usage.get(field, 0) or 0
+        return row
+
+    for tool, days in _load_ledger()["tools"].items():
+        for key, day in days.items():
+            if not start <= key <= end:
+                continue
+            tokens = _ledger_token_sum(day, tool)
+            if not tokens and not day.get("cost") and not day.get("cost_cny"):
+                continue
+            daily[key] = daily.get(key, 0) + tokens
+            row = add(tools, tool, day, tokens)
+            # cached is part of input; cr and cw are separate ledger buckets.
+            cached = day.get("cached", 0)
+            row["input"] = row.get("input", 0) + day.get("in", 0) - cached
+            row["cache"] = row.get("cache", 0) + cached + day.get("cr", 0) + day.get("cw", 0)
+            row["reason"] = row.get("reason", 0) + day.get("reason", 0) + day.get("thoughts", 0)
+            for model, usage in (day.get("models") or {}).items():
+                add(models, nice_model(model), usage, _ledger_token_sum(usage, tool))
+    return {"tools": tools, "models": models, "daily": daily}
+
+
 def _arg_period(default="all"):
     period = default
     for i, a in enumerate(sys.argv):
@@ -22792,7 +22825,14 @@ if __name__ == "__main__":
         sys.exit(update_unknown())
     if "--import-grok-bot-usage" in sys.argv:
         sys.exit(import_grok_bot_export())
-    if "--dashboard" in sys.argv:
+    if "--date-range" in sys.argv:
+        index = sys.argv.index("--date-range")
+        try:
+            start, end = sys.argv[index + 1:index + 3]
+            print(json.dumps(build_date_range(start, end), ensure_ascii=False))
+        except ValueError as error:
+            sys.exit(f"--date-range YYYY-MM-DD YYYY-MM-DD: {error}")
+    elif "--dashboard" in sys.argv:
         dashboard()
     elif "--quota-detail" in sys.argv:
         quota_detail()

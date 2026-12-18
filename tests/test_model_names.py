@@ -27,6 +27,34 @@ class ModelNameTests(unittest.TestCase):
                                                expected[0] * 0.2 + expected[2] * 0.6 + expected[1] * 0.015)
         self.assertEqual(USAGE.nice_model("openai/gpt-6-astra-pro"), "GPT-6 Astra Pro")
 
+    def test_codex_sync_id_is_stable_across_price_catalogs(self):
+        model = "gpt-9.1-terra"
+        model_id = "openai/" + model
+        usage = {model: {"in": 100, "cost": 0.25}}
+
+        def snapshot(catalog):
+            with mock.patch.object(USAGE, "_PRICING_DB", catalog), \
+                 mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+                return USAGE._format_token_models(usage, price_model=USAGE._codex_price_model)[0]
+
+        old = snapshot({})
+        new = snapshot({model_id: {"in": 2, "out": 10, "cache_read": 0.1}})
+        self.assertEqual((old["model_id"], new["model_id"]), (model_id, model_id))
+        self.assertEqual(old["pref"], "GPT-6.1 Terra")
+        self.assertIsNone(new["pref"])
+        for row in (old, new):
+            self.assertEqual((row["in"], row["cost"]), (100, 0.25))
+
+    def test_gpt_aliases_do_not_absorb_an_explicit_other_provider(self):
+        models = {
+            "gpt-9.1-terra": {"in": 10},
+            "openai/gpt-9.1-terra": {"in": 20},
+            "other/gpt-9.1-terra": {"in": 40},
+        }
+        rows = USAGE._format_token_models(models, include_prices=False)
+        self.assertEqual({row["model_id"]: row["in"] for row in rows},
+                         {"openai/gpt-9.1-terra": 30, "other/gpt-9.1-terra": 40})
+
     def test_alias_buckets_merge_without_changing_usage_or_cost(self):
         models = {
             "gpt-6-astra": {"in": 100, "out": 10, "cr": 900, "cw": 2, "reason": 4, "cost": 6.2},

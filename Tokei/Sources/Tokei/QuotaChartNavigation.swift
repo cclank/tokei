@@ -56,6 +56,7 @@ struct QuotaInputRegion: NSViewRepresentable {
         weak var pointer: QuotaPointer?
         private var anchor: Double?
         private var lastPinch = -Double.infinity
+        private var pinching = false
         private var monitor: Any?
         private var dragX: CGFloat?
         private var pending: QuotaViewport?
@@ -78,6 +79,7 @@ struct QuotaInputRegion: NSViewRepresentable {
             monitor = nil
             anchor = nil
             lastPinch = -Double.infinity
+            pinching = false
             cancelPending()
         }
 
@@ -106,12 +108,20 @@ struct QuotaInputRegion: NSViewRepresentable {
                 enqueue(current.transformed(shift: (origin - point.x) / width, now: now))
                 return true
             }
-            let time = ProcessInfo.processInfo.systemUptime
+            // Use the input timestamp. Busy rendering can delay delivery of both events.
+            let time = event.timestamp
             let inside = bounds.contains(point) && visibleRect.contains(point)
             let continuing = event.type == .magnify && !event.phase.contains(.began)
                 && anchor != nil && (!event.phase.isEmpty || time - lastPinch < 0.5)
-            // Absorb interleaved and trailing trackpad deltas even at a plot edge.
-            if inside && event.type == .scrollWheel && time - lastPinch < 0.24 { return true }
+            // A pause during a phased pinch isn't an end event. Keep the short grace
+            // interval for unphased gestures and momentum after release. A new scroll
+            // gesture or a click recovers even if the system dropped the end event.
+            if event.type == .scrollWheel && inside {
+                if time - lastPinch < 0.24 { return true }
+                if pinching && !event.phase.contains(.began) && time - lastPinch < 2 { return true }
+                pinching = false
+                anchor = nil
+            }
             guard inside || continuing else { return false }
             switch event.type {
             case .magnify:
@@ -120,7 +130,9 @@ struct QuotaInputRegion: NSViewRepresentable {
                 if !continuing { anchor = pointer?.fraction ?? (point.x - bounds.minX) / width }
                 lastPinch = time
                 enqueue(current.transformed(scale: scale, anchor: anchor ?? 0.5, now: now))
-                if !event.phase.intersection([.ended, .cancelled]).isEmpty { anchor = nil }
+                let ended = !event.phase.intersection([.ended, .cancelled]).isEmpty
+                pinching = !event.phase.isEmpty && !ended
+                if ended { anchor = nil }
             case .scrollWheel:
                 let dx = event.scrollingDeltaX
                 // Vertical gestures belong to the enclosing scroll view even over the plot.
@@ -128,6 +140,9 @@ struct QuotaInputRegion: NSViewRepresentable {
                 let pixels = event.hasPreciseScrollingDeltas ? dx : dx * 12
                 enqueue(current.transformed(shift: -pixels / width, now: now))
             case .leftMouseDown:
+                anchor = nil
+                pinching = false
+                lastPinch = -Double.infinity
                 dragX = point.x
                 if event.clickCount == 2 { enqueue(QuotaViewport()) }
             default: return false

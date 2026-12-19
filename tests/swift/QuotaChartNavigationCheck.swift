@@ -18,7 +18,10 @@ private final class ProbeEvent: NSEvent {
     override var scrollingDeltaX: CGFloat { dx }
     override var scrollingDeltaY: CGFloat { dy }
     override var hasPreciseScrollingDeltas: Bool { true }
-    override var phase: NSEvent.Phase { .changed }
+    var inputTime: TimeInterval = 100
+    var inputPhase: NSEvent.Phase = .changed
+    override var timestamp: TimeInterval { inputTime }
+    override var phase: NSEvent.Phase { inputPhase }
 }
 @main struct QuotaChartNavigationCheck {
     @MainActor static func main() {
@@ -88,6 +91,7 @@ private final class ProbeEvent: NSEvent {
         precondition(abs(zoomed.bounds(now: now).lowerBound.addingTimeInterval(zoomed.duration * 0.25).timeIntervalSince(zoomCenter)) < 1)
         probe.kind = .scrollWheel
         probe.dy = 25
+        probe.inputTime += 0.48  // Interleaved scroll arrives after the old 240ms grace period.
         app.sendEvent(probe); settle()
         precondition(current == zoomed, "scroll noise during pinch moved the chart")
         probe.dy = 0
@@ -95,13 +99,27 @@ private final class ProbeEvent: NSEvent {
         region.pointer?.fraction = 0.8
         probe.pos.x += 120
         // A pause within the same gesture must not replace its initial anchor.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+        probe.inputTime += 0.55
         probe.scale = -0.1
         app.sendEvent(probe); settle()
         precondition(current.duration > zoomed.duration)
         let newCenter = current.bounds(now: now).lowerBound.addingTimeInterval(current.duration * 0.25)
         precondition(abs(newCenter.timeIntervalSince(zoomCenter)) < 1, "pinch changed anchor")
         probe.pos.x -= 120
+        probe.inputPhase = .ended
+        probe.scale = 0
+        app.sendEvent(probe); settle()
+        probe.kind = .scrollWheel
+        probe.inputPhase = .changed
+        probe.inputTime += 0.10
+        let released = current
+        precondition(region.handle(probe))
+        settle()
+        precondition(current == released, "post-pinch momentum moved the chart")
+        probe.inputTime += 0.25
+        precondition(region.handle(probe))
+        settle()
+        precondition(current != released, "horizontal scrolling remained blocked after release")
         let fixed = current
         probe.kind = .scrollWheel
         probe.dy = 200

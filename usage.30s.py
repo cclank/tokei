@@ -17682,6 +17682,10 @@ def scan_deveco(bounds, cache):
         entry = fc.get(cache_key) or {}
         if (entry.get("sig") != signature or entry.get("version") != _DEVECO_SCAN_VERSION):
             try:
+                # 不把任意配置文件或损坏文件交给 SQLite，尤其避免在 Windows 上持有无效库的句柄。
+                with open(db_path, "rb") as source:
+                    if source.read(16) != b"SQLite format 3\0":
+                        raise ValueError("Invalid DevEco SQLite header")
                 days, _ = _scan_opencode_database(db_path, recorded_cost_only=True)
             except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
                 # 数据库临时不可读时沿用同一文件的快照，下轮重试。

@@ -74,8 +74,15 @@ class DevEcoCodeTests(unittest.TestCase):
                     self.assertEqual((daily["deveco"], daily["total"]), (0.85, 0.85))
                 finally:
                     connection.close()
+                with mock.patch.object(USAGE, "_sqlite_signature", return_value="locked"), \
+                        mock.patch.object(USAGE, "_scan_opencode_database",
+                                          side_effect=sqlite3.OperationalError("locked")) as reader:
+                    self.assertEqual(USAGE.token_total(scan()), 80)
+                    reader.assert_called_once()
                 db.write_bytes(b"corrupt database")
-                self.assertEqual(USAGE.token_total(scan()), 80)
+                with mock.patch.object(USAGE, "_scan_opencode_database",
+                                       side_effect=AssertionError("invalid SQLite file opened")):
+                    self.assertEqual(USAGE.token_total(scan()), 80)
                 db.unlink()
                 history = scan()
                 self.assertEqual(USAGE.token_total(history), 80)

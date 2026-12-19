@@ -110,6 +110,31 @@ class ClaudeSideUsageTests(unittest.TestCase):
         opus = self.scan()["models"][OPUS]
         self.assertEqual((opus["in"], opus["out"], opus["cr"], opus["cw"]), (150, 30, 5000, 50))
 
+    def test_cost_state_model_spelled_differently_is_not_counted_twice(self):
+        logged = "deepseek-v4-1-flash-1214"
+        spellings = ("deepseek/deepseek-v4.1-flash-1214", "DeepSeek-V4.1-Flash-1214",
+                     "deepseek-v4.1-flash-1214[1M]")
+        for index, spelled in enumerate(spellings):
+            session = f"alias-{index}"
+            self.write(f"project/{session}.jsonl", [
+                assistant(session, self.now, model=logged, inp=100, out=10, cr=1000),
+                cost_state(session, {spelled: {"in": 120, "out": 10, "cr": 1000}}),
+            ])
+        usage = self.scan()
+        # 每个会话只补 cost-state 比消息多出的 20 个输入，且归到消息里的模型名下
+        self.assertEqual(list(usage["models"]), [logged])
+        self.assertEqual((usage["in"], usage["out"], usage["cr"]), (360, 30, 3000))
+
+    def test_cost_state_keeps_different_model_versions_apart(self):
+        self.write("project/versions.jsonl", [
+            assistant("m1", self.now, model="deepseek-v4.1-flash-1017", inp=100),
+            cost_state("versions", {"deepseek-v4.1-flash-1017": {"in": 100},
+                                    "deepseek-v4.1-flash-1214": {"in": 40}}),
+        ])
+        models = self.scan()["models"]
+        self.assertEqual(models["deepseek-v4.1-flash-1017"]["in"], 100)
+        self.assertEqual(models["deepseek-v4.1-flash-1214"]["in"], 40)
+
     def test_message_and_side_web_searches_are_each_charged_once(self):
         self.write("project/search.jsonl", [
             assistant("m1", self.now, model=HAIKU, inp=10, searches=1),

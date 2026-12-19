@@ -2941,16 +2941,20 @@ def _dedupe_claude_events(file_events):
 
 
 _CLAUDE_SIDE_FIELDS = ("in", "out", "cr", "cw", "cw5", "cw1", "ws")
-_CLAUDE_ACCOUNTING_VERSION = 2
+_CLAUDE_ACCOUNTING_VERSION = 3
 
 
-def _claude_normalize_cost_usage(usage):
-    """把 cost-state 的 modelUsage 按基础模型名合并（如 claude-opus-5-5[1m] → claude-opus-5-5）。"""
+def _claude_normalize_cost_usage(usage, spelling=None):
+    """把 cost-state 的 modelUsage 按基础模型名合并（如 claude-opus-5-5[1m] → claude-opus-5-5）。
+
+    spelling：{归并键: 消息里的写法}，给了就把同一模型的其他写法归到消息用的名字下。"""
     merged = {}
     for raw_model, u in (usage or {}).items():
         if not isinstance(u, dict):
             continue
         model = _claude_base_model(raw_model) or raw_model
+        if spelling:
+            model = spelling.get(_model_merge_key(model), model)
         cur = merged.get(model)
         if cur is None:
             merged[model] = dict(u)
@@ -3130,12 +3134,19 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
             timed_subs.append((dt.timestamp(), e))
     name = os.path.basename(path)
     result = []
-    prev = _claude_normalize_cost_usage(initial_base) if initial_base else {}
+    # cost-state 的键名和消息里的模型名写法可能不同（带不带 provider 前缀、大小写、「.」与「-」），
+    # 按原名扣减会一条也对不上，整段用量再记一遍。对得上归并键的，一律改用消息里的写法。
+    spelling = {}
+    for e in own + [e for _, e in timed_subs]:
+        model = _claude_base_model(e.get("model") or "unknown") or "unknown"
+        spelling.setdefault(_model_merge_key(model), model)
+
+    prev = _claude_normalize_cost_usage(initial_base, spelling)
     prev_line, prev_at = 0, initial_at
     skip_keys = set(inherited_keys) if inherited_keys else set()
     for state in states:
         line, at = state.get("line", 0), state.get("at")
-        usage = _claude_normalize_cost_usage(state.get("usage"))
+        usage = _claude_normalize_cost_usage(state.get("usage"), spelling)
         if not usage and prev_line == 0 and prev:
             continue
         restart = any(
@@ -3153,6 +3164,7 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         logged = {}
         for _, e in _dedupe_claude_events((path, e) for e in segment):
             model_key = _claude_base_model(e.get("model") or "unknown") or "unknown"
+            model_key = spelling.get(_model_merge_key(model_key), model_key)
             total = logged.setdefault(model_key, dict.fromkeys(_CLAUDE_SIDE_FIELDS, 0))
             for key in _CLAUDE_SIDE_FIELDS:
                 total[key] += int(e.get(key) or 0)

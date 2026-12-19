@@ -20,6 +20,19 @@ struct QuotaHistorySnapshotCheck {
         precondition(value(idA, 60) == 90 && value(idA, 120) == 80 && value(idA, 60) == 90)
         precondition(value(idB, 120) == 5 && value("", 120) == 35)
         precondition(accounts.antigravitySnapshot(for: idB).points.count == 2)
+        // A full week may repeat the same keys in every minute. Keep distinct
+        // late arrivals, ignore malformed IDs and never index five-hour windows.
+        let idC = String(repeating: "c", count: 64)
+        let idD = String(repeating: "d", count: 64)
+        let frequent = [idA + ":" + key: 90.0, idB + ":" + key: 15.0,
+                        idD + ":antigravity-gemini-5h": 60.0, "bad:" + key: 22.0]
+        var weekRows = (0..<10080).map { QuotaHistoryPoint(timestamp: $0 * 60, antigravityRemaining: frequent) }
+        weekRows.append(QuotaHistoryPoint(timestamp: 604800, antigravityRemaining: [idC + ":" + key: 47]))
+        let accountWeek = QuotaHistorySnapshot(sortedPoints: weekRows)
+        precondition(accountWeek.antigravityIDs == [idA, idB, idC])
+        precondition(accountWeek.antigravitySnapshot(for: idA).points.count == 10080)
+        precondition(accountWeek.antigravitySnapshot(for: idC).points.first?.antigravityRemaining?[key] == 47)
+        precondition(accountWeek.antigravitySnapshot(for: idB).points.last?.antigravityRemaining?[key] == 15)
         let iso = ISO8601DateFormatter()
         var ny = Calendar(identifier: .gregorian)
         ny.timeZone = TimeZone(identifier: "America/New_York")!

@@ -121,16 +121,19 @@ final class QuotaHistorySnapshot {
     // Scope once per snapshot and selected account, never once per hover or zoom.
     private var scoped: (id: String, snapshot: QuotaHistorySnapshot)?
     lazy var antigravityIDs: [String] = {
-        var ids = Set<String>()
+        // Each minute usually repeats the same handful of account/window keys.
+        // Validate each distinct key once rather than once per sample on the UI thread.
+        var keys = Set<String>()
         for point in points {
-            guard let readings = point.antigravityRemaining else { continue }
-            for key in readings.keys where key.hasSuffix("-weekly") {
-                if let separator = key.firstIndex(of: ":") {
-                    let id = key[..<separator]
-                    if id.utf8.count == 64 && id.allSatisfy({ $0.isHexDigit }) { ids.insert(String(id)) }
-                } else if key.hasPrefix("antigravity-") {
-                    ids.insert("")
-                }
+            if let readings = point.antigravityRemaining { keys.formUnion(readings.keys) }
+        }
+        var ids = Set<String>()
+        for key in keys where key.hasSuffix("-weekly") {
+            if let separator = key.firstIndex(of: ":") {
+                let id = key[..<separator]
+                if id.utf8.count == 64 && id.allSatisfy({ $0.isHexDigit }) { ids.insert(String(id)) }
+            } else if key.hasPrefix("antigravity-") {
+                ids.insert("")
             }
         }
         return ids.sorted()

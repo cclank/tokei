@@ -125,6 +125,10 @@ button.panel-brand {
 }
 
 .panel-scroll {
+  /* Keep scrolling and its shadowed cards on a compositor layer. */
+  will-change: transform;
+  isolation: isolate;
+  scrollbar-gutter: stable;
   flex: 1;
   min-height: 0;
   overflow-y: auto;

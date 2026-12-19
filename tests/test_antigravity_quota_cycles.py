@@ -135,6 +135,25 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.assertEqual(cycles["antigravity-gemini-weekly"]["used_pct"], .5)
         self.assertTrue(cycles["antigravity-gemini-weekly"]["projection_available"])
 
+    def test_mixed_usage_does_not_reassign_the_current_cycle_or_lose_history(self):
+        payload = self.payload()
+        cache = self.cache([self.event("before-switch")])
+        original = self.cycles(payload, cache)
+        self.assertTrue(original["antigravity-gemini-weekly"]["projection_available"])
+        before = USAGE._load_quota_anchors()
+        quota = payload["antigravity"]
+        quota.update(accounts=[{"account_id": "a"}, {"account_id": "b"}], mixed_since=self.now)
+        quota["windows"][0]["used_pct"] = 99
+        self.assertEqual(self.cycles(payload, cache), {})
+        self.assertEqual(USAGE._load_quota_anchors(), before)
+        quota["accounts"] = [{"account_id": "b"}]
+        self.assertEqual(self.cycles(payload, cache), {})
+        self.assertEqual(USAGE._load_quota_anchors(), before)
+        self.now += 7 * 86400
+        quota["mixed_since"] = self.now
+        completed = self.all_cycles(payload, {})
+        self.assertTrue(any(row["tokens"] == 125 and not row["current"] for row in completed))
+
     def test_live_reset_restores_whole_week_after_a_temporary_later_zero(self):
         payload = self.payload()
         window = payload["antigravity"]["windows"][0]
@@ -216,6 +235,46 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.cycles(payload, self.cache([]))
         anchor, = USAGE._load_quota_anchors()[key]
         self.assertEqual((anchor["first_seen"], anchor["last_seen"]), (quota["updated"], quota["updated"]))
+
+    def test_warm_retention_skips_rows_and_repairs_replaced_or_deleted_history(self):
+        cache = self.cache([self.event("one")])
+
+        def retain():
+            USAGE._remember_antigravity_quota_usage(cache["gemini"], self.now, scan_cache=cache)
+
+        retain()
+        history = Path(USAGE._ANTIGRAVITY_QUOTA_USAGE_FILE)
+        # A subsequent collector reads the checkpoint from its on-disk cache manifest.
+        with mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(self.tmp.name) / "scan.json")):
+            USAGE._save_scan_cache(cache)
+            cache, damaged = USAGE._read_scan_cache_file()
+        self.assertFalse(damaged)
+        cache["_dirty"] = False
+        with mock.patch.object(USAGE.json, "load", side_effect=AssertionError("reread warm history")):
+            retain()
+        self.assertFalse(cache["_dirty"])
+
+        # A concurrent writer retained another session. Keep that session during the next refresh.
+        other = self.cache([self.event("two")], "two")["gemini"]
+        next(iter(other.values()))["sid"] = "another-session"
+        USAGE._remember_antigravity_quota_usage(other, self.now)
+        retain()
+        self.assertEqual(len(json.loads(history.read_bytes())["events"]), 2)
+        for damage in (None, b"broken"):
+            if damage is None:
+                history.unlink()
+            else:
+                history.write_bytes(damage)
+            retain()
+            self.assertEqual(len(json.loads(history.read_bytes())["events"]), 1)
+
+        entry = next(iter(cache["gemini"].values()))
+        entry.update(sig="updated", mtime=3, events=[self.event("one", 300)])
+        with mock.patch.object(USAGE.os, "replace", side_effect=OSError("write failed")):
+            retain()
+        retain()
+        rows = USAGE._remember_antigravity_quota_usage({}, self.now)
+        self.assertEqual([row[2] for row in rows.values()], [300])
 
     def test_delayed_snapshot_cannot_replace_a_newer_event_but_can_backfill_missing_ids(self):
         latest = self.cache([self.event("same", 200)], "latest")["gemini"]

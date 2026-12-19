@@ -1,7 +1,7 @@
 // 活跃热力（DashboardView 的 heatmapSection）：周 = 最近 7 天竖条，月 = 35 天、年 = 371 天的
 // 周一起始方格；点格子展开当天各工具的明细卡（HeatDetailCard）。
 import { CircleX } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as Fmt from "../../lib/fmt";
 import { L } from "../../lib/i18n";
 import { fill, fs, rgba, T, Theme, type RGB } from "../../ui/theme";
@@ -265,28 +265,34 @@ function HeatGrid({
     if (el) el.scrollLeft = el.scrollWidth;
   }, [range]);
 
-  const today = new Date();
   const totalDays = range === 1 ? 35 : 371;
-  const start = addDays(today, -(totalDays - 1));
-  const activity = new Map(daily.map((d) => [d.date, n(d.tokens)]));
-  const maxActivity = daily.length ? Math.max(...daily.map((d) => n(d.tokens))) : 1;
-  const dayLabels = Fmt.weekdayLabels();
-
-  // 周一 = 第 0 行
-  const startWeekday = (start.getDay() + 6) % 7;
-  const columns: (string | null)[][] = [];
-  for (let i = 0; i < totalDays; i++) {
-    const offset = startWeekday + i;
-    const row = offset % 7;
-    const col = Math.floor(offset / 7);
-    if (!columns[col]) columns[col] = Array<string | null>(7).fill(null);
-    columns[col][row] = ymd(addDays(start, i));
-  }
-
   const cellSize = range === 1 ? 20 : 12;
   const gap = range === 1 ? 3 : 2;
   const radius = range === 1 ? 4 : 2.5;
-
+  const stride = cellSize + gap;
+  const dayLabels = Fmt.weekdayLabels();
+  const endDay = ymd(new Date());
+  const {dates, paths} = useMemo(() => {
+    const start = addDays(new Date(endDay + "T12:00:00"), 1 - totalDays);
+    const offset = (start.getDay() + 6) % 7;
+    const dates = Array<string | null>(Math.ceil((totalDays + offset) / 7) * 7).fill(null);
+    const activity = new Map(daily.map(d => [d.date, n(d.tokens)]));
+    const max = daily.reduce((high, day) => Math.max(high, n(day.tokens)), 0);
+    const paths = new Map<string, string>();
+    // One SVG path per fill color, independent of how many dates are shown.
+    const edge = cellSize - 2 * radius;
+    const arc = `a${radius},${radius} 0 0 1 `;
+    const tile = `h${edge}${arc}${radius},${radius}v${edge}${arc}-${radius},${radius}h-${edge}${arc}-${radius},-${radius}v-${edge}${arc}${radius},-${radius}z`;
+    for (let i = 0; i < dates.length; i++) {
+      const day = i >= offset && i < offset + totalDays ? ymd(addDays(start, i-offset)) : null;
+      dates[i] = day;
+      const color = heatColor(day ? activity.get(day) ?? 0 : 0, max);
+      const x = Math.floor(i / 7) * stride + radius, y = i % 7 * stride;
+      paths.set(color, (paths.get(color) ?? "") + `M${x},${y}${tile}`);
+    }
+    return { dates, paths };
+  }, [daily, endDay, totalDays, stride, cellSize, radius]);
+  const selectedIndex = selected == null ? -1 : dates.indexOf(selected);
   return (
     <div style={{ display: "flex", alignItems: "flex-start", gap: 4 }}>
       <div style={{ display: "flex", flexDirection: "column", gap, flex: "none" }}>
@@ -310,24 +316,26 @@ function HeatGrid({
         ))}
       </div>
       <div ref={scrollRef} className="dash-hscroll" style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ display: "flex", gap, width: "max-content" }}>
-          {columns.map((column, c) => (
-            <div key={c} style={{ display: "flex", flexDirection: "column", gap }}>
-              {column.map((ds, r) => (
-                <HeatCell
-                  key={r}
-                  size={cellSize}
-                  radius={radius}
-                  color={heatColor(ds ? (activity.get(ds) ?? 0) : 0, maxActivity)}
-                  selected={ds != null && selected === ds}
-                  border={2}
-                  onClick={ds ? () => onSelect(ds) : undefined}
-                />
-              ))}
-            </div>
-          ))}
-          <div style={{ width: 1, height: 1, flex: "none" }} />
-        </div>
+        <svg role="group" aria-label={L("活跃热力")} tabIndex={0}
+          width={dates.length / 7 * stride - gap} height={7 * stride - gap}
+          style={{ display: "block", cursor: "pointer" }}
+          onClick={event => {
+            const rect = event.currentTarget.getBoundingClientRect();
+            const x = event.clientX - rect.left, y = event.clientY - rect.top;
+            const day = dates[Math.floor(x / stride) * 7 + Math.floor(y / stride)];
+            if (day && x % stride < cellSize && y % stride < cellSize) onSelect(day);
+          }}
+          onKeyDown={event => {
+            const step: Record<string, number> = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
+            if (!(event.key in step)) return;
+            event.preventDefault();
+            const day = selectedIndex < 0 ? endDay : dates[selectedIndex + step[event.key]];
+            if (day) onSelect(day);
+          }}>
+          {Array.from(paths, ([fill, d]) => <path key={fill} fill={fill} d={d} />)}
+          {selectedIndex >= 0 && <rect x={Math.floor(selectedIndex / 7) * stride + 1} y={selectedIndex % 7 * stride + 1}
+            width={cellSize-2} height={cellSize-2} rx={radius-1} fill="none" stroke={rgba(Theme.claude)} strokeWidth={2} />}
+        </svg>
       </div>
     </div>
   );

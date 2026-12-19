@@ -816,3 +816,6 @@
 "已自动统计 Token 和速度，仅保存在本机" = "Tokens and speed are tracked on this Mac only.";
 "等待 Muse 的下一条回复" = "Waiting for the next Muse reply";
 "等待 Muse 主聊天记录" = "Waiting for Muse chat history";
+
+"未归属" = "Unassigned";
+"Antigravity 周额度按账号记录。本周期的本机 Token 无法区分账号，暂不预测。" = "Antigravity weekly quotas are tracked per account. Local tokens cannot be attributed to a single account this cycle, so no forecast is shown.";

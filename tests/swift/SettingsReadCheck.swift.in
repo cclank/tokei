@@ -1,0 +1,70 @@
+import Foundation
+
+@propertyWrapper final class Field<T> {
+    private var value: T
+    var onRead: (() -> Void)?
+    var projectedValue: Field<T> { self }
+    var wrappedValue: T {
+        get { onRead?(); return value }
+        set { value = newValue }
+    }
+    init(wrappedValue: T) { value = wrappedValue }
+}
+
+enum SyncManager {
+    static let configAllowed = DispatchSemaphore(value: 0)
+    static var settings = ["sub2api_base_url": "saved-url", "zai_region": "bigmodel-cn"]
+    static func providerSettings() -> [String: String] {
+        if !Thread.isMainThread { precondition(configAllowed.wait(timeout: .now() + 5) == .success) }
+        return settings
+    }
+}
+
+enum Secret { case sub2api, zai, minimax }
+enum ProviderCredentialStore {
+    static let keysAllowed = DispatchSemaphore(value: 0)
+    static func token(for key: Secret) -> String? {
+        if key == .sub2api && !Thread.isMainThread {
+            precondition(keysAllowed.wait(timeout: .now() + 5) == .success)
+            return "background"
+        }
+        return key == .minimax ? "saved" : nil
+    }
+}
+
+struct Settings {
+    @Field var providerReadID = UUID()
+    @Field var providerReadPending = false
+    @Field var providerConfigPending = false
+    @Field var sub2APIBaseURL = ""
+    @Field var zaiRegion = "global"
+    @Field var sub2APIKeyStored = false
+    @Field var zaiKeyStored = false
+    @Field var miniMaxKeyStored = false
+    // LOAD_PROVIDER_SETTINGS
+}
+
+func waitFor(_ condition: () -> Bool) {
+    let deadline = Date().addingTimeInterval(5)
+    while !condition(), Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.002))
+    }
+    precondition(condition())
+}
+
+let form = Settings()
+form.loadProviderSettings(inBackground: true)
+precondition(form.providerReadPending && form.providerConfigPending)
+form.sub2APIBaseURL = "user-edit"
+SyncManager.configAllowed.signal()
+waitFor { !form.providerConfigPending }
+precondition(form.sub2APIBaseURL == "user-edit" && form.zaiRegion == "bigmodel-cn" && form.providerReadPending)
+// Saving while the original keychain request is pending must win.
+SyncManager.settings["sub2api_base_url"] = "new-url"
+form.loadProviderSettings()
+precondition(form.sub2APIBaseURL == "new-url" && !form.sub2APIKeyStored && form.miniMaxKeyStored)
+var checkedOlderRequest = false
+form.$providerReadID.onRead = { checkedOlderRequest = true }
+ProviderCredentialStore.keysAllowed.signal()
+waitFor { checkedOlderRequest }
+precondition(!form.providerReadPending && !form.sub2APIKeyStored)

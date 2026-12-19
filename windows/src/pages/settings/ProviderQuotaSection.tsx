@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { L } from "../../lib/i18n";
 import { deleteSecret, hasSecret, readTokeiConfig, setSecret, updateTokeiConfig, type SecretProvider } from "../../lib/native";
 import { getPref } from "../../lib/prefs";
-import { useUsageStore } from "../../lib/store";
+import { useRefreshUsage } from "../../lib/store";
 import { ThinDivider } from "../../ui/kit";
 import { fs, rgba, T, Theme, type RGB } from "../../ui/theme";
 import { CARDS } from "../../cards/registry";
@@ -63,7 +63,7 @@ function ClearButton({ title, onClick }: { title: string; onClick: () => void })
 }
 
 export function ProviderQuotaSection() {
-  const { refresh } = useUsageStore();
+  const refresh = useRefreshUsage();
   const [sub2APIBaseURL, setSub2APIBaseURL] = useState("");
   const [sub2APIKey, setSub2APIKey] = useState("");
   const [sub2APIKeyStored, setSub2APIKeyStored] = useState(false);

@@ -25,7 +25,7 @@ private actor DateRangeLedgerReader {
         }
         let result = DataLoader.runScriptRaw(args: ["--date-range", from, to, "--local-only"])
         guard result.exitCode == 0, !result.timedOut,
-              let report = try? JSONDecoder().decode(DateRangeUsage.self, from: Data(result.stdout.utf8))
+              let report = try? JSONDecoder().decode(DateRangeUsage.self, from: result.stdoutData)
         else { return nil }
         if let modified { cached = (from, to, modified, report) }
         return report

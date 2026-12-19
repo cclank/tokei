@@ -136,8 +136,7 @@ export function isChinese(): boolean {
   return currentLanguage() === "zh";
 }
 
-function lookup(key: string): string {
-  const lang = currentLanguage();
+function lookup(key: string, lang = currentLanguage()): string {
   if (lang === "zh") return key;
   const own = table(lang)[key];
   if (own !== undefined) return own;
@@ -163,6 +162,7 @@ export function L(key: string, ...args: unknown[]): string {
   return args.length ? format(value, args) : value;
 }
 
+const templateCJK = /[一-鿿]/;
 let dataPatterns: { key: string; regex: RegExp }[] | null = null;
 
 function patterns() {
@@ -171,7 +171,7 @@ function patterns() {
   for (const key of Object.keys(table("en"))) {
     if (!key.includes("%@")) continue;
     const pieces = key.split("%@");
-    if (!/[一-鿿]/.test(pieces.join(""))) continue;
+    if (!templateCJK.test(pieces.join(""))) continue;
     const body = pieces
       .map((piece) => piece.replace(/%%/g, "%").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
       .join("(.+?)");
@@ -184,15 +184,21 @@ function patterns() {
 
 /** 翻译采集器给的中文文案（额度窗口名、成就描述……），查不到时套带 %@ 的模板。 */
 export function data(text: string): string {
-  if (!text || currentLanguage() === "zh") return text;
-  const exact = lookup(text);
+  return dataInLanguage(text, currentLanguage());
+}
+
+function dataInLanguage(text: string, lang: Lang): string {
+  if (!text || lang === "zh") return text;
+  const exact = lookup(text, lang);
   if (exact !== text) return exact;
+  // Every template has at least one literal CJK character. Model IDs commonly have none.
+  if (!templateCJK.test(text)) return text;
   for (const { key, regex } of patterns()) {
     const match = regex.exec(text);
     if (!match) continue;
-    const translated = lookup(key);
+    const translated = lookup(key, lang);
     if (translated === key) return text;
-    return format(translated, match.slice(1).map((arg) => data(arg)));
+    return format(translated, match.slice(1).map((arg) => dataInLanguage(arg, lang)));
   }
   return text;
 }

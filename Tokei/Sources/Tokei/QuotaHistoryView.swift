@@ -51,6 +51,27 @@ struct QuotaHistoryView: View {
 
     @ObservedObject var history: QuotaHistoryStore
     let onLoad: () -> Void
+    var measuring = false
+    var antigravity: ProviderQuotaStat?
+    @State private var selectedAccount: String?
+
+    private var accountIDs: [String] {
+        let current = (antigravity?.accounts ?? []).compactMap { $0.historyID }
+        return Array(Set(history.snapshot.antigravityIDs + current)).sorted()
+    }
+
+    private var accountID: String {
+        let ids = accountIDs
+        if let selectedAccount, ids.contains(selectedAccount) { return selectedAccount }
+        let current = (antigravity?.accounts ?? []).filter { !$0.stale }.compactMap { $0.historyID }
+        return current.sorted().first ?? ids.first(where: { !$0.isEmpty }) ?? ""
+    }
+
+    private func accountTitle(_ id: String) -> String {
+        if id.isEmpty { return L("未归属") }
+        return antigravity?.accounts?.first(where: { $0.historyID == id })?.account ?? String(id.prefix(8))
+    }
+
     @ObservedObject private var detail = QuotaDetailRepository.shared
     @State private var tool: QuotaHistoryTool = .claude
     @State private var span: QuotaHistorySpan = .day
@@ -83,37 +104,23 @@ struct QuotaHistoryView: View {
 
     /// 有周期数据的工具,固定顺序 —— 免得刷新一次卡片就换个位置。
     private var cycleTools: [String] {
-        let present = Set((detail.payload?.cycles ?? []).map(\.tool))
-        return ["antigravity", "claude", "codex", "grok"].filter(present.contains)
+        detail.payload?.cycleIndex.tools ?? []
     }
 
     private var visibleCycleTools: [String] {
-        guard let cycleTool, cycleTools.contains(cycleTool) else { return cycleTools }
+        let available = cycleTools
+        guard let cycleTool, available.contains(cycleTool) else { return available }
         return [cycleTool]
     }
 
-    private func currentCycle(_ tool: String) -> QuotaCycle? {
-        (detail.payload?.cycles ?? []).first {
-            $0.tool == tool && $0.current &&
-                (tool != "antigravity" || $0.window_id == selectedAntigravityCycleWindow.rawValue)
-        }
-    }
-
-    private func completedCycles(_ tool: String) -> [QuotaCycle] {
-        (detail.payload?.cycles ?? [])
-            .filter { $0.tool == tool && !$0.current &&
-                (tool != "antigravity" || $0.window_id == selectedAntigravityCycleWindow.rawValue) }
-            .sorted { $0.start > $1.start }
-    }
-
     private var antigravityCycleWindows: [AntigravityHistoryWindow] {
-        let present = Set((detail.payload?.cycles ?? []).filter { $0.tool == "antigravity" }.compactMap(\.window_id))
+        guard let present = detail.payload?.cycleIndex.antigravityWindows else { return [] }
         return AntigravityHistoryWindow.allCases.filter { present.contains($0.rawValue) }
     }
 
     private var selectedAntigravityCycleWindow: AntigravityHistoryWindow {
-        antigravityCycleWindows.contains(antigravityCycleWindow)
-            ? antigravityCycleWindow : antigravityCycleWindows.first ?? .geminiWeek
+        let windows = antigravityCycleWindows
+        return windows.contains(antigravityCycleWindow) ? antigravityCycleWindow : windows.first ?? .geminiWeek
     }
 
     private var antigravityCyclePicker: some View {
@@ -138,7 +145,7 @@ struct QuotaHistoryView: View {
             }
             footnote
         }
-        .onAppear(perform: onLoad)
+        .onAppear(perform: measuring ? nil : onLoad)
     }
 
     @ViewBuilder
@@ -147,6 +154,14 @@ struct QuotaHistoryView: View {
         Card(tint: tool.tint, liftsOnHover: false) {
             VStack(alignment: .leading, spacing: 12) {
                 if tool == .antigravity {
+                    if accountIDs.count > 1 {
+                        Picker("Antigravity", selection: Binding(get: { accountID }, set: { selectedAccount = $0 })) {
+                            ForEach(accountIDs, id: \.self) { id in Text(verbatim: accountTitle(id)).tag(id) }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .frame(maxWidth: 340, alignment: .leading)
+                    }
                     Picker("Antigravity", selection: $antigravityWindow) {
                         ForEach(AntigravityHistoryWindow.allCases) { window in
                             Text(L(window.title)).tag(window)
@@ -160,11 +175,13 @@ struct QuotaHistoryView: View {
                 chartControls(frame)
                 if history.points.isEmpty {
                     emptyState
+                } else if measuring {
+                    Color.clear.frame(height: QuotaHistoryChart.height)
                 } else {
                     // Keep the input region mounted even when panning through a gap.
                     quotaChart(frame)
                         .overlay {
-                            if frame.projection.lineData.isEmpty {
+                            if frame.projection.chartSeries.isEmpty {
                                 Text(L("所选时间段没有额度记录"))
                                     .allowsHitTesting(false)
                             }
@@ -268,6 +285,12 @@ struct QuotaHistoryView: View {
     private var cycleSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             cycleHeader
+            if antigravity?.hasMixedUsage == true && (cycleTool == nil || cycleTool == "antigravity") {
+                Text(L("Antigravity 周额度按账号记录。本周期的本机 Token 无法区分账号，暂不预测。"))
+                    .font(.system(size: Theme.fontSize(10)))
+                    .foregroundStyle(Theme.tSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if detail.payload == nil {
                 Card(tint: Theme.codex) { cyclePlaceholder(L("正在读取额度周期…")) }
             } else if visibleCycleTools.isEmpty {
@@ -330,24 +353,16 @@ struct QuotaHistoryView: View {
     /// 一个 harness 一块:当前周期和历史周期共用同一张卡片。
     @ViewBuilder
     private func cycleGroup(_ tool: String) -> some View {
-        let past = completedCycles(tool)
-        if let cycle = currentCycle(tool) {
+        let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
+        if let group = detail.payload?.cycleIndex.group(for: tool, window: window) {
             Card(tint: cycleTint(tool)) {
                 VStack(alignment: .leading, spacing: 12) {
                     if tool == "antigravity" { antigravityCyclePicker }
-                    cycleCard(cycle)
-                    if !past.isEmpty {
-                        Divider()
-                            .overlay(cycleTint(tool).opacity(0.18))
-                        completedCyclesSection(tool, past, compactTitle: true)
+                    if let cycle = group.current { cycleCard(cycle) }
+                    if !group.completed.isEmpty {
+                        if group.current != nil { Divider().overlay(cycleTint(tool).opacity(0.18)) }
+                        completedCyclesSection(tool, group)
                     }
-                }
-            }
-        } else if !past.isEmpty {
-            Card(tint: cycleTint(tool)) {
-                VStack(alignment: .leading, spacing: 12) {
-                    if tool == "antigravity" { antigravityCyclePicker }
-                    completedCyclesSection(tool, past, compactTitle: false)
                 }
             }
         }
@@ -485,22 +500,18 @@ struct QuotaHistoryView: View {
 
     private func completedCyclesSection(
         _ tool: String,
-        _ cycles: [QuotaCycle],
-        compactTitle: Bool
+        _ group: QuotaCycleGroup
     ) -> some View {
-        let peak = max(cycles.map(\.tokens).max() ?? 1, 1)
-        let uneven = cycles.contains { !$0.isMonthly && $0.durationDays < 6.5 }
+        let cycles = group.completed
         let expanded = expandedCycleHistory.contains(tool)
-        let visibleCycles = expanded
-            ? cycles
-            : Array(cycles.prefix(Self.collapsedCycleLimit))
+        let visibleCycles = cycles.prefix(expanded ? cycles.count : Self.collapsedCycleLimit)
         let hiddenCount = max(0, cycles.count - Self.collapsedCycleLimit)
         return VStack(alignment: .leading, spacing: 6) {
             Text(cycles.first?.usage_scope == "local" ? L("本机过去几个周期") :
-                 compactTitle ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool)))
+                 group.current != nil ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool)))
                 .font(.system(size: Theme.fontSize(11), weight: .semibold))
                 .foregroundStyle(Theme.tSecondary)
-            if uneven {
+            if group.hasShortWeek {
                 Text(L("不足 7 天的是重置时间被提前重锚，额度提前回满，长度不一样不能直接比。"))
                     .font(.system(size: Theme.fontSize(9)))
                     .foregroundStyle(Theme.tTertiary)
@@ -521,7 +532,7 @@ struct QuotaHistoryView: View {
                             .fill(cycleTint(tool).opacity(0.55))
                             .frame(
                                 width: geometry.size.width
-                                    * CGFloat(cycle.tokens) / CGFloat(peak)
+                                    * CGFloat(cycle.tokens) / CGFloat(group.peakTokens)
                             )
                     }
                     .frame(height: 7)
@@ -605,34 +616,22 @@ struct QuotaHistoryView: View {
     // MARK: - 长跨度每日消耗
 
     private var dailyTokensSection: some View {
-        let points = recentDailyPoints
-        let claude = points.reduce(0) { $0 + $1.c }
-        let codex = points.reduce(0) { $0 + $1.x }
-        let grok = points.reduce(0) { $0 + $1.g }
+        let data = detail.payload?.dailyCharts.series(span == .year ? .year : .month) ?? QuotaDailySeries()
         return Card(tint: Theme.codex) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top, spacing: 12) {
-                    dailyStat("Claude Code", claude, Theme.claude)
-                    dailyStat("Codex", codex, Theme.codex)
-                    dailyStat("Grok", grok, Theme.grok)
-                    dailyStat(L("合计"), claude + codex + grok, Theme.tPrimary)
+                    dailyStat("Claude Code", data.claude, Theme.claude)
+                    dailyStat("Codex", data.codex, Theme.codex)
+                    dailyStat("Grok", data.grok, Theme.grok)
+                    dailyStat(L("合计"), data.claude + data.codex + data.grok, Theme.tPrimary)
                 }
-                if points.isEmpty {
+                if !data.hasRows {
                     dailyEmpty
                 } else {
-                    QuotaDailyChart(points: points)
+                    QuotaDailyChart(data: data)
                 }
             }
         }
-    }
-
-    private var recentDailyPoints: [QuotaDailyPoint] {
-        // 账本只存有用量的日子,按行数取后 N 条会跨出区间,必须按日期截断。
-        let cutoff = Calendar.current.date(
-            byAdding: .day, value: -(span.days - 1), to: Date()
-        ) ?? Date()
-        let key = Self.dayKeyFormatter.string(from: cutoff)
-        return (detail.payload?.daily ?? []).filter { $0.d >= key }
     }
 
     private func dailyStat(_ title: String, _ tokens: Int, _ tint: Color) -> some View {
@@ -752,7 +751,7 @@ struct QuotaHistoryView: View {
                     .foregroundStyle(Theme.tPrimary)
             }
             Spacer()
-            if let largest = projection.dropEvents.max(by: { $0.drop < $1.drop }) {
+            if let largest = projection.largestDrop {
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(L("最大区间下降"))
                         .font(.system(size: Theme.fontSize(9.5)))
@@ -892,16 +891,13 @@ struct QuotaHistoryView: View {
         let start = range.lowerBound
         let now = range.upperBound
         let window = tool == .antigravity ? antigravityWindow.title : nil
-        let summary = history.fullHistorySummary(tool: tool, window: window, now: reference)
+        let snapshot = tool == .antigravity ? history.snapshot.antigravitySnapshot(for: accountID) : history.snapshot
+        let summary = snapshot.fullSummary(tool: tool, window: window)
         return QuotaHistoryFrame(
             now: now, reference: reference,
             start: start,
-            projection: QuotaHistoryProjection(
-                points: history.points(since: start).filter { Double($0.timestamp) <= now.timeIntervalSince1970 },
-                tool: tool,
-                selectedWindow: window
-            ),
-            latestRecovery: viewport.end == nil ? summary.recovery : nil,
+            projection: snapshot.projection(since: start, through: now, tool: tool, window: window),
+            latestRecovery: viewport.end == nil ? summary.latestRecovery : nil,
             daily: summary.daily
         )
     }
@@ -945,39 +941,14 @@ struct QuotaHistoryView: View {
         return formatter
     }()
 
-    private static let dayKeyFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
 }
 
 /// 长跨度下画每日真实 token 消耗:额度% 快照只保留 7 天,月/年区间没有曲线可画。
 private struct QuotaDailyChart: View {
-    let points: [QuotaDailyPoint]
-
-    @State private var hover: QuotaDailyPoint?
-
-    private struct Bar: Identifiable {
-        var id: String { "\(day.timeIntervalSince1970)-\(tool)" }
-        var day: Date
-        var tool: String
-        var tokens: Int
-    }
-
-    private var bars: [Bar] {
-        points.flatMap { point -> [Bar] in
-            guard let day = Self.dayFormatter.date(from: point.d) else { return [] }
-            return [
-                Bar(day: day, tool: "Claude Code", tokens: point.c),
-                Bar(day: day, tool: "Codex", tokens: point.x),
-                Bar(day: day, tool: "Grok", tokens: point.g),
-            ]
-        }
-    }
+    let data: QuotaDailySeries
 
     var body: some View {
-        Chart(bars) { bar in
+        Chart(data.bars) { bar in
             BarMark(
                 x: .value(L("日期"), bar.day, unit: .day),
                 y: .value("Token", bar.tokens)
@@ -990,7 +961,7 @@ private struct QuotaDailyChart: View {
         )
         .chartLegend(position: .top, alignment: .trailing, spacing: 10)
         .chartXAxis {
-            AxisMarks(values: .stride(by: .day, count: axisStrideDays)) { _ in
+            AxisMarks(values: .stride(by: .day, count: data.strideDays)) { _ in
                 AxisGridLine().foregroundStyle(Color.white.opacity(0.06))
                 AxisValueLabel(format: .dateTime.month(.twoDigits).day(.twoDigits))
                     .font(.system(size: Theme.fontSize(8.5), design: .monospaced))
@@ -1011,39 +982,41 @@ private struct QuotaDailyChart: View {
         }
         .frame(height: 235)
         .chartOverlay { proxy in
-            GeometryReader { geometry in
-                let plot = geometry[proxy.plotAreaFrame]
-                Rectangle()
-                    .fill(.clear)
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let location):
-                            guard plot.contains(location),
-                                  let date: Date = proxy.value(atX: location.x - plot.minX)
-                            else {
-                                hover = nil
-                                return
-                            }
-                            hover = nearestPoint(to: date)
-                        case .ended:
-                            hover = nil
-                        }
-                    }
-                if let hover {
-                    hoverBubble(hover, plot: plot)
-                }
-            }
+            DailyHoverOverlay(proxy: proxy, pointsByDay: data.pointsByDay)
         }
     }
+}
 
-    private var axisStrideDays: Int {
-        max(points.count / 8, 1)
-    }
+private struct DailyHoverOverlay: View {
+    let proxy: ChartProxy
+    let pointsByDay: [Date: QuotaDailyPoint]
+    @State private var selectedDay: Date?
 
-    private func nearestPoint(to date: Date) -> QuotaDailyPoint? {
-        let key = Self.dayFormatter.string(from: date)
-        return points.first { $0.d == key }
+    var body: some View {
+        GeometryReader { geometry in
+            let plot = geometry[proxy.plotAreaFrame]
+            Rectangle()
+                .fill(.clear)
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        guard plot.contains(location),
+                              let date: Date = proxy.value(atX: location.x - plot.minX)
+                        else {
+                            selectedDay = nil
+                            return
+                        }
+                        let day = Calendar.current.startOfDay(for: date)
+                        if selectedDay != day { selectedDay = day }
+                    case .ended:
+                        selectedDay = nil
+                    }
+                }
+            if let selectedDay, let point = pointsByDay[selectedDay] {
+                hoverBubble(point, plot: plot)
+            }
+        }
     }
 
     private func hoverBubble(_ point: QuotaDailyPoint, plot: CGRect) -> some View {
@@ -1089,11 +1062,6 @@ private struct QuotaDailyChart: View {
         }
     }
 
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
 }
 
 /// Owns hover state so pointer movement redraws only the chart, not the parent
@@ -1107,7 +1075,89 @@ private struct QuotaHistoryChart: View {
     @State private var pointer = QuotaPointer()
     let colors: [String: Color]
 
-    @State private var hover: (sample: QuotaHoverSample, x: CGFloat)?
+    static let height: CGFloat = 235
+
+    @ChartContentBuilder
+    private var recoveryMark: some ChartContent {
+        if let recovery = projection.recoveryEvents.first {
+            RuleMark(x: .value(L("时间"), recovery.timestamp))
+                .foregroundStyle((colors[recovery.window] ?? Theme.codex).opacity(0.5))
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                .annotation(position: .top, alignment: .center) {
+                    Text(recovery.isFullRecovery ? L("回满") : L("回升"))
+                        .font(.system(size: Theme.fontSize(9), weight: .semibold))
+                        .foregroundStyle(colors[recovery.window] ?? Theme.codex)
+                }
+        }
+    }
+
+    private var compatibleChart: some View {
+        Chart {
+            ForEach(projection.chartSeries) { series in
+                let title = L(series.window)
+                ForEach(series.line) { item in
+                    LineMark(x: .value(L("时间"), item.timestamp), y: .value(L("剩余额度"), item.remaining),
+                             series: .value(L("额度窗口"), title))
+                }
+                    .foregroundStyle(by: .value(L("额度窗口"), title))
+                    .interpolationMethod(.stepEnd)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+            }
+            ForEach(projection.chartSeries) { series in
+                let title = L(series.window)
+                ForEach(series.markers) { group in
+                    ForEach(group.data) { item in
+                        PointMark(x: .value(L("活动时间"), item.timestamp), y: .value(L("活动额度"), item.remaining))
+                    }
+                        .foregroundStyle(by: .value(L("额度窗口"), title))
+                        .symbol(group.kind == .recovery ? .diamond : .circle)
+                        .symbolSize(group.kind == .recovery ? 64 : (group.kind == .latest ? 16 : 8))
+                        .opacity(group.kind == .activity ? 0.62 : 1)
+                }
+            }
+            recoveryMark
+        }
+    }
+
+    #if compiler(>=6.0)
+    @available(macOS 15, *)
+    private var vectorChart: some View {
+        Chart {
+            ForEach(projection.chartSeries) { series in
+                let title = L(series.window)
+                LinePlot(series.line, x: .value(L("时间"), \.timestamp), y: .value(L("剩余额度"), \.remaining),
+                         series: .value(L("额度窗口"), title))
+                    .foregroundStyle(by: .value(L("额度窗口"), title))
+                    .interpolationMethod(.stepEnd)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+            }
+            ForEach(projection.chartSeries) { series in
+                let title = L(series.window)
+                ForEach(series.markers) { group in
+                    PointPlot(group.data, x: .value(L("活动时间"), \.timestamp), y: .value(L("活动额度"), \.remaining))
+                        .foregroundStyle(by: .value(L("额度窗口"), title))
+                        .symbol(group.kind == .recovery ? .diamond : .circle)
+                        .symbolSize(group.kind == .recovery ? 64 : (group.kind == .latest ? 16 : 8))
+                        .opacity(group.kind == .activity ? 0.62 : 1)
+                }
+            }
+            recoveryMark
+        }
+    }
+    #endif
+
+    @ViewBuilder
+    private var plot: some View {
+        #if compiler(>=6.0)
+        if #available(macOS 15, *) {
+            vectorChart
+        } else {
+            compatibleChart
+        }
+        #else
+        compatibleChart
+        #endif
+    }
 
     private var axisTicks: [Date] {
         let seconds = end.timeIntervalSince(start)
@@ -1122,41 +1172,7 @@ private struct QuotaHistoryChart: View {
     }
 
     var body: some View {
-        let recoveryIDs = Set(projection.recoveryEvents.map(\.id))
-        Chart {
-            ForEach(projection.lineData) { item in
-                LineMark(
-                    x: .value(L("时间"), item.timestamp),
-                    y: .value(L("剩余额度"), item.remaining),
-                    series: .value(L("额度窗口"), L(item.window))
-                )
-                .foregroundStyle(by: .value(L("额度窗口"), L(item.window)))
-                .interpolationMethod(.stepEnd)
-                .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-            }
-            ForEach(projection.markerData) { item in
-                let isLatest = projection.latestDatumIDs.contains(item.id)
-                let isRecovery = recoveryIDs.contains(item.id)
-                PointMark(
-                    x: .value(L("活动时间"), item.timestamp),
-                    y: .value(L("活动额度"), item.remaining)
-                )
-                .foregroundStyle(by: .value(L("额度窗口"), L(item.window)))
-                .symbol(isRecovery ? .diamond : .circle)
-                .symbolSize(isRecovery ? 64 : (isLatest ? 16 : 8))
-                .opacity(isRecovery || isLatest ? 1 : 0.62)
-            }
-            if let recovery = projection.recoveryEvents.first {
-                RuleMark(x: .value(L("时间"), recovery.timestamp))
-                    .foregroundStyle((colors[recovery.window] ?? Theme.codex).opacity(0.5))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    .annotation(position: .top, alignment: .center) {
-                        Text(recovery.isFullRecovery ? L("回满") : L("回升"))
-                            .font(.system(size: Theme.fontSize(9), weight: .semibold))
-                            .foregroundStyle(colors[recovery.window] ?? Theme.codex)
-                    }
-            }
-        }
+        plot
         .transaction { $0.animation = nil }
         .chartXScale(domain: start ... end, range: .plotDimension(padding: 0))
         .chartYScale(domain: 0 ... 100, range: .plotDimension(padding: 5))
@@ -1191,46 +1207,66 @@ private struct QuotaHistoryChart: View {
                 .foregroundStyle(Theme.tTertiary)
             }
         }
-        .frame(height: 235)
+        .frame(height: Self.height)
+        .chartOverlay { proxy in
+            QuotaHoverOverlay(viewport: $viewport, referenceTime: referenceTime, pointer: pointer,
+                              proxy: proxy, projection: projection, colors: colors, start: start, end: end)
+        }
+    }
+}
+
+private struct QuotaHoverOverlay: View {
+    @Binding var viewport: QuotaViewport
+    let referenceTime: Date
+    let pointer: QuotaPointer
+    let proxy: ChartProxy
+    let projection: QuotaHistoryProjection
+    let colors: [String: Color]
+    let start: Date
+    let end: Date
+    @State private var hover: (sample: QuotaHoverSample, x: CGFloat)?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let plot = geometry[proxy.plotAreaFrame]
+            Rectangle()
+                .fill(.clear)
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        pointer.fraction = plot.contains(location) && plot.width > 0
+                            ? (location.x - plot.minX) / plot.width : nil
+                        guard plot.contains(location),
+                              let date: Date = proxy.value(atX: location.x - plot.minX),
+                              let sample = projection.nearestHoverSample(to: date),
+                              let x = proxy.position(forX: sample.timestamp)
+                        else {
+                            hover = nil
+                            return
+                        }
+                        let position = x + plot.minX
+                        if hover?.sample != sample || hover?.x != position {
+                            hover = (sample: sample, x: position)
+                        }
+                    case .ended:
+                        pointer.fraction = nil
+                        hover = nil
+                    }
+                }
+            if !OffscreenRender.suppressTips {
+                QuotaInputRegion(viewport: $viewport, now: referenceTime, pointer: pointer)
+                    .frame(width: plot.width, height: plot.height)
+                    .position(x: plot.midX, y: plot.midY)
+                    .allowsHitTesting(false)
+            }
+            if let hover {
+                hoverBubble(at: hover, plot: plot)
+            }
+        }
         .onChange(of: start) { _ in hover = nil }
         .onChange(of: end) { _ in hover = nil }
         .onChange(of: projection.windowNames) { _ in hover = nil }
-        .chartOverlay { proxy in
-            GeometryReader { geometry in
-                let plot = geometry[proxy.plotAreaFrame]
-                Rectangle()
-                    .fill(.clear)
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let location):
-                            pointer.fraction = plot.contains(location) && plot.width > 0
-                                ? (location.x - plot.minX) / plot.width : nil
-                            guard plot.contains(location),
-                                  let date: Date = proxy.value(atX: location.x - plot.minX),
-                                  let sample = projection.nearestHoverSample(to: date),
-                                  let x = proxy.position(forX: sample.timestamp)
-                            else {
-                                hover = nil
-                                return
-                            }
-                            hover = (sample: sample, x: x + plot.minX)
-                        case .ended:
-                            pointer.fraction = nil
-                            hover = nil
-                        }
-                    }
-                if !OffscreenRender.suppressTips {
-                    QuotaInputRegion(viewport: $viewport, now: referenceTime, pointer: pointer)
-                        .frame(width: plot.width, height: plot.height)
-                        .position(x: plot.midX, y: plot.midY)
-                        .allowsHitTesting(false)
-                }
-                if let hover {
-                    hoverBubble(at: hover, plot: plot)
-                }
-            }
-        }
     }
 
     @ViewBuilder

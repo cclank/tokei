@@ -460,6 +460,17 @@ class HistoryQuotaPeakTests(unittest.TestCase):
                 self.assertEqual(saved["codex"][0]["max_used"], 100)
                 self.assertEqual(USAGE._quota_anchor_cycles(saved, "codex", 8, boundary + 7200)[1][2], 100)
 
+    def test_unordered_samples_duplicates_and_exact_reset_use_half_open_cycles(self):
+        boundary = 6 * WEEK
+        anchors = {"codex": [_anchor(boundary, 5), _anchor(boundary + WEEK, 10)]}
+        points = [{"timestamp": t, "codexWeekRemaining": r} for t, r in (
+            (boundary + 2, 0), (boundary, 30), (boundary - 1, 60),
+            (boundary - 2, 20), (boundary, 50), (boundary + 1, 90))]
+        with mock.patch.object(USAGE, "_load_quota_history_points", return_value=points):
+            self.assertTrue(USAGE._reconcile_quota_anchor_peaks(anchors, anchors, boundary + 1))
+        self.assertEqual([(row["max_used"], row["last_seen"]) for row in anchors["codex"]],
+                         [(80, boundary - 1), (70, boundary + 1)])
+
     def test_partial_observations_never_invent_exhaustion(self):
         anchors = {"codex": [_anchor(6 * WEEK, 70)]}
         with mock.patch.object(USAGE, "_load_quota_history_points", return_value=[

@@ -57,6 +57,7 @@ function cycles(usage: Usage, source: SourceID, detail: QuotaDetailPayload | nul
   if (!detail) return null;
   if (source === "antigravity") {
     const quota = usage.antigravity as ProviderQuotaStat | undefined;
+    if (quota?.mixed_since || (quota?.accounts?.length ?? 0) > 1) return null;
     const windows = (quota?.windows ?? []).filter(w => w.id?.startsWith("antigravity-") && w.id.endsWith("-weekly"));
     if (!windows.length) return null;
     const result: QuotaCycle[] = [], seen = new Set<string>();

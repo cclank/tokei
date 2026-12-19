@@ -280,8 +280,8 @@ class CodexLunaReserveTests(unittest.TestCase):
 
         self.assertEqual(len(result["ranges"]["all"]["sessions"]), 1)
         self.assertEqual(len(result["reserve_ranges"]["all"]["sessions"]), 1)
-        main_day = USAGE._codex_accounted_days(cache)[day_key]
-        reserve_day = USAGE._codex_accounted_days(cache, reserve=True)[day_key]
+        main, reserve = USAGE._codex_accounted_day_pools(cache)
+        main_day, reserve_day = main[day_key], reserve[day_key]
         self.assertEqual(main_day["hours"][9], 120)
         self.assertEqual(main_day["hours"][10], 0)
         self.assertEqual(reserve_day["hours"][9], 0)
@@ -374,6 +374,46 @@ class CodexLunaReserveTests(unittest.TestCase):
                     self.assertEqual(snapshot["_accounting_version"], 7)
                     self.assertEqual(snapshot["_ledger_version"], 7)
 
+    def test_period_split_skips_old_sessions_and_retained_days(self):
+        old, start, after = "2025-05-01", "2025-05-02", "2025-05-03"
+        day = {"models": {"openai/gpt-5": {"in": 22}, "gpt-reserve": {"in": 11}}}
+        cache = {"codex": {"session": {"days": {old: day, start: day}}}}
+        kept = {old: {"in": 40}, start: {"in": 40}, after: {"in": 30}}
+        with mock.patch.object(USAGE, "_load_ledger", return_value={
+                "tools": {"codex": kept, "codex_reserve": {old: {"in": 7}}}}):
+            all_pools = USAGE._codex_accounted_day_pools(cache)
+            with mock.patch.object(USAGE, "_codex_split_day", wraps=USAGE._codex_split_day) as split:
+                scoped = USAGE._codex_accounted_day_pools(cache, start)
+                split.assert_called_once_with(day)
+        self.assertEqual(scoped, tuple({k: v for k, v in pool.items() if k >= start}
+                                       for pool in all_pools))
+        self.assertEqual(scoped[0], {start: {"in": 40}, after: {"in": 30}})
+        self.assertEqual(scoped[1][start]["in"], 11)
+
+    def test_pruned_sources_preserve_corrected_hours_and_missing_sessions(self):
+        from copy import deepcopy
+        today = datetime.now().date()
+        cutoff = today - timedelta(days=USAGE._LEDGER_SOURCES_RETAIN_DAYS)
+        days = [(cutoff - timedelta(days=1)).isoformat(), cutoff.isoformat()]
+        first = {"in": 10, "out": 1, "cached": 0, "reason": 0, "hours": [11] + [0] * 23,
+                 "_accounting_version": 7, "_ledger_version": 7}
+        second = dict(first, **{"in": 5, "hours": [0, 6] + [0] * 22})
+        initial = {d: USAGE._ledger_values(first, second) for d in days}
+        moved = dict(first, hours=[0, 11] + [0] * 22)
+        for snapshots in ([first, second], [moved, second], [first]):
+            sources = {str(i): dict.fromkeys(days, row) for i, row in enumerate(snapshots)}
+            outputs = []
+            for fast in (False, True):
+                ledger = {"tools": {"codex": deepcopy(initial)}}
+                with mock.patch.object(USAGE, "_load_ledger", return_value=ledger), \
+                     mock.patch.object(USAGE, "_ledger_mark_dirty"):
+                    merged = USAGE.ledger_reconcile("codex", dict.fromkeys(days, {}), sources,
+                                                    normalized_totals=fast)
+                outputs.append(({d: {k: v for k, v in row.items() if k != "_sources"}
+                                 for d, row in merged.items()}, ledger))
+                self.assertIn("_sources", merged[days[1]])
+            self.assertEqual(*outputs)
+
     def test_reserve_is_in_daily_wrapped_and_separate_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._make_files(tmp)
@@ -415,6 +455,25 @@ class CodexLunaReserveTests(unittest.TestCase):
         self.assertEqual(sum(wrapped["hours"]), 150)
         self.assertEqual(wrapped["top_model"]["tokens"], 150)
         self.assertIn("Luna Reserve", wrapped["top_model"]["name"])
+
+    def test_sync_shares_day_totals_across_all_five_periods(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._make_files(tmp)
+            _, cache = self._scan(tmp)
+            periods = ["all", "1d", "7d", "30d", "365d"]
+            daily = USAGE.build_daily_costs("all", refresh=False, _cache=cache)["daily"]
+            wrapped = {p: USAGE.build_wrapped(p, refresh=False, _cache=cache) for p in periods}
+            with mock.patch.object(USAGE, "_read_scan_view", return_value=cache), \
+                 mock.patch.object(USAGE, "_load_tokei_config", return_value={"device_id": "fixture", "sync_dir": tmp}), \
+                 mock.patch.object(USAGE, "_write_sync_snapshot", return_value=True) as write, \
+                 mock.patch.object(USAGE, "_codex_split_day", wraps=USAGE._codex_split_day) as split, \
+                 mock.patch.object(USAGE, "_project_day_names", wraps=USAGE._project_day_names) as projects:
+                self.assertTrue(USAGE._write_configured_sync_snapshot({}))
+                expected_splits = sum(len(entry["days"]) for entry in cache["codex"].values())
+                self.assertGreater(expected_splits, 0)
+                self.assertEqual(split.call_count, expected_splits)
+                projects.assert_called_once_with(cache)
+                self.assertEqual(write.call_args.args[2]["_dashboard"], {"daily": daily, "wrapped": wrapped})
 
     def test_custom_provider_hides_reserve_quota(self):
         with tempfile.TemporaryDirectory() as tmp:

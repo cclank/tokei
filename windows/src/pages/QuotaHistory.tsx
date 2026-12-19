@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { L } from "../lib/i18n";
 import { usePrefsVersion } from "../lib/prefs";
-import { quotaHistoryPointsSince, useQuotaHistory } from "../lib/quotaHistory";
+import type { ProviderQuotaStat } from "../cards/providerQuota";
+import { accountHistory, historyAccountID, historyAccountIDs, useQuotaHistory } from "../lib/quotaHistory";
 import { useUsageStore } from "../lib/store";
 import { Card, HStack, VStack } from "../ui/kit";
 import { fs, T } from "../ui/theme";
@@ -19,8 +20,8 @@ import {
   seriesColor,
   toolTint,
 } from "./quotaHistory/curveSections";
-import { loadQuotaDetail, useQuotaDetail } from "./quotaHistory/detail";
-import { ANTIGRAVITY_WINDOWS, dailyConsumption, projectQuotaHistory, QUOTA_HISTORY_TOOLS, type QuotaHistoryTool } from "./quotaHistory/projection";
+import { loadQuotaDetail, useQuotaDetail, type QuotaDailyPoint } from "./quotaHistory/detail";
+import { ANTIGRAVITY_WINDOWS, dailyConsumption, recentQuotaProjection, QUOTA_HISTORY_TOOLS, type QuotaHistoryTool } from "./quotaHistory/projection";
 import { QuotaHistoryChart } from "./quotaHistory/QuotaChart";
 
 /** 跨度（小时）。 */
@@ -99,17 +100,23 @@ function Controls({
 }
 
 function QuotaCurveSection({ tool, span }: { tool: QuotaHistoryTool; span: QuotaHistorySpan }) {
-  const points = useQuotaHistory();
+  const allPoints = useQuotaHistory();
+  const quota = useUsageStore().usage?.antigravity as ProviderQuotaStat | undefined;
+  const accounts = quota?.accounts ?? [];
+  const storedIDs = useMemo(() => tool === "Antigravity" ? historyAccountIDs(allPoints) : [], [allPoints, tool]);
+  const ids = [...new Set([...storedIDs, ...accounts.flatMap(item => historyAccountID(item) ?? [])])].sort();
+  const [selected, setSelected] = useState<string>();
+  const account = selected != null && ids.includes(selected) ? selected :
+    accounts.filter(item => !item.stale).flatMap(item => historyAccountID(item) ?? []).sort()[0] ?? ids.find(Boolean) ?? "";
+  const points = useMemo(() => tool === "Antigravity" ? accountHistory(allPoints, account) : allPoints,
+    [tool, allPoints, account]);
   const [antigravityWindow, setAntigravityWindow] = useState(ANTIGRAVITY_WINDOWS[0].title);
   const selectedWindow = tool === "Antigravity" ? antigravityWindow : undefined;
   const now = Date.now() / 1000;
   const start = now - span * 3600;
   // 点都在整分钟上，按「起点向上取整到分钟」缓存，过滤结果与按精确起点过滤一致
   const startMinute = Math.ceil(start / 60) * 60;
-  const projection = useMemo(
-    () => projectQuotaHistory(quotaHistoryPointsSince(points, startMinute), tool, selectedWindow),
-    [points, tool, startMinute, selectedWindow],
-  );
+  const projection = recentQuotaProjection(points, startMinute, tool, selectedWindow);
   // 每天用了多少额度取本机留着的全部快照（最多 7 天），不跟着跨度走，否则选 24h 时只剩今天和半个昨天
   const daily = useMemo(() => dailyConsumption(points, tool), [points, tool]);
   const colors = Object.fromEntries(projection.windowNames.map((window) => [window, seriesColor(tool, window)]));
@@ -117,6 +124,11 @@ function QuotaCurveSection({ tool, span }: { tool: QuotaHistoryTool; span: Quota
     <>
       <Card tint={toolTint(tool)}>
         <VStack gap={12}>
+          {tool === "Antigravity" && ids.length > 1 && (
+            <select aria-label="Antigravity" value={account} onChange={event => setSelected(event.target.value)} style={{ ...selectStyle, alignSelf: "flex-start" }}>
+              {ids.map(id => <option key={id} value={id}>{id ? accounts.find(item => historyAccountID(item) === id)?.account ?? id.slice(0, 8) : L("未归属")}</option>)}
+            </select>
+          )}
           {tool === "Antigravity" && (
             <select aria-label="Antigravity" value={antigravityWindow} onChange={event => setAntigravityWindow(event.target.value)} style={{ ...selectStyle, alignSelf: "flex-start" }}>
               {ANTIGRAVITY_WINDOWS.map(window => <option key={window.id} value={window.title}>{L(window.title)}</option>)}
@@ -146,28 +158,39 @@ function QuotaCurveSection({ tool, span }: { tool: QuotaHistoryTool; span: Quota
 export default function QuotaHistoryPage() {
   usePrefsVersion();
   // 每次刷新后重渲染一次，让横轴的「现在」跟着走
-  useUsageStore();
+  const quota = useUsageStore().usage?.antigravity as ProviderQuotaStat | undefined;
   const detail = useQuotaDetail();
-  const [tool, setTool] = useState<QuotaHistoryTool>("Claude Code");
-  const [span, setSpan] = useState<QuotaHistorySpan>(24);
-
   useEffect(() => {
-    loadQuotaDetail(true);
+    loadQuotaDetail();
   }, []);
 
+  return (
+    <VStack gap={13}>
+      {!!(quota?.mixed_since || (quota?.accounts?.length ?? 0) > 1) &&
+        <span style={{ color: T.secondary, fontSize: fs(10) }}>{L("Antigravity 周额度按账号记录。本周期的本机 Token 无法区分账号，暂不预测。")}</span>}
+      <CycleSection detail={detail} />
+      <HistoryGraphs daily={detail.payload?.daily} />
+    </VStack>
+  );
+}
+
+function HistoryGraphs({ daily }: { daily?: QuotaDailyPoint[] }) {
+  const [tool, setTool] = useState<QuotaHistoryTool>("Claude Code");
+  const [span, setSpan] = useState<QuotaHistorySpan>(24);
   // 账本只存有用量的日子，按行数取后 N 条会跨出区间，必须按日期截断
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - (spanDays(span) - 1));
   const cutoffKey = dayKey(cutoff);
-  const recentDaily = (detail.payload?.daily ?? []).filter((point) => point.d >= cutoffKey);
+  const showDaily = showsDailyTokens(span);
+  const recentDaily = useMemo(() => showDaily ? daily?.filter(point => point.d >= cutoffKey) ?? [] : [],
+    [daily, cutoffKey, showDaily]);
 
   return (
-    <VStack gap={13}>
-      <CycleSection detail={detail} />
+    <>
       <Controls tool={tool} setTool={setTool} span={span} setSpan={setSpan} />
-      {showsDailyTokens(span) ? <DailyTokensSection points={recentDaily} /> : <QuotaCurveSection tool={tool} span={span} />}
+      {showDaily ? <DailyTokensSection points={recentDaily} /> : <QuotaCurveSection tool={tool} span={span} />}
       <span style={{ fontSize: fs(9.5), color: T.tertiary }}>
-        {showsDailyTokens(span)
+        {showDaily
           ? L("长跨度画的是每日真实 token 消耗，已合并所有设备的账本（CLI 清理旧日志也不缩水）；额度百分比快照只保留 7 天，画不了这么长。")
           : tool === "Antigravity"
           ? L("Antigravity 额度来自本机定时快照；不同额度窗口分别记录，缺失或过期读数会跳过。历史从开始采集后逐步积累。")
@@ -175,6 +198,6 @@ export default function QuotaHistoryPage() {
               "额度曲线来自本机定时快照；每日用量是当天剩余额度下降之和，回满不抵扣，当天有一头没采到的标「约」；模型标记来自同一分钟内本地会话 token 增量，仅表示相关活动，不等同于官方逐模型扣费归因。",
             )}
       </span>
-    </VStack>
+    </>
   );
 }

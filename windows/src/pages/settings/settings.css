@@ -156,3 +156,8 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+
+.st-section {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 240px;
+}

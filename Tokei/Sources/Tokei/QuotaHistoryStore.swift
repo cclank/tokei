@@ -1,27 +1,6 @@
 import Combine
 import Foundation
 
-struct QuotaModelActivity: Codable, Equatable, Identifiable {
-    var model: String
-    var tokenDelta: Int
-
-    var id: String { model }
-}
-
-struct QuotaHistoryPoint: Codable, Equatable, Identifiable {
-    var timestamp: Int
-    var claudeFiveHourRemaining: Double?
-    var claudeWeekRemaining: Double?
-    var claudeFableWeekRemaining: Double?
-    var codexWeekRemaining: Double?
-    var claudeActivity: [QuotaModelActivity] = []
-    var codexActivity: [QuotaModelActivity] = []
-    /// Provider window IDs stay stable across display-language changes.
-    var antigravityRemaining: [String: Double]?
-
-    var id: Int { timestamp }
-}
-
 struct QuotaCapture {
     var claudeFiveHourRemaining: Double?
     var claudeWeekRemaining: Double?
@@ -64,25 +43,8 @@ private struct QuotaHistoryState: Codable {
 final class QuotaHistoryStore: ObservableObject {
     static let shared = QuotaHistoryStore()
 
-    @Published private(set) var points: [QuotaHistoryPoint] {
-        didSet { summary = nil }
-    }
-
-    // Panning changes the visible slice, not the seven-day totals or most recent reset.
-    private var summary: (tool: QuotaHistoryTool, window: String?, day: Date,
-                          daily: [QuotaDailyConsumption], recovery: QuotaChangeEvent?)?
-
-    func fullHistorySummary(tool: QuotaHistoryTool, window: String?, now: Date)
-        -> (daily: [QuotaDailyConsumption], recovery: QuotaChangeEvent?) {
-        let day = Calendar.current.startOfDay(for: now)
-        if let summary, summary.tool == tool, summary.window == window, summary.day == day {
-            return (summary.daily, summary.recovery)
-        }
-        let daily = QuotaHistoryProjection.dailyConsumption(from: points, tool: tool)
-        let recovery = QuotaHistoryProjection.latestRecovery(from: points, tool: tool, selectedWindow: window)
-        summary = (tool, window, day, daily, recovery)
-        return (daily, recovery)
-    }
+    @Published private(set) var snapshot: QuotaHistorySnapshot
+    var points: [QuotaHistoryPoint] { snapshot.points }
 
     private let fileURL: URL
     private let retentionSeconds: Int
@@ -97,7 +59,7 @@ final class QuotaHistoryStore: ObservableObject {
         self.fileURL = fileURL
         retentionSeconds = max(24, retentionHours) * 60 * 60
         state = Self.loadState(from: fileURL)
-        points = state.points.sorted { $0.timestamp < $1.timestamp }
+        snapshot = QuotaHistorySnapshot(sortedPoints: state.points.sorted { $0.timestamp < $1.timestamp })
     }
 
     func record(_ capture: QuotaCapture, at date: Date = Date()) {
@@ -106,9 +68,9 @@ final class QuotaHistoryStore: ObservableObject {
         let cutoff = minute - retentionSeconds
         var changed = false
 
-        let retained = points.filter { $0.timestamp >= cutoff }
-        if retained.count != points.count {
-            points = retained
+        var next = points
+        if let first = next.first, first.timestamp < cutoff {
+            next = Array(next[next.firstAtOrAfter(cutoff)...])
             changed = true
         }
 
@@ -175,18 +137,27 @@ final class QuotaHistoryStore: ObservableObject {
             !incoming.codexActivity.isEmpty
 
         if hasUsefulData {
-            if let lastIndex = points.indices.last, points[lastIndex].timestamp == minute {
-                let merged = merge(points[lastIndex], with: incoming)
-                if merged != points[lastIndex] {
-                    points[lastIndex] = merged
+            if let last = next.last, last.timestamp >= minute {
+                let index = last.timestamp == minute ? next.count - 1 : next.firstAtOrAfter(minute)
+                if next[index].timestamp == minute {
+                    let merged = merge(next[index], with: incoming)
+                    if merged != next[index] {
+                        next[index] = merged
+                        changed = true
+                    }
+                } else {
+                    next.insert(incoming, at: index)
                     changed = true
                 }
             } else {
-                points.append(incoming)
+                next.append(incoming)
                 changed = true
             }
         }
 
+        if changed {
+            snapshot = QuotaHistorySnapshot(sortedPoints: next)
+        }
         if changed || nextClaudeBaseline.changed || nextCodexBaseline.changed {
             state.points = points
             saveState()
@@ -195,7 +166,7 @@ final class QuotaHistoryStore: ObservableObject {
 
     func points(since date: Date) -> [QuotaHistoryPoint] {
         let cutoff = Int(date.timeIntervalSince1970)
-        return points.filter { $0.timestamp >= cutoff }
+        return Array(points[points.firstAtOrAfter(cutoff)...])
     }
 
     func flushPendingWrites() {

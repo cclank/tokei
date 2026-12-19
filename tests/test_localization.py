@@ -14,7 +14,7 @@ Windows 版（windows/src，Tauri + React）直接读同一份词表：它的 `L
 4. 词表里没有已经不用的旧词条。
 法、日、韩允许缺词，缺了界面回退英文。
 """
-import sys
+import shutil
 import ast
 import io
 import re
@@ -313,7 +313,7 @@ plain = "普通标签"
             for m in re.finditer(r'\bL\("((?:[^"\\]|\\.)*)"\)', src):
                 self.assertNotIn("%@", m.group(1), f"{path.name}: {m.group(0)}")
 
-    @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
     def test_the_swift_lookup_behaves(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "l10n-check"

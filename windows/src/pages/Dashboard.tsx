@@ -43,6 +43,17 @@ function grokBotModels(usage: Usage | null, period: WrappedPeriod, base: ModelCo
   });
 }
 
+// A new usage snapshot invalidates each period once, even across page visits.
+const requestedPeriods = new WeakMap<Usage, Set<WrappedPeriod>>();
+function loadPeriod(period: WrappedPeriod, usage: Usage | null) {
+  if (!usage) return loadDashboard(period);
+  const periods = requestedPeriods.get(usage) ?? new Set<WrappedPeriod>();
+  const changed = !periods.has(period);
+  periods.add(period);
+  requestedPeriods.set(usage, periods);
+  loadDashboard(period, changed);
+}
+
 export default function DashboardPage() {
   const { usage } = useUsageStore();
   usePrefsVersion();
@@ -58,15 +69,15 @@ export default function DashboardPage() {
     if (payload) setBase(payload);
   }, [dashboardVersion, period]);
 
-  // 打开时和每次主刷新完成后强制重载：账号 Provider 的模型天数由主刷新写入，
+  // 每次主刷新完成后重载：账号 Provider 的模型天数由主刷新写入，
   // 跟着重算才能和额度卡片对得上（Mac 版 onReceive(store.$usage)）。
   useEffect(() => {
-    loadDashboard(periodRef.current, true);
+    loadPeriod(periodRef.current, usage);
   }, [usage]);
 
   const changePeriod = (next: WrappedPeriod) => {
     setPeriod(next);
-    loadDashboard(next);
+    loadPeriod(next, usage);
   };
 
   if (!base) {

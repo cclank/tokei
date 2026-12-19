@@ -21,7 +21,7 @@ import {
   oneLine,
   useElementWidth,
 } from "./chartKit";
-import { nearestHoverSample, type QuotaHistoryProjection, type QuotaHoverSample } from "./projection";
+import { nearestHoverSample, type QuotaHistoryProjection } from "./projection";
 
 export interface QuotaChartSpan {
   /** 横轴刻度间隔（小时）。 */
@@ -61,7 +61,6 @@ export function QuotaHistoryChart({
   colors: Record<string, string>;
 }) {
   const [ref, width] = useElementWidth<HTMLDivElement>();
-  const [hover, setHover] = useState<{ sample: QuotaHoverSample; x: number } | null>(null);
 
   const axisFont = fs(8.5);
   const plotTop = legendHeight() + LEGEND_GAP;
@@ -86,21 +85,18 @@ export function QuotaHistoryChart({
     return { window, path };
   });
 
+  // A round-capped zero-length segment draws a dot. Group dense activity
+  // markers by series so a week of minute samples doesn't create 10,000 nodes.
+  const dots = new Map<string, string>();
+  const latest = projection.markerData.filter(point => projection.latestDatumIDs.has(point.id));
+  for (const point of projection.markerData) {
+    if (projection.latestDatumIDs.has(point.id)) continue;
+    const segment = `M${xOf(point.timestamp).toFixed(2)},${yOf(point.remaining).toFixed(2)}h0`;
+    dots.set(point.window, (dots.get(point.window) ?? "") + segment);
+  }
+
   const ticks = hourTicks(start, end, span.axisStride);
   const tickLabel = (timestamp: number) => (span.axisShowsDate ? axisDate(timestamp) : hhmm(timestamp));
-
-  const onMove = (event: MouseEvent<SVGRectElement>) => {
-    const svg = event.currentTarget.ownerSVGElement;
-    if (!svg) return;
-    const rect = svg.getBoundingClientRect();
-    const x = ((event.clientX - rect.left) / rect.width) * width;
-    const time = start + ((x - plotLeft) / plotWidth) * duration;
-    const sample = nearestHoverSample(projection.hoverSamples, time);
-    setHover(sample ? { sample, x: xOf(sample.timestamp) } : null);
-  };
-
-  const rightmost = Math.max(plotLeft, plotRight - BUBBLE_WIDTH);
-  const anchor = hover ? Math.min(Math.max(hover.x - BUBBLE_WIDTH / 2, plotLeft), rightmost) : 0;
 
   return (
     <div ref={ref} style={{ position: "relative", height: CHART_HEIGHT, minWidth: 0 }}>
@@ -154,46 +150,55 @@ export function QuotaHistoryChart({
               />
             ) : null,
           )}
-          {projection.markerData.map((datum) => {
-            const latest = projection.latestDatumIDs.has(datum.id);
-            return (
-              <circle
-                key={`pt-${datum.id}`}
-                cx={xOf(datum.timestamp)}
-                cy={yOf(datum.remaining)}
-                r={latest ? 2.25 : 1.6}
-                fill={colorOf(datum.window)}
-                opacity={latest ? 1 : 0.62}
-              />
-            );
-          })}
-          {hover && hover.sample.rows.length > 0 && (
-            <line x1={hover.x} x2={hover.x} y1={plotTop} y2={plotBottom} stroke="rgba(255, 255, 255, 0.32)" strokeWidth={1} />
-          )}
-          <rect
-            x={plotLeft}
-            y={plotTop}
-            width={plotWidth}
-            height={Math.max(0, plotHeight)}
-            fill="transparent"
-            onMouseMove={onMove}
-            onMouseLeave={() => setHover(null)}
-          />
+          {Array.from(dots, ([window, d]) => (
+            <path key={window} d={d} fill="none" stroke={colorOf(window)}
+              strokeWidth={3.2} strokeLinecap="round" opacity={0.62} />
+          ))}
+          {latest.map(point => <circle key={point.id} cx={xOf(point.timestamp)} cy={yOf(point.remaining)}
+            r={2.25} fill={colorOf(point.window)} />)}
         </svg>
       )}
-      {hover && hover.sample.rows.length > 0 && (
+      {width > 0 && <ChartHover projection={projection} start={start} duration={duration}
+        width={width} plotLeft={plotLeft} plotWidth={plotWidth} plotTop={plotTop}
+        plotBottom={plotBottom} colors={colors} />}
+    </div>
+  );
+}
+
+function ChartHover({ projection, start, duration, width, plotLeft, plotWidth, plotTop, plotBottom, colors }: {
+  projection: QuotaHistoryProjection; start: number; duration: number; width: number;
+  plotLeft: number; plotWidth: number; plotTop: number; plotBottom: number; colors: Record<string, string>;
+}) {
+  const [timestamp, setTimestamp] = useState<number | null>(null);
+  const sample = timestamp == null ? null : nearestHoverSample(projection.hoverSamples, timestamp);
+  const x = sample ? plotLeft + (sample.timestamp - start) / duration * plotWidth : 0;
+  const anchor = Math.min(Math.max(x - BUBBLE_WIDTH / 2, plotLeft),
+    Math.max(plotLeft, plotLeft + plotWidth - BUBBLE_WIDTH));
+  const onMove = (event: MouseEvent<SVGRectElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const time = start + (event.clientX - rect.left) / rect.width * duration;
+    setTimestamp(nearestHoverSample(projection.hoverSamples, time)?.timestamp ?? null);
+  };
+  return (
+    <>
+      <svg width={width} height={CHART_HEIGHT} style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none" }}>
+        {sample && <line x1={x} x2={x} y1={plotTop} y2={plotBottom} stroke="rgba(255, 255, 255, 0.32)" />}
+        <rect x={plotLeft} y={plotTop} width={plotWidth} height={Math.max(0, plotBottom - plotTop)}
+          fill="transparent" pointerEvents="all" onMouseMove={onMove} onMouseLeave={() => setTimestamp(null)} />
+      </svg>
+      {sample && sample.rows.length > 0 && (
         <HoverBubble width={BUBBLE_WIDTH} left={anchor} top={plotTop + 4}>
-          <span style={{ fontSize: fs(9.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>{hhmm(hover.sample.timestamp)}</span>
-          {hover.sample.rows.map((row) => (
-            <HoverRow key={row.window} color={colorOf(row.window)} title={L(row.window)} value={`${row.remaining.toFixed(1)}%`} />
+          <span style={{ fontSize: fs(9.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>{hhmm(sample.timestamp)}</span>
+          {sample.rows.map((row) => (
+            <HoverRow key={row.window} color={colors[row.window] ?? "rgb(235, 133, 102)"} title={L(row.window)} value={`${row.remaining.toFixed(1)}%`} />
           ))}
-          {hover.sample.activity.length > 0 && (
+          {sample.activity.length > 0 && (
             <span style={{ fontSize: fs(8.5), fontFamily: MONO, color: T.tertiary, ...oneLine }}>
-              {hover.sample.activity.map((item) => `${item.model} +${Fmt.human(item.tokenDelta)}`).join(" · ")}
+              {sample.activity.map((item) => `${item.model} +${Fmt.human(item.tokenDelta)}`).join(" · ")}
             </span>
           )}
         </HoverBubble>
       )}
-    </div>
+    </>
   );
 }

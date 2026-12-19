@@ -309,42 +309,44 @@ class OpenCodeV2Tests(unittest.TestCase):
 
 
 class SyncSnapshotBytecodeTests(unittest.TestCase):
-    def test_the_sync_helper_never_writes_pycache_into_the_app_bundle(self):
-        """它以模块方式导入 App 包里的采集器；写出 __pycache__ 会让 App 签名失效。"""
+    @staticmethod
+    def launcher(name):
+        import textwrap
         source = (Path(__file__).resolve().parents[1]
                   / "Tokei/Sources/Tokei/DataLoader.swift").read_text(encoding="utf-8")
-        helper = source[source.index("private static let syncSnapshotPython"):]
-        helper = helper[:helper.index('"""', helper.index('"""') + 3)]
-        self.assertLess(helper.index("sys.dont_write_bytecode = True"),
-                        helper.index("spec.loader.exec_module"))
+        body = source.split(f'private static let {name} = """', 1)[1].split('"""', 1)[0]
+        return textwrap.dedent(body)
 
-    def test_the_collector_launcher_caches_bytecode_outside_the_app_bundle(self):
-        """每轮刷新都跑的采集器：字节码缓存要有（省掉每轮重新编译），但不能写进 App 包。"""
+    def test_sync_reads_warm_bytecode_and_never_writes_into_the_bundle(self):
         import os
         import subprocess
         import sys
-        import tempfile
-        source = (Path(__file__).resolve().parents[1]
-                  / "Tokei/Sources/Tokei/DataLoader.swift").read_text(encoding="utf-8")
-        start = source.index('"""', source.index("private static let scriptLauncherPython")) + 3
-        lines = source[start:source.index('"""', start)].splitlines()
-        indent = min(len(line) - len(line.lstrip()) for line in lines if line.strip())
-        launcher = "\n".join(line[indent:] for line in lines)
+        sync = self.launcher("syncSnapshotPython")
+        main = self.launcher("scriptLauncherPython")
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp) / "Tokei.app" / "Contents" / "Resources"
             bundle.mkdir(parents=True)
             script = bundle / "usage.30s.py"
-            script.write_text("import sys\nif __name__ == '__main__':\n    print('ran', sys.argv[1:])\n",
-                              encoding="utf-8")
+            script.write_text("import sys\n"
+                              "if __name__ == '__main__': print(sys.argv[1:])\n"
+                              "def write_sync_snapshot():\n"
+                              "    print(_load_tokei_config()['device_id'])\n"
+                              "    return 0\n", encoding="utf-8")
             env = dict(os.environ, HOME=tmp, USERPROFILE=tmp)
-            for _ in range(2):
-                result = subprocess.run([sys.executable, "-c", launcher, str(script), "--json"],
-                                        capture_output=True, text=True, env=env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), "ran ['--json']")
-            self.assertFalse(any(bundle.rglob("__pycache__")), "App 包里不能出现 __pycache__")
+            def run(launcher, *args):
+                return subprocess.check_output([sys.executable, "-c", launcher, str(script), *args],
+                                               env=env, text=True).strip()
+            self.assertEqual(run(sync, "device", tmp, ""), "device")
+            self.assertEqual(run(main, "--json"), "['--json']")
             cached = list((Path(tmp) / ".tokei" / "cache" / "pycache").rglob("usage.30s.*.pyc"))
-            self.assertEqual(len(cached), 1, "字节码缓存写在 App 包外面")
+            self.assertEqual(len(cached), 1)
+            # Fail if the helper compiles the collector again despite a valid external pyc.
+            guard = ("import sys\n"
+                     "def audit(event, args):\n"
+                     "    if event == 'compile' and args[1] == sys.argv[1]: raise AssertionError('recompile')\n"
+                     "sys.addaudithook(audit)\n")
+            self.assertEqual(run(guard + sync, "device", tmp, ""), "device")
+            self.assertFalse(any(bundle.rglob("__pycache__")))
 
 
 if __name__ == "__main__":

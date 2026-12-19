@@ -10,6 +10,60 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String) thr
 
 @main
 struct FmtTimeCheck {
+    static func checkLabels(benchmark: Bool) throws {
+        func reference(_ date: Int, _ pattern: String) -> String {
+            let formatter = DateFormatter()
+            formatter.dateFormat = pattern
+            return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(date)))
+        }
+        func referenceCount(_ n: Int) -> String {
+            let f = NumberFormatter()
+            f.numberStyle = .decimal
+            f.groupingSeparator = ","
+            f.usesGroupingSeparator = true
+            return f.string(from: NSNumber(value: n)) ?? String(n)
+        }
+
+        // Exercise repeated refreshes, DST, negative counts and a timezone change within one process.
+        for zone in ["Asia/Shanghai", "America/Los_Angeles", "UTC"] {
+            NSTimeZone.default = TimeZone(identifier: zone)!
+            for date in [0, 1_730_624_400, 1_792_731_180] {
+                try expect(Fmt.reset(date) == reference(date, "MM-dd HH:mm"), "reset label")
+                try expect(Fmt.day(date) == reference(date, "MM-dd"), "day label")
+            }
+            for value in [Int.min, -1234, 0, 12, 234_567_890, Int.max] {
+                try expect(Fmt.grouped(value) == referenceCount(value), "grouped label")
+            }
+        }
+        try expect(Fmt.day(nil) == "?" && Fmt.reset(nil) == "?", "missing date")
+        if !benchmark { return }
+        func labels(cached: Bool) -> [String] {
+            (0..<52).flatMap { i -> [String] in
+                let start = 1_792_731_180 - i * 604800, end = start + 604800
+                return cached ? [Fmt.day(start), Fmt.day(end), Fmt.reset(end), Fmt.grouped(i * 59321)]
+                              : [reference(start, "MM-dd"), reference(end, "MM-dd"),
+                                 reference(end, "MM-dd HH:mm"), referenceCount(i * 59321)]
+            }
+        }
+        let expected = labels(cached: false)
+        var old = [Double](), new = [Double]()
+        for i in 0..<105 {
+            for cached in [i.isMultiple(of: 2), !i.isMultiple(of: 2)] {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let actual = labels(cached: cached)
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                try expect(actual == expected, "every displayed label matches")
+                if i >= 5 {
+                    if cached { new.append(ms) } else { old.append(ms) }
+                }
+            }
+        }
+        for (name, values) in [("fresh", old), ("reused", new)] {
+            let sorted = values.sorted()
+            print(String(format: "%@, 52 cycles P50 %.3f ms P95 %.3f ms", name, sorted[49], sorted[94]))
+        }
+    }
+
     static func main() throws {
         L10n.forcedLanguage = .zh
         // 2026-10-23 04:53 UTC
@@ -27,6 +81,7 @@ struct FmtTimeCheck {
                    "两天以内同额度行的写法")
         try expect(Fmt.remaining(expiry, now: now.addingTimeInterval(-30)) == "1m", "不足一分钟也不显示 0m")
         try expect(Fmt.remaining(expiry, now: now.addingTimeInterval(60)) == "已到期", "过了就是已到期")
+        try checkLabels(benchmark: CommandLine.arguments.contains("--benchmark"))
         print("fmt time checks passed")
     }
 }

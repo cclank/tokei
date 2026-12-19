@@ -40,6 +40,7 @@ struct LocalizationCheck {
                "template with a literal percent: \(L10n.data("主项目占 64%"))")
         expect(L10n.data("合成 (Claude)") == "Synthetic (Claude)",
                "template args pass through: \(L10n.data("合成 (Claude)"))")
+        expect(L10n.data("%@ token") == "%@ tokens", "an exact ASCII key still uses the language table")
         expect(L10n.data("Opus 5.5") == "Opus 5.5", "non-Chinese data is untouched")
 
         // Price update report: several collector lines, each translated on its own.

@@ -5,31 +5,45 @@ private enum TestFailure: Error {
     case assertion(String)
 }
 
-private final class FakeLoginItemService: LoginItemServicing {
+private final class FakeLoginItemService: LoginItemServicing, @unchecked Sendable {
     let diagnosticName = "fake"
-    var status: SMAppService.Status
+    private let lock = NSLock()
+    private let didReadInBackground: (@Sendable () -> Void)?
+    private var storedStatus: SMAppService.Status
+    var status: SMAppService.Status {
+        lock.lock()
+        let snapshot = storedStatus
+        lock.unlock()
+        if !Thread.isMainThread { didReadInBackground?() }
+        return snapshot
+    }
     var registerCount = 0
     var unregisterCount = 0
 
-    init(status: SMAppService.Status) {
-        self.status = status
+    init(status: SMAppService.Status, didReadInBackground: (@Sendable () -> Void)? = nil) {
+        self.didReadInBackground = didReadInBackground
+        self.storedStatus = status
     }
 
     func register() throws {
+        lock.lock()
+        defer { lock.unlock() }
         registerCount += 1
-        status = .enabled
+        storedStatus = .enabled
     }
 
     func unregister() throws {
+        lock.lock()
+        defer { lock.unlock() }
         unregisterCount += 1
-        status = .notRegistered
+        storedStatus = .notRegistered
     }
 }
 
 @main
 struct LoginItemManagerCheck {
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         // 断言的是中文输出，不能随跑测试那台机器的系统语言变化。
         L10n.forcedLanguage = .zh
         let suiteName = "com.tokei.tests.login-item.\(UUID().uuidString)"
@@ -39,7 +53,7 @@ struct LoginItemManagerCheck {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let service = FakeLoginItemService(status: .notRegistered)
-        let manager = LoginItemManager(service: service, defaults: defaults)
+        let manager = LoginItemManager(defaults: defaults) { service }
         manager.setEnabled(true)
         try expect(service.registerCount == 1, "enable should register once")
         try expect(manager.enabled, "registered service should be enabled")
@@ -52,12 +66,39 @@ struct LoginItemManagerCheck {
         try expect(!defaults.bool(forKey: LoginItemManager.requestedDefaultsKey),
                    "disable intent should persist")
 
+        try service.register()
+        await manager.refreshInBackground()
+        try expect(manager.enabled && defaults.bool(forKey: LoginItemManager.requestedDefaultsKey),
+                   "reopening settings should observe external login item changes")
+
         defaults.set(true, forKey: LoginItemManager.requestedDefaultsKey)
         let staleService = FakeLoginItemService(status: .notRegistered)
-        let repaired = LoginItemManager(service: staleService, defaults: defaults)
+        let repaired = LoginItemManager(defaults: defaults) { staleService }
         try expect(staleService.registerCount == 1,
                    "saved intent should repair a missing registration")
         try expect(repaired.enabled, "repaired registration should be enabled")
+
+        // Pause the settings read after it observed "enabled". A toggle must win.
+        let readStarted = DispatchSemaphore(value: 0)
+        let releaseRead = DispatchSemaphore(value: 0)
+        let blocking = FakeLoginItemService(status: .enabled) {
+            readStarted.signal()
+            _ = releaseRead.wait(timeout: .now() + 5)
+        }
+        let racing = LoginItemManager(defaults: defaults) { blocking }
+        let pending = Task { await racing.refreshInBackground() }
+        let started = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: readStarted.wait(timeout: .now() + 3) == .success)
+            }
+        }
+        try expect(started, "passive status read should run in the background")
+        await racing.refreshInBackground()
+        racing.setEnabled(false)
+        releaseRead.signal()
+        await pending.value
+        try expect(!racing.enabled && !defaults.bool(forKey: LoginItemManager.requestedDefaultsKey),
+                   "an older settings read must not restore a disabled login item")
 
         let appURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("Tokei-\(UUID().uuidString).app")

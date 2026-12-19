@@ -46,6 +46,9 @@ export interface ProviderQuotaDetail {
 
 export interface ProviderQuotaStat {
   available?: boolean;
+  account_id?: string;
+  mixed_since?: number;
+  accounts?: ProviderQuotaStat[];
   status?: string | null;
   plan?: string | null;
   account?: string | null;

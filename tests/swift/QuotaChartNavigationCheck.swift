@@ -59,17 +59,40 @@ private final class ProbeEvent: NSEvent {
         popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         host.window?.alphaValue = 0
         host.layoutSubtreeIfNeeded()
-        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.12)) }
-        settle()
+        // RunLoop.run(until:) can return after one long layout pass, before
+        // the main queue has applied a pending 30 Hz chart update. Wait for
+        // an actual queue turn and the expected state without resending input.
+        func waitFor(_ label: String, until ready: () -> Bool) {
+            let deadline = DispatchTime.now() + 3
+            while !ready() && DispatchTime.now() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            guard ready() else {
+                let details = "panel visible=\(host.window?.isVisible == true), viewport=\(current)"
+                fatalError("Timeout waiting for \(label), \(details)")
+            }
+        }
+        func settle() {
+            var drained = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { drained = true }
+            waitFor("main queue to drain") { drained }
+        }
         let probe = ProbeEvent()
-        guard let panel = host.window, panel !== window else { exit(3) }
-        probe.owner = panel
         func findRegion(_ v: NSView) -> QuotaInputRegion.Region? {
             if let r = v as? QuotaInputRegion.Region { return r }
             for child in v.subviews { if let r = findRegion(child) { return r } }
             return nil
         }
-        guard let region = findRegion(host) else { exit(4) }
+        settle()
+        waitFor("visible chart inside the popover") {
+            guard let panel = host.window, panel !== window, panel.isVisible,
+                  let region = findRegion(host), region.window === panel,
+                  region.binding != nil, region.pointer != nil,
+                  !region.isHiddenOrHasHiddenAncestor else { return false }
+            return region.visibleRect.contains(CGPoint(x: region.bounds.midX, y: region.bounds.midY))
+        }
+        guard let region = findRegion(host), let panel = host.window else { fatalError("chart detached") }
+        probe.owner = panel
         precondition(region.bounds.width < 560 && region.bounds.width > 400)
         probe.pos = region.convert(CGPoint(x: region.bounds.midX, y: region.bounds.midY), to: nil)
         region.pointer?.fraction = 0.25
@@ -79,12 +102,11 @@ private final class ProbeEvent: NSEvent {
         probe.dy = 200
         precondition(!region.handle(probe), "vertical scroll did not reach the page")
         probe.dy = 0
-        app.sendEvent(probe); settle()
-        let panned = current.end != nil
-        guard panned else { exit(1) }
+        app.sendEvent(probe)
+        waitFor("first horizontal pan via AppKit") { current.end != nil }
         probe.kind = .magnify
-        app.sendEvent(probe); settle()
-        precondition(current.duration < 86400)
+        app.sendEvent(probe)
+        waitFor("pinch zoom in") { current.duration < 86400 }
         let zoomed = current
         let beforeZoom = now.addingTimeInterval(-86400 * 88 / region.bounds.width)
         let zoomCenter = beforeZoom.addingTimeInterval(-86400 * 0.75)
@@ -101,8 +123,8 @@ private final class ProbeEvent: NSEvent {
         // A pause within the same gesture must not replace its initial anchor.
         probe.inputTime += 0.55
         probe.scale = -0.1
-        app.sendEvent(probe); settle()
-        precondition(current.duration > zoomed.duration)
+        app.sendEvent(probe)
+        waitFor("pinch zoom out") { current.duration > zoomed.duration }
         let newCenter = current.bounds(now: now).lowerBound.addingTimeInterval(current.duration * 0.25)
         precondition(abs(newCenter.timeIntervalSince(zoomCenter)) < 1, "pinch changed anchor")
         probe.pos.x -= 120
@@ -118,8 +140,7 @@ private final class ProbeEvent: NSEvent {
         precondition(current == released, "post-pinch momentum moved the chart")
         probe.inputTime += 0.25
         precondition(region.handle(probe))
-        settle()
-        precondition(current != released, "horizontal scrolling remained blocked after release")
+        waitFor("horizontal scrolling to resume after release") { current != released }
         let fixed = current
         probe.kind = .scrollWheel
         probe.dy = 200
@@ -137,12 +158,14 @@ private final class ProbeEvent: NSEvent {
         probe.pos.x += 60
         app.sendEvent(probe)
         probe.kind = .leftMouseUp
-        app.sendEvent(probe); settle()
-        precondition(current.bounds(now: now).upperBound < fixed.bounds(now: now).upperBound)
+        app.sendEvent(probe)
+        waitFor("drag to an earlier interval") {
+            current.bounds(now: now).upperBound < fixed.bounds(now: now).upperBound
+        }
         probe.clicks = 2
         probe.kind = .leftMouseDown
-        app.sendEvent(probe); settle()
-        precondition(current == QuotaViewport())
+        app.sendEvent(probe)
+        waitFor("double click to reset the chart") { current == QuotaViewport() }
         print("quota navigation checks passed")
     }
 }

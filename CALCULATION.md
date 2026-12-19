@@ -28,6 +28,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 | Qwen Code | `${QWEN_RUNTIME_DIR:-~/.qwen}/usage/token-usage-*.jsonl` + `~/.qwen/usage_record.jsonl` | JSONL,逐请求记录 + 会话汇总 |
 | 千问办公（QwenWork） | `~/.qwenworkcn/mcp-adaptor.config` + `.status.json` 文件元数据 + 官方桌面端 `127.0.0.1` MCP | JSON-RPC，`qw_query` / `qwenwork.usage`（默认关闭） |
 | Kimi Code | `${KIMI_CODE_HOME:-~/.kimi-code}/sessions/*/*/agents/*/wire.jsonl`；兼容旧版 `${KIMI_SHARE_DIR:-~/.kimi}/sessions/*/*/wire.jsonl` | JSONL, protocol 1.5 `usage.record` / protocol 1 `StatusUpdate.token_usage` |
+| Muse 桌面版（macOS） | `~/Library/Caches/com.meta.endo/HatchEmbedDurableCache/chat-main-transcript.json` | 主聊天已完成回复中的 `[usage]` 和客户端计时，默认关闭 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` | JSONL, `model_completed` 事件 `usage` + `model` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` | JSONL, assistant message 顶层 `usage` + `costUsd` |
 | GitHub Copilot | `${TOKEI_COPILOT_DIR:-~/.copilot}/session-state/*/events.jsonl`（兼容 SQLite `assistant_usage_events`） | JSONL, `session.shutdown` 的 `modelMetrics` + `totalPremiumRequests` |
@@ -130,6 +131,14 @@ protocol 1.5 为每个 Agent 单独保存 `agents/<agent>/wire.jsonl`。Tokei �
 仍递归展开主 wire 中的 `SubagentEvent`，且不扫描旧 `session/subagents`，避免重复。
 新格式提供权威 `model`，可展示模型明细；两种格式都不持久化实际成本，因此 Kimi Code
 卡片不展示推测的 API 成本。
+
+**Muse 桌面版**（与 Muse Code 分开）
+
+- 在 Tokei 启用 Muse，再到 Muse 主聊天发送 `/usage on`。只计入回复末尾 `source=provider` 的 `context_tokens + response_tokens`。上下文可能包含前面多轮内容，每次请求按 Muse 回报的数字单独计入。
+- 根据 Muse 对 `/usage on`、`/usage off` 的确认、`/status` 的 usage 字段和有效回复判断最近一次开关状态。按主聊天来源的散列值分别保存，重新加载历史或缓存滚动不会让已经确认的开关失效。指令本身不计入 Token。
+- 本机按消息 ID 的散列值去重，历史库保留统计字段和时间，不保存聊天正文，不参加设备同步。Muse 的近期缓存滚动清理后，已采集的明细仍可查询。开启前没有明细或两次采集之间已被清理的回复无法回填。单独展示的 `/status` 累计快照不参与分时汇总。
+- 平均输出速度为有效回复的输出 Token 总数除以这些回复从首个到末个 Token 的接收总秒数。排除少于 20 Token、时长不超过 0.2 秒或超过 30 分钟、超过 3,000 tok/s、时序异常及明显缓冲的样本。首字延迟单独按发送至首次接收的有效时间取中位数。
+- 采集只读取本机主聊天缓存，无需控制 Muse 窗口。上下文占用比例和累计 Token 都不能换算成订阅剩余额度。
 
 **Muse Code** — `model_completed` 事件字段独立，与 Codex 同口径:
 - 输入 = `usage.input_tokens - usage.cached_tokens`（`input_tokens` 已包含缓存）

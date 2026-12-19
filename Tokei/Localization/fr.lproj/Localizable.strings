@@ -622,3 +622,37 @@
 "今日 Token 明细待更新" = "Le détail des tokens du jour est en attente";
 "今日本地记录 · %@ 条消息 · %@ 次响应" = "Activité locale du jour · %@ messages · %@ réponses";
 "%@ 次调用按客户端思考和输出阶段估算，计入推理 Token，扣除首字等待和工具执行时间。" = "%@ appels estimés à partir des phases de réflexion et de sortie côté client. Les tokens de raisonnement sont inclus. L’attente du premier token et l’exécution des outils sont exclues.";
+
+/* Skydive */
+"当前 Codex 账号为 Plus，暂不包含 Skydive。这里只显示本机记录。" = "Le forfait Plus du compte Codex actuel n’inclut pas Skydive. Seul l’historique local est affiché.";
+"默认" = "Standard";
+"%@h/周" = "%@h/sem.";
+"套餐未识别" = "Forfait inconnu";
+"估算速度" = "Vitesse de calcul";
+"自动读取本机 Codex 套餐。时长按整周共享额度都用于 Skydive 估算。" = "Forfait détecté via Codex sur ce Mac. Durée estimée si tout le quota hebdomadaire partagé est consacré à Skydive.";
+"默认速度 · 5–25h/周" = "Standard · 5–25h/sem.";
+"%@ · 本机会话时长" = "%@ · Durée locale";
+"按每段会话的首末事件计算，重叠时间只计一次，可能包含停顿。" = "Du premier au dernier événement de chaque session. Les chevauchements ne comptent qu’une fois. Les pauses peuvent être incluses.";
+"新建任务" = "Nouvelles tâches";
+"今日时长" = "Durée du jour";
+"本周累计" = "Cette semaine";
+"共享周剩余" = "Solde hebdo partagé";
+"本周期预估消耗" = "Estimation du cycle";
+"估算基准" = "Base de calcul";
+"与 ChatGPT、Codex 共享。按本机本周期 %@ 折算，实际扣减以账号为准。" = "Partagé avec ChatGPT et Codex. Estimation pour %@ sur ce Mac ce cycle. La consommation réelle peut varier.";
+"等待更新 ChatGPT 与 Codex 的共享周额度" = "En attente du quota hebdo partagé de ChatGPT et Codex";
+"部分本机记录未能更新，已保留历史统计" = "Mise à jour locale incomplète. Historique conservé.";
+"%@ 会话 · %@ 个新建任务" = "%@ sessions · %@ nouvelles tâches";
+
+/* Muse */
+"本机已记录 %@ 条回复，共 %@ Token" = "%@ réponses enregistrées sur ce Mac, %@ tokens";
+"该时段暂无用量明细" = "Aucun détail pour cette période";
+"Muse 累计" = "Total Muse";
+"来自 /status 的累计快照，共 %@ Token，不计入分时用量。" = "Le relevé /status indique %@ tokens. Les totaux par période sont calculés séparément.";
+"按 %@ 条有效回复的首尾接收时间估算，已排除过短或异常样本。" = "Estimation entre le premier et le dernier token reçus pour %@ réponses, hors mesures trop brèves ou aberrantes.";
+"从发送到收到首个 Token 的时间。" = "Délai entre l’envoi et la réception du premier token.";
+"无法保存 Muse 设置，请检查本机配置文件。" = "Impossible d’enregistrer les réglages Muse. Vérifiez la configuration locale.";
+"在 Muse 主聊天发送一次 /usage on，即可自动统计 Token 和速度。" = "Envoyez /usage on une fois dans la conversation principale de Muse pour suivre les tokens et la vitesse.";
+"已自动统计 Token 和速度，仅保存在本机" = "Les tokens et la vitesse sont suivis uniquement sur ce Mac.";
+"等待 Muse 的下一条回复" = "En attente de la prochaine réponse de Muse";
+"等待 Muse 主聊天记录" = "En attente de l’historique Muse";

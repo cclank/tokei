@@ -43,6 +43,7 @@ enum UsageCardOrdering {
         case "copilot":
             let r = u.copilot.ranges.get(range)
             return r.out + r.reason
+        case "muse": return u.muse.get(range).tokens
         case "musecode":
             let r = u.musecode.ranges.get(range)
             return r.in + r.out + r.cr + r.cw

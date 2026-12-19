@@ -542,7 +542,7 @@ class CodexScanFreshnessTests(unittest.TestCase):
             "year": day.replace(month=1, day=1),
         }
 
-    def scan(self, tmp):
+    def scan(self, tmp, live=None):
         limits = {
             "limit_id": "codex",
             "plan_type": "pro",
@@ -565,8 +565,21 @@ class CodexScanFreshnessTests(unittest.TestCase):
         with mock.patch.object(USAGE, "CODEX_DIR", tmp), \
                 mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR",
                                   str(Path(tmp) / "archived_sessions")), \
-                mock.patch.object(USAGE, "fetch_codex_live_limits", return_value=None):
+                mock.patch.object(USAGE, "fetch_codex_live_limits", return_value=live):
             return USAGE.scan_codex(self.bounds(), {"v": USAGE._SCAN_CACHE_VERSION})
+
+    def test_current_limits_and_plan_always_come_from_the_same_snapshot(self):
+        live = {"primary": {"used_percent": 10, "window_minutes": 10080, "resets_at": self.RESET}}
+        for plan, expected in [("promax", "promax"), ("prolite", "prolite"), (None, None), (42, None)]:
+            with self.subTest(plan=plan), tempfile.TemporaryDirectory() as tmp:
+                result = self.scan(tmp, (live, plan, self.RESET))
+                self.assertEqual(result["plan"], expected)
+                self.assertEqual(result["limits"]["primary"]["used_percent"], 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.scan(tmp, (dict(live, plan_type="promax"), None, self.RESET))["plan"],
+                             "promax")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.scan(tmp, (live, "promax", self.RESET - 7200))["plan"], "pro")
 
     def test_scan_reports_reading_time_and_usage_since_reset(self):
         with tempfile.TemporaryDirectory() as tmp:

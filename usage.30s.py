@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=38
+# TOKEI_COLLECTOR_REVISION=40
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -29,11 +29,13 @@
 #                额度默认关闭；授权后由 Tokei 原生 helper 临时读取 Keychain 登录态
 #   Doubao Work: Application Support / APPDATA / DoubaoWork 的 IndexedDB 缓存
 #                (只统计已缓存的 Agent 新建会话，不估算 Token / 成本 / 速率)
+#   Skydive:     macOS 本机会话首末时间及任务创建日期，不同步，不读取对话或录音
 #   DeepSeek:    ~/.dsh/sessions/**/*.jsonl.zstd (优先 App 原生解压缓存;
 #                无缓存平台由采集器流式解压直接扫描)
 #   Qwen Code:   ~/.qwen/usage/token-usage-*.jsonl (逐请求,usage_record.jsonl 补历史)
 #   Kimi Code:   ${KIMI_CODE_HOME:-~/.kimi-code}/sessions/*/*/agents/*/wire.jsonl
 #                兼容旧版 ${KIMI_SHARE_DIR:-~/.kimi}/sessions/*/*/wire.jsonl
+#   Muse:       macOS 桌面版 /usage on 的逐条计数，仅本机，默认关闭
 #   Muse Code:   ${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl
 #                (model_completed 事件 usage,自带模型名；无持久化成本，按价格表估算)
 #   Command Code: ${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl
@@ -5906,7 +5908,9 @@ def scan_codex(bounds, cache, local_only=False):
         live_limits, live_plan, live_updated = live
         if _codex_live_snapshot_is_current(live_updated, selected_limits_ts):
             latest_limits = live_limits
-            plan_type = live_plan or (live_limits or {}).get("plan_type") or plan_type
+            # The selected reading may be from a different account. Never
+            # attach a previous log's plan to an unlabelled live window.
+            plan_type = live_plan or (live_limits or {}).get("plan_type")
             limits_updated = int(live_updated)
 
     # 窗口翻篇后本机又消耗了多少 —— 用来区分「确实回满了」和「读数已经失真」。
@@ -5954,7 +5958,7 @@ def scan_codex(bounds, cache, local_only=False):
         "reserve_quota": reserve_quota,
         "cur_total": cur_total,
         "limits": latest_limits,
-        "plan": plan_type,
+        "plan": plan_type if isinstance(plan_type, str) else None,
         "limits_updated": limits_updated,
         "limits_consumed": limits_consumed,
     }
@@ -14977,6 +14981,143 @@ def scan_doubaowork(bounds, cache):
     return result
 
 
+# ---------- Skydive (macOS) ----------
+# Independent of token/cost ledgers. Use the normal read-only SQLite snapshot
+# (including WAL), never immutable=1. Only aggregate timestamps leave SQLite.
+def _skydive_read(path, now):
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.15)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("BEGIN")
+        tables = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('history_items','tasks')")}
+        if "history_items" not in tables:
+            raise ValueError("Missing Skydive history")
+        # archive_history_order(created,id) covers this query. Do not select
+        # history_items.record, even on older schemas or parse errors.
+        spans = db.execute("""
+            SELECT substr(id,1,instr(id,'/')-1) AS tag, min(created), max(created)
+            FROM history_items
+            WHERE created BETWEEN 1577836800 AND ? AND typeof(created) IN ('real','integer')
+            GROUP BY tag
+        """, (now,)).fetchall()
+        tasks = []
+        if "tasks" in tables:
+            # record is JSON stored as a BLOB. Project only the creation time.
+            tasks = db.execute("""
+                SELECT id, CASE WHEN json_valid(CAST(record AS TEXT))
+                    THEN json_extract(CAST(record AS TEXT),'$.created') END
+                FROM tasks
+            """).fetchall()
+        return spans, tasks
+    finally:
+        db.close()
+
+
+def _skydive_union(spans):
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _skydive_totals(spans, tasks, start, end):
+    # Clip a session crossing midnight to both days, count it only once in
+    # the week. Concurrent sessions count separately but share elapsed time.
+    clipped = [(max(a, start), min(b, end)) for a, b in spans
+               if a < end and (b > start or a == b == start)]
+    seconds = sum(b - a for a, b in _skydive_union(clipped))
+    return {"sessions": len(clipped), "seconds": round(seconds, 3),
+            "tasks": sum(start <= created < end for created in tasks)}
+
+
+def scan_skydive(bounds, reset=None, now=None):
+    """Called under compute's scan lock. Keep prior observations after expiry,
+    partial pruning, a locked database or an app uninstall. No new network I/O.
+    """
+    if sys.platform != "darwin":
+        return None
+    now = datetime.now().timestamp() if now is None else now
+    root = Path(HOME).resolve() / "Library/Application Support/com.openai.sky.dive/Tasks"
+    archive = Path(_USER_DIR) / "skydive_history.json"
+    if not root.is_dir() and not archive.exists():
+        return None
+    if archive.exists():
+        history = _load_json(archive, None)
+        if not isinstance(history, dict) or history.get("version") != 1:
+            raise ValueError("Unreadable Skydive archive")
+    else:
+        history = {"version": 1, "sessions": {}, "tasks": {}}
+    sessions, tasks = history["sessions"], history["tasks"]
+    signatures = history.setdefault("signatures", {})
+    changed = partial = False
+    for path in root.glob("*/primary.sqlite3"):
+        def fingerprint(value):
+            return hashlib.sha256(f"{path.parent.name}/{value}".encode()).hexdigest()[:32]
+
+        try:
+            if path.resolve() != path or not path.is_file():
+                continue
+            # Check both the database and WAL. Recompute ranges from the
+            # archive at midnight/reset even while the app is idle.
+            source = fingerprint("source")
+            signature = fingerprint(_sqlite_signature(str(path)))
+            if signatures.get(source) == signature:
+                continue
+            rows, created = _skydive_read(path, now)
+            if signature == fingerprint(_sqlite_signature(str(path))):
+                signatures[source] = signature
+                changed = True
+        except (sqlite3.Error, OSError, ValueError, RuntimeError):
+            partial = True
+            continue
+
+        for tag, first, last in rows:
+            if not isinstance(tag, str) or not re.fullmatch(r"session[0-9]+", tag):
+                continue
+            key = fingerprint(tag)
+            old = sessions.get(key, [])
+            # The app may reuse a sequence number after clearing its history.
+            # Never fill the gap between disjoint observations of that number.
+            merged = _skydive_union(old + [[first, last]])
+            if merged != old:
+                sessions[key] = merged
+                changed = True
+        for task_id, timestamp in created:
+            if not isinstance(timestamp, (float, int)) or not 1577836800 <= timestamp <= now:
+                continue
+            key = fingerprint(f"task/{task_id}/{timestamp}")
+            if key not in tasks:
+                tasks[key] = timestamp
+                changed = True
+
+    if not sessions and not tasks:
+        return None
+    spans = [pair for group in sessions.values() for pair in group]
+    if changed:
+        try:
+            _atomic_write_json(archive, history)
+        except OSError:
+            partial = True
+    # Derive local midnights independently so daylight saving changes don't
+    # turn one day into a fixed 24-hour window.
+    starts = {k: datetime.combine(v.date(), datetime.min.time()).timestamp()
+              for k, v in bounds.items()}
+    ends = {"yesterday": starts["today"], "last_week": starts["last_week_end"]}
+    ranges = {key: _skydive_totals(spans, tasks.values(), starts.get(key, 0), ends.get(key, now + 1))
+              for key in RANGE_KEYS}
+    result = {"ranges": ranges, "partial": partial}
+    if isinstance(reset, int) and now < reset <= now + 7 * 86400:
+        result["cycle_reset"] = reset
+        result["cycle_seconds"] = _skydive_totals(spans, (), reset - 7 * 86400, reset)["seconds"]
+    return result
+
+
 # ---------- DeepSeek Harness ----------
 # Harness 会为同一次调用写 usage chunk 和最终 message。按 session/turn/step
 # 只保留最终 message；异常中断时再用 usage chunk 兜底。
@@ -17562,6 +17703,186 @@ def scan_kimicode(bounds, cache):
     return {"ranges": B}
 
 
+# ---------- Muse desktop (macOS, independent of Muse Code) ----------
+
+def _muse_app_timing(analytics, output):
+    """Keep client TTFT independently, even if the output arrived in one batch."""
+    def delta(end, start):
+        a, b = analytics.get(end), analytics.get(start)
+        if type(a) is int and type(b) is int and 0 < b <= a < 10**14:
+            return a - b
+        return None
+
+    ttft = delta("clientFirstTokenMs", "clientSentAtMs")
+    if not ttft or ttft > _PERF_MAX_TTFT * 1000:
+        ttft = None
+    span = delta("clientLastTokenMs", "clientFirstTokenMs")
+    server = delta("serverCompletedAtMs", "serverStartedAtMs")
+    # The client can receive a buffered answer after generation has finished.
+    # Compare durations, not absolute wall clocks from two different machines.
+    if (not ttft or not span or (server and span * 3 < server)
+            or (all(k in analytics for k in ("serverCompletedAtMs", "serverStartedAtMs")) and not server)
+            or delta("clientDoneMs", "clientLastTokenMs") is None
+            or not _perf_add({}, "Muse", output, span / 1000)):
+        span = None
+    return ttft, span
+
+
+def _muse_app_snapshot():
+    path = Path(HOME).resolve() / "Library/Caches/com.meta.endo/HatchEmbedDurableCache/chat-main-transcript.json"
+    try:
+        if not path.is_file() or path.resolve() != path:
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read((8 << 20) + 1)
+        if len(raw) > 8 << 20:
+            return None
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("messagesById"), dict):
+            return obj
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _muse_app_events(snapshot, now):
+    # Only the machine-readable final line is a per-reply reading. /status
+    # contains overlapping account, session and subagent totals. Never add it.
+    messages = snapshot["messagesById"]
+    status, events = {}, {}
+    mode = None
+    for row in messages.values():
+        if not isinstance(row, dict) or row.get("role") != "assistant" or row.get("isTextStreaming") is not False:
+            continue
+        mid, body = row.get("messageId"), row.get("content")
+        if not isinstance(mid, str) or not mid or not isinstance(body, str):
+            continue
+        created = parse_ts(row.get("createdAt"))
+        if not created or not created.tzinfo or not 2020 <= created.year <= now.year + 1:
+            continue
+        stamp = int(created.timestamp())
+        if stamp > int(now.timestamp()) + 60:
+            continue
+        reply = row.get("replyToMessageId")
+        parent = messages.get(reply) if isinstance(reply, str) else None
+        command = parent.get("content") if isinstance(parent, dict) and parent.get("role") == "user" else None
+        if command in ("/usage on", "/usage off"):
+            # Muse wraps the mode in Unicode directional isolates. Only trust
+            # the matching confirmation, never an unsent or failed command.
+            ack = body.strip().replace("\u2068", "").replace("\u2069", "")
+            value = command.split()[1]
+            if ack == f"Usage mode: {value}." and (not mode or created > mode[0]):
+                mode = (created, value)
+            continue
+        if command == "/status":
+            fields = dict(re.findall(r"(?:^|\s)(\w+)=(\d{1,16}|on|off)(?=\s|$)", body[:2048]))
+            inp, out = fields.get("total_input_tokens", ""), fields.get("total_output_tokens", "")
+            if fields.get("usage") in ("on", "off") and (not mode or created > mode[0]):
+                mode = (created, fields["usage"])
+            if inp.isdigit() and out.isdigit() and stamp > status.get("time", 0):
+                status = {"time": stamp, "total": int(inp) + int(out), "mode": fields.get("usage")}
+            continue
+        tail = body.rstrip().rsplit("\n", 1)[-1]
+        if not tail.startswith("[usage] ") or len(tail) > 1024:
+            continue
+        fields = dict(re.findall(r"(?:^|\s)(\w+)=([^\s]+)", tail))
+        if fields.get("source") != "provider":
+            continue
+        inp = fields.get("context_tokens", fields.get("input_tokens", ""))
+        out = fields.get("response_tokens", fields.get("output_tokens", ""))
+        if not all(re.fullmatch(r"[0-9]{1,10}", v) for v in (inp, out)) or not int(inp) + int(out):
+            continue
+        analytics = row.get("analytics")
+        if not isinstance(analytics, dict):
+            analytics = {}
+        ttft, span = _muse_app_timing(analytics, int(out))
+        key = hashlib.sha256(mid.encode()).hexdigest()
+        events[key] = (stamp, int(inp), int(out), ttft, span)
+        if not mode or created > mode[0]:
+            mode = (created, "on")
+    return events, status, (mode[0].timestamp(), mode[1]) if mode else None
+
+
+def scan_muse_app(bounds, now=None):
+    """Keep only hashed reply IDs and counters from the rolling main-chat cache."""
+    if sys.platform != "darwin" or _tokei_config().get("muse_enabled") is not True:
+        return None
+    from contextlib import closing
+    from statistics import median
+    now = now or datetime.now().astimezone()
+    snapshot = _muse_app_snapshot()
+    events, status, mode = _muse_app_events(snapshot, now) if snapshot else ({}, {}, None)
+    source = (snapshot or {}).get("sourceKey")
+    scope = hashlib.sha256(source.encode()).hexdigest() if isinstance(source, str) and source else None
+    path = Path(_USER_DIR) / "muse_history.sqlite3"
+    path.parent.mkdir(exist_ok=True, parents=True, mode=0o700)
+    if path.is_symlink():
+        raise ValueError("Invalid Muse archive")
+    if not path.exists():
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    ranges = {k: {"input": 0, "output": 0, "count": 0, "speed_count": 0,
+                  "speed_output": 0, "speed_ms": 0, "latencies": []} for k in RANGE_KEYS}
+    with closing(sqlite3.connect(str(path), timeout=1)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS replies (
+            id TEXT PRIMARY KEY, ts INTEGER, inp INTEGER, out INTEGER,
+            ttft INTEGER, span INTEGER) WITHOUT ROWID""")
+        # Muse can flush the final counts before it writes the timing fields.
+        # Enrich the same reply on a subsequent scan without adding it twice.
+        if events:
+            db.executemany("""INSERT INTO replies VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET ttft=COALESCE(excluded.ttft,replies.ttft),
+                span=COALESCE(excluded.span,replies.span)
+                WHERE (replies.ttft IS NULL AND excluded.ttft IS NOT NULL
+                    OR replies.span IS NULL AND excluded.span IS NOT NULL)
+                    AND replies.inp=excluded.inp AND replies.out=excluded.out""",
+                ((key, *values) for key, values in events.items()))
+        db.execute("""CREATE TABLE IF NOT EXISTS snapshots (
+            scope TEXT PRIMARY KEY, ts INTEGER, total INTEGER, mode TEXT) WITHOUT ROWID""")
+        if scope and status:
+            db.execute("""INSERT INTO snapshots VALUES (?, ?, ?, ?) ON CONFLICT(scope) DO UPDATE SET
+                ts=excluded.ts,total=excluded.total,mode=excluded.mode WHERE excluded.ts > snapshots.ts""",
+                (scope, status["time"], status["total"], status["mode"]))
+        reading = db.execute("SELECT ts,total,mode FROM snapshots WHERE scope=?", (scope,)).fetchone()
+        # History replay can drop the per-reply footer. Remember confirmed
+        # modes separately from cumulative totals, scoped to this main chat.
+        db.execute("""CREATE TABLE IF NOT EXISTS usage_modes (
+            scope TEXT PRIMARY KEY, ts REAL, mode TEXT) WITHOUT ROWID""")
+        if scope and mode:
+            db.execute("""INSERT INTO usage_modes VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET
+                ts=excluded.ts,mode=excluded.mode WHERE excluded.ts > usage_modes.ts""", (scope, *mode))
+        confirmed = db.execute("SELECT ts,mode FROM usage_modes WHERE scope=?", (scope,)).fetchone()
+        days = {}
+        for ts, inp, out, ttft, span in db.execute("SELECT ts,inp,out,ttft,span FROM replies"):
+            day = datetime.fromtimestamp(ts).date()
+            if day not in days:
+                days[day] = [ranges[k] for k in classify_date(day, bounds)]
+            for bucket in days[day]:
+                bucket["input"] += inp
+                bucket["output"] += out
+                bucket["count"] += 1
+                if ttft:
+                    bucket["latencies"].append(ttft)
+                if span:
+                    bucket["speed_count"] += 1
+                    bucket["speed_output"] += out
+                    bucket["speed_ms"] += span
+    for bucket in ranges.values():
+        latencies = bucket.pop("latencies")
+        if latencies:
+            bucket["ttft"] = median(latencies) / 1000
+        duration, measured = bucket.pop("speed_ms"), bucket.pop("speed_output")
+        if duration:
+            bucket["tps"] = measured * 1000 / duration
+    result = {"ranges": ranges, "scope": scope, "available": snapshot is not None}
+    if reading:
+        result.update(snapshot_time=reading[0], snapshot_total=reading[1])
+        if reading[2] in ("on", "off") and (not confirmed or reading[0] > confirmed[0]):
+            confirmed = (reading[0], reading[2])
+    if confirmed:
+        result["usage_off"] = confirmed[1] == "off"
+    return result
+
+
 # ---------- Muse Code CLI ----------
 # 会话日志 sessions/YYYY/MM/DD/<sid>/session.jsonl,顶层 JSONL 记录:
 #   payload_type=runtime.session.metadata → payload.record.workspace_root(项目)
@@ -18934,6 +19255,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
     ocode = _safe_scan("opencode", lambda: scan_opencode(bounds, cache), _empty_opencode, errors)
     qwc = _safe_scan("qwencode", lambda: scan_qwencode(bounds, cache), _empty_qwencode, errors)
     kimi = _safe_scan("kimicode", lambda: scan_kimicode(bounds, cache), _empty_kimicode, errors)
+    muse_app = _safe_scan("muse", lambda: scan_muse_app(bounds), lambda: None, errors)
     muse = _safe_scan("musecode", lambda: scan_musecode(bounds, cache), _empty_musecode, errors)
     cmdcode = _safe_scan("cmdcode", lambda: scan_cmdcode(bounds, cache), _empty_cmdcode, errors)
     copilot = _safe_scan("copilot", lambda: scan_copilot(bounds, cache), _empty_copilot, errors)
@@ -19147,6 +19469,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
     quota = _codex_quota_values(cx["limits"], consumed=cx.get("limits_consumed"))
     p5, pw = quota["p5"], quota["pw"]
     r5, rw = quota["r5"], quota["rw"]
+    skydive = _safe_scan("skydive", lambda: scan_skydive(bounds, rw), lambda: None, errors)
 
     # Windows 首屏先读本地用量；网络额度查询和授权助手留给完整刷新。
     if local_only:
@@ -19232,6 +19555,8 @@ def compute(local_only=False, *, opencode_go_quota=False):
             "quota": provider_quotas["grok_bot"],
         },
         "doubaowork": doubaowork,
+        **({"skydive": skydive} if skydive else {}),
+        **({"muse": muse_app} if muse_app else {}),
         "qwenwork": qwenwork_quota,
         "qoderwork": {
             "ranges": qwranges,
@@ -19480,10 +19805,10 @@ def _sync_safe_usage_payload(payload):
     snapshot = dict(payload)
     # Provider quotas are account-local, are not merged by SyncManager, and may
     # contain an email/login label. Keep them in the local cache only.
-    for key in ("cursor", "zed", "sub2api", "zai", "antigravity"):
+    for key in ("cursor", "zed", "sub2api", "zai", "antigravity", "skydive", "muse"):
         snapshot.pop(key, None)
     errors = snapshot.get("_errors")
-    local_quota_errors = {"antigravity_quota", "opencode_go_quota"}
+    local_quota_errors = {"antigravity_quota", "opencode_go_quota", "skydive", "muse"}
     if isinstance(errors, dict) and local_quota_errors.intersection(errors):
         # Readout errors can include local connection or header details.
         snapshot["_errors"] = {key: value for key, value in errors.items() if key not in local_quota_errors}

@@ -47,6 +47,7 @@ enum Theme {
 
     static let claude = Color(red: 0.92, green: 0.52, blue: 0.40)   // 柔珊瑚
     static let codex  = Color(red: 0.42, green: 0.68, blue: 0.98)   // 天青
+    static let skydive = Color(red: 0.28, green: 0.81, blue: 0.76)
     static let gemini = Color(red: 0.62, green: 0.52, blue: 0.92)   // 薰衣草
     static let cursor = Color(red: 0.72, green: 0.77, blue: 0.90)   // 光标银蓝
     static let zed = Color(red: 0.93, green: 0.38, blue: 0.30)      // Zed 珊瑚红
@@ -73,6 +74,17 @@ enum Theme {
     static let qwencode = Color(red: 0.48, green: 0.55, blue: 0.95) // 靛蓝
     static let qwenwork = Color(red: 0.24, green: 0.72, blue: 0.68) // 千问青
     static let kimicode = Color(red: 0.20, green: 0.78, blue: 0.66) // 月石青
+    // Muse 的蓝色渐变用于浅底标记和卡背，暗底小字和图标单独提亮。
+    static let muse = Color(red: 0.34, green: 0.72, blue: 1)
+    private static let museBlues = [
+        Color(red: 0, green: 0.251, blue: 0.863),
+        Color(red: 0, green: 0.392, blue: 0.878),
+        Color(red: 0, green: 0.510, blue: 0.984),
+    ]
+    static let museInk = LinearGradient(colors: museBlues, startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let museWash = LinearGradient(
+        colors: [museBlues[2].opacity(0.20), museBlues[1].opacity(0.11), museBlues[0].opacity(0.05)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
     static let musecode = Color(red: 0.10, green: 0.42, blue: 0.92) // Meta 蓝
     static let cmdcode = Color(red: 0.22, green: 0.68, blue: 0.32) // 终端绿
     static let copilot = Color(red: 0.54, green: 0.34, blue: 0.90) // GitHub Copilot 紫（#8957E5 系）
@@ -99,9 +111,41 @@ enum Theme {
     static let tTertiary  = Color.white.opacity(0.58)
 }
 
+// 卡片和分享图共用同一个标题标记。
+struct ToolCardMarker: View {
+    let toolID: String?
+    let tint: Color
+
+    var body: some View {
+        if toolID == "muse" {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(Color.white.gradient)
+                .frame(width: 16, height: 16)
+                .overlay {
+                    Path { path in
+                        path.move(to: CGPoint(x: 2.5, y: 7.5))
+                        path.addQuadCurve(to: CGPoint(x: 5, y: 4.5), control: CGPoint(x: 4.5, y: 4))
+                        path.addLine(to: CGPoint(x: 4, y: 11.5))
+                        path.addLine(to: CGPoint(x: 8.5, y: 5))
+                        path.addLine(to: CGPoint(x: 8, y: 11.5))
+                        path.addLine(to: CGPoint(x: 11.5, y: 6.5))
+                        path.addLine(to: CGPoint(x: 11, y: 11.5))
+                        path.addQuadCurve(to: CGPoint(x: 13.5, y: 9), control: CGPoint(x: 11.5, y: 12))
+                    }
+                    .stroke(Theme.museInk, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+                }
+                .accessibilityHidden(true)
+        } else {
+            Circle().fill(tint.gradient).frame(width: 8, height: 8)
+                .shadow(color: tint.opacity(0.6), radius: 3)
+        }
+    }
+}
+
 // 毛玻璃之上的浮起卡片:淡色填充 + 渐变描边 + 柔和投影。
 struct Card<Content: View>: View {
     var tint: Color
+    var wash: LinearGradient? = nil
     var liftsOnHover = true
     @ViewBuilder var content: () -> Content
     @State private var hover = false
@@ -112,10 +156,11 @@ struct Card<Content: View>: View {
             .background(
                 RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                     .fill(Color.black.opacity(0.26))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                            .fill(tint.opacity(0.08))
-                    )
+                    .overlay {
+                        let surface = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        if let wash { surface.fill(wash) }
+                        else { surface.fill(tint.opacity(0.08)) }
+                    }
                     .overlay(alignment: .top) {
                         RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                             .fill(LinearGradient(

@@ -290,6 +290,26 @@ struct CodexRanges: Codable {
     }
 }
 
+/// Exact Codex plan_type values. Other plans (including edu_pro) must not
+/// inherit a personal Pro tier just because their identifiers contain "pro".
+enum CodexSubscription: String {
+    case plus
+    case pro100 = "prolite"
+    case pro200 = "pro"
+    case pro500 = "promax"
+    case businessPremium = "self_serve_business_prolite"
+
+    var label: String {
+        switch self {
+        case .plus: return "Plus"
+        case .pro100: return "Pro 100"
+        case .pro200: return "Pro 200"
+        case .pro500: return "Pro 500"
+        case .businessPremium: return "Business Premium"
+        }
+    }
+}
+
 struct CodexStat: Codable {
     var ranges: CodexRanges
     var reserveRanges: CodexRanges?
@@ -303,6 +323,14 @@ struct CodexStat: Codable {
     var pw_stale: Bool?
     var plan: String?
     var reset_cards: CodexResetCards?
+
+    var subscription: CodexSubscription? {
+        guard let plan else { return nil }
+        return CodexSubscription(rawValue: plan.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    // https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac
+    var excludesSkydive: Bool { subscription == .plus }
 
     var hasQuotaData: Bool {
         p5 != nil || pw != nil || reserveQuota != nil || (reset_cards?.count ?? 0) > 0
@@ -1182,6 +1210,119 @@ struct GrokBotStat: Codable {
     }
 }
 
+struct MuseRange: Codable {
+    var input = 0
+    var output = 0
+    var count = 0
+    var speed_count = 0
+    var tps: Double?
+    var ttft: Double?
+    var tokens: Int { input + output }
+}
+
+struct MuseStat: Codable {
+    var ranges: [String: MuseRange] = [:]
+    var scope: String?
+    var available: Bool?
+    var usage_off: Bool?
+    var snapshot_total: Int?
+    var snapshot_time: Int?
+
+    func get(_ key: RangeKey) -> MuseRange { ranges[key.rawValue] ?? .init() }
+}
+
+struct SkydiveRange: Codable {
+    var sessions = 0
+    var tasks = 0
+    var seconds: Double = 0
+
+    var duration: String {
+        guard seconds.isFinite, seconds >= 0, seconds < 1e11 else { return "—" }
+        if seconds > 0 && seconds < 1 { return "<1s" }
+        return Fmt.duration(Int(seconds.rounded()) * 1000)
+    }
+}
+
+struct SkydiveStat: Codable {
+    var ranges: [String: SkydiveRange] = [:]
+    var cycle_reset: Int?
+    var cycle_seconds: Double?
+    var partial: Bool?
+
+    var hasActivity: Bool {
+        ranges.values.contains { $0.sessions > 0 || $0.tasks > 0 }
+    }
+
+    func get(_ key: RangeKey) -> SkydiveRange { ranges[key.rawValue] ?? .init() }
+
+    // No standalone pool. An expired Codex reading can lack a reset and
+    // default to zero used. That is not evidence of a fresh shared allowance.
+    func sharedWeek(_ codex: CodexStat, now: Date = Date()) -> (remaining: Double, reset: Int)? {
+        // A Plus account can report a valid Codex quota even though it
+        // cannot use Skydive. Local history can outlive a plan change.
+        guard !codex.excludesSkydive,
+              let used = codex.pw, (0...100).contains(used), codex.pw_stale != true,
+              let reset = codex.rw, Double(reset) > now.timeIntervalSince1970,
+              Double(reset) <= now.timeIntervalSince1970 + 604800 else { return nil }
+        return (100 - used, reset)
+    }
+}
+
+enum SkydiveSpeed: String, CaseIterable {
+    case standard, fastest
+
+    // Use the old picker only as a speed preference until the new key is set.
+    // An old manually selected tier must never override the current account.
+    static func legacyDefault(_ defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: "skydiveEstimateBasis") == "fastest" ? .fastest : .standard
+    }
+
+    var pro500Hours: Double { self == .fastest ? 2.7 : 25 }
+
+    var label: String {
+        let name = self == .fastest ? "Fastest" : L("默认")
+        return name + " · " + L("%@h/周", String(format: "%g", pro500Hours))
+    }
+}
+
+/// Full-week equivalents if the entire shared allowance is spent on Skydive.
+/// https://openai.com/index/meet-skydive/
+struct SkydiveBasis {
+    let plan: CodexSubscription?
+    let speed: SkydiveSpeed
+
+    var allowsSpeedSelection: Bool { plan == .pro500 }
+
+    private var weeklyHours: Double? {
+        switch plan {
+        case .pro100, .businessPremium: return 5
+        case .pro200: return 10
+        case .pro500: return speed.pro500Hours
+        case .plus, nil: return nil
+        }
+    }
+
+    var label: String {
+        guard let plan else { return L("默认速度 · 5–25h/周") }
+        guard let weeklyHours else { return plan.label }
+        let detail = allowsSpeedSelection ? speed.label : L("%@h/周", String(format: "%g", weeklyHours))
+        return plan.label + " · " + detail
+    }
+
+    func estimate(seconds: Double) -> String? {
+        guard seconds.isFinite, seconds > 0, seconds <= 604800 else { return nil }
+        func percent(_ hours: Double) -> String {
+            let value = seconds / (hours * 36)
+            return value < 0.1 ? "<0.1" : String(format: "%.1f", value)
+        }
+        if let weeklyHours { return "\(percent(weeklyHours))%" }
+        // Only a missing tier can use the default-speed range.
+        guard plan == nil else { return nil }
+        let low = percent(25), high = percent(5)
+        return low == high ? "\(low)%" : "\(low)–\(high)%"
+    }
+}
+
 /// Cached Agent conversations only. Token, model, cost and timing data are unavailable.
 struct DoubaoWorkRange: Codable, Equatable {
     var sessions: Int = 0
@@ -1454,6 +1595,7 @@ struct Usage: Codable {
     @Boxed var gemini: GeminiStat
     @Boxed var grok: GrokStat
     @Boxed var grokBot: GrokBotStat
+    @Boxed var skydive: SkydiveStat
     @Boxed var doubaoWork: DoubaoWorkStat
     @Boxed var qoderwork: QoderStat
     @Boxed var qoder: QoderIdeStat
@@ -1474,6 +1616,7 @@ struct Usage: Codable {
     @Boxed var qwencode: TokenUsageStat
     @Boxed var qwenwork: QwenWorkQuota
     @Boxed var kimicode: KimiCodeStat
+    @Boxed var muse: MuseStat
     @Boxed var musecode: TokenUsageStat
     @Boxed var cmdcode: TokenUsageStat
     @Boxed var copilot: TokenUsageStat
@@ -1488,6 +1631,7 @@ struct Usage: Codable {
     enum CodingKeys: String, CodingKey {
         case claude, codex, gemini, grok, grokBot = "grok_bot"
         case doubaoWork = "doubaowork"
+        case skydive, muse
         case qoder, qoderwork, qodercli, qodercliCN = "qodercli_cn", hermes, zcode, mimocode
         case openclaw, pi, workbuddy, workbuddyAI = "workbuddy_ai"
         case codebuddy
@@ -1502,6 +1646,8 @@ struct Usage: Codable {
         gemini = try c.decode(GeminiStat.self, forKey: .gemini)
         grok = try c.decode(GrokStat.self, forKey: .grok)
         grokBot = try c.decodeIfPresent(GrokBotStat.self, forKey: .grokBot) ?? .empty
+        muse = (try? c.decodeIfPresent(MuseStat.self, forKey: .muse)) ?? .init()
+        skydive = (try? c.decodeIfPresent(SkydiveStat.self, forKey: .skydive)) ?? .init()
         doubaoWork = (try? c.decodeIfPresent(DoubaoWorkStat.self, forKey: .doubaoWork)) ?? .init()
         qoderwork = (try? c.decodeIfPresent(QoderStat.self, forKey: .qoderwork))
             ?? QoderStat(ranges: .empty, model: nil)

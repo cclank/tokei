@@ -1,7 +1,7 @@
 {
   "name": "tokei-windows",
   "private": true,
-  "version": "1.0.60",
+  "version": "1.0.61",
   "type": "module",
   "scripts": {
     "dev": "vite",

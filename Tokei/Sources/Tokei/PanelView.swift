@@ -75,6 +75,8 @@ struct PanelView: View {
     }
     @AppStorage("showClaude") private var showClaude = true
     @AppStorage("showCodex") private var showCodex = true
+    @AppStorage("showSkydive") private var showSkydive = true
+    @AppStorage("skydivePro500Speed") private var skydiveSpeed = SkydiveSpeed.legacyDefault()
     @AppStorage("showGemini") private var showGemini = true
     @AppStorage("showCursor") private var showCursor = false
     @AppStorage("showZed") private var showZed = false
@@ -101,6 +103,8 @@ struct PanelView: View {
     @AppStorage("showQwenCode") private var showQwenCode = true
     @AppStorage("showQwenWork") private var showQwenWork = true
     @AppStorage("showKimiCode") private var showKimiCode = true
+    @AppStorage("showMuse") private var showMuse = false
+    @State private var museConfigError = false
     @AppStorage("showMuseCode") private var showMuseCode = true
     @AppStorage("showCmdCode") private var showCmdCode = true
     @AppStorage("showCopilot") private var showCopilot = true
@@ -137,7 +141,7 @@ struct PanelView: View {
 
     private var toolVisibility: UsageToolVisibility {
         UsageToolVisibility(
-            claude: showClaude, codex: showCodex, gemini: showGemini,
+            claude: showClaude, codex: showCodex, skydive: showSkydive, gemini: showGemini,
             cursor: showCursor, zed: showZed, sub2api: showSub2API, zai: showZai,
             grok: showGrok,
             grokBot: showGrokBot,
@@ -150,19 +154,20 @@ struct PanelView: View {
             codebuddy: showCodeBuddy,
             deepseekHarness: showDeepSeekHarness,
             opencode: showOpenCode, qwencode: showQwenCode, kimicode: showKimiCode,
-            musecode: showMuseCode, cmdcode: showCmdCode, copilot: showCopilot,
+            muse: showMuse, musecode: showMuseCode, cmdcode: showCmdCode, copilot: showCopilot,
             devin: showDevin, minimax: showMiniMax
         )
     }
 
     private var visibleCount: Int {
-        [showClaude, showCodex, showGemini, showCursor, showZed, showSub2API, showZai,
+        [showClaude, showCodex, showSkydive && store.usage?.skydive.hasActivity == true,
+         showGemini, showCursor, showZed, showSub2API, showZai,
          showGrok, showGrokBot, showDoubaoWork, showQoder, showQoderWork, showQoderCli, showQoderCliCN, showHermes,
          showZcode, showMimoCode,
          showOpenClaw, showPi, showWorkBuddy, showWorkBuddyAI, showDeepSeekHarness,
          showCodeBuddy,
          showOpenCode, showQwenCode,
-         showQwenWork, showKimiCode, showMuseCode, showCmdCode, showCopilot, showPrimeAgent, showDevin,
+         showQwenWork, showKimiCode, showMuse, showMuseCode, showCmdCode, showCopilot, showPrimeAgent, showDevin,
          showMiniMax].filter { $0 }.count
     }
     private var hasMultipleDevices: Bool { store.syncEnabled && !store.peers.isEmpty }
@@ -250,6 +255,9 @@ struct PanelView: View {
                             Color.black
                         }
                     }
+            } else if OffscreenRender.suppressTips {
+                // ImageRenderer cannot draw an AppKit visual effect view.
+                Theme.bg
             } else {
                 Theme.bg.background(VisualEffect())
             }
@@ -520,6 +528,10 @@ struct PanelView: View {
                          active: xr.hasUsage || u.codex.reserveRanges?.get(sel).hasUsage == true ||
                              u.codex.hasQuotaData,
                          tint: Theme.codex, content: AnyView(codexBlock(u.codex, xr))),
+            ToolCardItem(id: "skydive", name: "Skydive",
+                         visible: showSkydive && (!u.codex.excludesSkydive || u.skydive.hasActivity),
+                         active: u.skydive.hasActivity, tint: Theme.skydive,
+                         content: AnyView(skydiveBlock(u.skydive, codex: u.codex))),
             ToolCardItem(id: "gemini", name: "Gemini", visible: showGemini,
                          active: geminiRange.hasUsage,
                          tint: Theme.gemini,
@@ -650,6 +662,8 @@ struct PanelView: View {
             ToolCardItem(id: "kimicode", name: "Kimi Code", visible: showKimiCode,
                          active: kcr.sessions > 0 || u.kimicode.hasQuota || u.kimicode.hasStaleQuota,
                          tint: Theme.kimicode, content: AnyView(kimiCodeBlock(u.kimicode, kcr))),
+            ToolCardItem(id: "muse", name: "Muse", visible: showMuse, active: showMuse,
+                         tint: Theme.muse, content: AnyView(museBlock(u.muse))),
             ToolCardItem(id: "musecode", name: "Muse Code", visible: showMuseCode, active: mcr.sessions > 0,
                          tint: Theme.musecode, content: AnyView(tokenUsageBlock(title: "Muse Code", mcr, tint: Theme.musecode, modelsOpen: $museCodeModelsOpen, reasonIncludedInOutput: true, toolID: "musecode"))),
             ToolCardItem(id: "cmdcode", name: "Command Code", visible: showCmdCode, active: ccr.sessions > 0,
@@ -683,7 +697,8 @@ struct PanelView: View {
 
     private func toolCard(_ item: ToolCardItem) -> some View {
         // Scrolling under a stationary pointer must not animate each passing card.
-        Card(tint: item.tint, liftsOnHover: false, content: item.makeContent)
+        Card(tint: item.tint, wash: item.id == "muse" ? Theme.museWash : nil,
+             liftsOnHover: false, content: item.makeContent)
             .id(cardContentIdentity(for: item))
     }
 
@@ -819,7 +834,7 @@ struct PanelView: View {
             if let cards = x.reset_cards, cards.count > 0 {
                 codexResetCardsRow(cards)
             }
-            if let plan = x.plan {
+            if let plan = x.subscription?.label ?? x.plan {
                 HStack {
                     Text("plan").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
                     Spacer()
@@ -1338,6 +1353,130 @@ struct PanelView: View {
             return Fmt.reset(epoch)
         }
         return L10n.data(detail.value)
+    }
+
+    private func museBlock(_ stat: MuseStat) -> some View {
+        let r = stat.get(sel)
+        return VStack(alignment: .leading, spacing: 11) {
+            cardHead("Muse", tint: Theme.muse, sessions: r.count, toolID: "muse", canCopy: r.count > 0)
+            if r.count > 0 {
+                CostHeadline(value: Fmt.human(r.tokens), caption: L("%@ 总量", sel.label), tint: Theme.muse)
+                    .help(L("本机已记录 %@ 条回复，共 %@ Token", r.count, Fmt.grouped(r.tokens)))
+                metricGrid(museMetrics(r), tint: Theme.muse)
+            } else if stat.get(.all).count > 0 {
+                Text(L("该时段暂无用量明细")).foregroundStyle(Theme.tSecondary)
+            }
+            if stat.usage_off == true || (stat.usage_off == nil && stat.scope != nil) {
+                MuseUsageHint()
+            } else if stat.get(.all).count == 0 {
+                Text(stat.usage_off == false ? L("等待 Muse 的下一条回复") : L("等待 Muse 主聊天记录"))
+                    .font(.system(size: Theme.fontSize(10))).foregroundStyle(Theme.tSecondary)
+            }
+            if let total = stat.snapshot_total, let time = stat.snapshot_time {
+                HStack {
+                    Text(L("Muse 累计"))
+                    Text(Fmt.reset(time)).monospacedDigit().foregroundStyle(Theme.tTertiary)
+                    Spacer()
+                    Text(Fmt.human(total)).monospacedDigit().fontWeight(.semibold)
+                }
+                .font(.system(size: Theme.fontSize(10)))
+                .foregroundStyle(Theme.tSecondary)
+                .help(L("来自 /status 的累计快照，共 %@ Token，不计入分时用量。", Fmt.grouped(total)))
+            }
+        }
+    }
+
+    private func museMetrics(_ r: MuseRange) -> [Metric] {
+        var metrics: [Metric] = [
+            .init("arrow.down", L("输入"), Fmt.human(r.input), help: Fmt.grouped(r.input)),
+            .init("arrow.up", L("输出"), Fmt.human(r.output), help: Fmt.grouped(r.output))
+        ]
+        if let speed = r.tps, r.speed_count > 0 {
+            metrics.append(.init("speedometer", L("平均输出速度"), Fmt.tps(speed, estimated: true),
+                                 help: L("按 %@ 条有效回复的首尾接收时间估算，已排除过短或异常样本。", r.speed_count)))
+        }
+        if let ttft = r.ttft {
+            metrics.append(.init("timer", L("TTFT 中位数"), Fmt.seconds(ttft),
+                                 help: L("从发送到收到首个 Token 的时间。")))
+        }
+        return metrics
+    }
+
+    private func skydiveBlock(_ stat: SkydiveStat, codex: CodexStat) -> some View {
+        let r = stat.get(sel)
+        let other: RangeKey = sel == .week ? .today : .week
+        let basis = SkydiveBasis(plan: codex.subscription, speed: skydiveSpeed)
+        return VStack(alignment: .leading, spacing: 11) {
+            cardHead("Skydive", tint: Theme.skydive, sessions: r.sessions, toolID: "skydive")
+            CostHeadline(value: r.duration, caption: L("%@ · 本机会话时长", sel.label), tint: Theme.skydive)
+                .help(L("按每段会话的首末事件计算，重叠时间只计一次，可能包含停顿。"))
+            metricGrid([
+                .init("checklist", L("新建任务"), "\(r.tasks)"),
+                .init("clock", other == .today ? L("今日时长") : L("本周累计"), stat.get(other).duration)
+            ], tint: Theme.skydive)
+            thinDivider
+            if let week = stat.sharedWeek(codex) {
+                quotaRow(title: L("共享周剩余"), pct: week.remaining, reset: week.reset, tint: Theme.skydive)
+                if stat.cycle_reset == week.reset, let seconds = stat.cycle_seconds,
+                   let estimate = basis.estimate(seconds: seconds) {
+                    HStack {
+                        Text(L("本周期预估消耗"))
+                            .foregroundStyle(Theme.tSecondary)
+                        Spacer()
+                        Text(estimate)
+                            .fontWeight(.semibold)
+                            .monospacedDigit()
+                            .foregroundStyle(Theme.skydive)
+                    }
+                    .font(.system(size: Theme.fontSize(11)))
+                    skydiveBasisRow(basis)
+                    Text(L("与 ChatGPT、Codex 共享。按本机本周期 %@ 折算，实际扣减以账号为准。",
+                           Fmt.duration(Int(seconds.rounded()) * 1000)))
+                        .font(.system(size: Theme.fontSize(9)))
+                        .foregroundStyle(Theme.tTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if basis.plan != nil {
+                    skydiveBasisRow(basis)
+                }
+            } else {
+                Text(codex.excludesSkydive
+                     ? L("当前 Codex 账号为 Plus，暂不包含 Skydive。这里只显示本机记录。")
+                     : L("等待更新 ChatGPT 与 Codex 的共享周额度"))
+                    .font(.system(size: Theme.fontSize(10)))
+                    .foregroundStyle(Theme.tSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if stat.partial == true {
+                Text(L("部分本机记录未能更新，已保留历史统计"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+            }
+        }
+    }
+
+    private func skydiveBasisRow(_ basis: SkydiveBasis) -> some View {
+        HStack(spacing: 5) {
+            Text(basis.plan == nil ? L("套餐未识别") : L("估算基准"))
+                .foregroundStyle(Theme.tSecondary)
+            Spacer(minLength: 4)
+            if basis.allowsSpeedSelection, let plan = basis.plan, !OffscreenRender.suppressTips {
+                Text(plan.label).fontWeight(.semibold)
+                Picker(L("估算速度"), selection: $skydiveSpeed) {
+                    ForEach(SkydiveSpeed.allCases, id: \.self) { speed in
+                        Text(speed.label).tag(speed)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+            } else {
+                // ImageRenderer also needs a static label for the Pro 500 picker.
+                providerQuotaPill(basis.label, tint: Theme.skydive)
+            }
+        }
+        .font(.system(size: Theme.fontSize(10)))
+        .help(L("自动读取本机 Codex 套餐。时长按整周共享额度都用于 Skydive 估算。"))
     }
 
     @ViewBuilder
@@ -2425,10 +2564,10 @@ struct PanelView: View {
         return denom > 0 ? Double(m.cr) / Double(denom) * 100 : 0
     }
 
-    func cardHead(_ title: String, tint: Color, sessions: Int = 0, toolID: String? = nil, range: RangeKey? = nil) -> some View {
+    func cardHead(_ title: String, tint: Color, sessions: Int = 0, toolID: String? = nil,
+                  range: RangeKey? = nil, canCopy: Bool = true) -> some View {
         HStack(spacing: 7) {
-            Circle().fill(tint.gradient).frame(width: 8, height: 8)
-                .shadow(color: tint.opacity(0.6), radius: 3)
+            ToolCardMarker(toolID: toolID, tint: tint)
             Text(title).font(.system(size: Theme.fontSize(14), weight: .bold))
             if sessions > 0 {
                 Text("\(sessions)")
@@ -2438,7 +2577,7 @@ struct PanelView: View {
                     .background(Capsule().fill(tint.opacity(0.12)))
             }
             Spacer()
-            if let toolID {
+            if canCopy, let toolID {
                 cardCopyButton(toolID: toolID, tint: tint, range: range)
             }
         }
@@ -3568,6 +3707,7 @@ struct PanelView: View {
                                 GridItem(.flexible(), spacing: 7)], spacing: 7) {
                 settingsRow("Claude", tint: Theme.claude, isOn: $showClaude)
                 settingsRow("Codex", tint: Theme.codex, isOn: $showCodex)
+                settingsRow("Skydive", tint: Theme.skydive, isOn: $showSkydive)
                 settingsRow("Gemini / Antigravity", tint: Theme.gemini, isOn: $showGemini)
                 settingsRow("Cursor", tint: Theme.cursor, isOn: $showCursor)
                 settingsRow("Zed", tint: Theme.zed, isOn: $showZed)
@@ -3599,6 +3739,21 @@ struct PanelView: View {
                 settingsRow("GitHub Copilot", tint: Theme.copilot, isOn: $showCopilot)
                 settingsRow("Devin", tint: Theme.devin, isOn: $showDevin)
                 settingsRow("MiniMax Code", tint: Theme.minimax, isOn: $showMiniMax)
+            }
+            settingsRow("Muse", tint: Theme.muse, isOn: Binding(
+                get: { showMuse },
+                set: { enabled in
+                    museConfigError = !SyncManager.setMuseEnabled(enabled)
+                    guard !museConfigError else { return }
+                    showMuse = enabled
+                    store.refresh()
+                }
+            ))
+            if showMuse {
+                MuseUsageHint(enabled: store.localUsage?.muse.usage_off == false)
+            }
+            if museConfigError {
+                Text(L("无法保存 Muse 设置，请检查本机配置文件。")).foregroundStyle(.red)
             }
         }
         .onChange(of: showQoder) { enabled in
@@ -4852,7 +5007,7 @@ struct PanelView: View {
                          "zcode", "mimocode", "openclaw", "pi", "workbuddy", "workbuddy_ai",
                          "codebuddy",
                          "deepseek_harness",
-                         "opencode", "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "copilot", "prime_agent",
+                         "opencode", "qwencode", "qwenwork", "kimicode", "muse", "musecode", "cmdcode", "copilot", "prime_agent",
                          "devin", "minimax"]
                 .filter { json[$0] != nil }
                 .joined(separator: ",")

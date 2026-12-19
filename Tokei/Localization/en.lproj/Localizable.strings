@@ -782,3 +782,37 @@
 "自定" = "Custom";
 "区间末 · %@" = "End · %@";
 "所选时间段没有额度记录" = "No quota samples in this interval";
+
+/* Skydive */
+"当前 Codex 账号为 Plus，暂不包含 Skydive。这里只显示本机记录。" = "The current Codex account is on Plus, which doesn’t include Skydive. Only local history is shown.";
+"默认" = "Default";
+"%@h/周" = "%@h/week";
+"套餐未识别" = "Unknown plan";
+"估算速度" = "Speed for estimate";
+"自动读取本机 Codex 套餐。时长按整周共享额度都用于 Skydive 估算。" = "Plan detected from Codex on this Mac. Hours assume the entire shared weekly allowance goes to Skydive.";
+"默认速度 · 5–25h/周" = "Default · 5–25h/week";
+"%@ · 本机会话时长" = "%@ · Local session time";
+"按每段会话的首末事件计算，重叠时间只计一次，可能包含停顿。" = "From the first to the last event in each session. Overlaps count once. Pauses may be included.";
+"新建任务" = "New tasks";
+"今日时长" = "Time today";
+"本周累计" = "This week";
+"共享周剩余" = "Shared week left";
+"本周期预估消耗" = "Est. use this cycle";
+"估算基准" = "Estimate basis";
+"与 ChatGPT、Codex 共享。按本机本周期 %@ 折算，实际扣减以账号为准。" = "Shared with ChatGPT and Codex. Based on %@ on this Mac this cycle. Actual usage may differ.";
+"等待更新 ChatGPT 与 Codex 的共享周额度" = "Waiting for the shared ChatGPT and Codex weekly quota";
+"部分本机记录未能更新，已保留历史统计" = "Some local data could not be updated. Previous totals are retained.";
+"%@ 会话 · %@ 个新建任务" = "%@ sessions · %@ new tasks";
+
+/* Muse */
+"本机已记录 %@ 条回复，共 %@ Token" = "%@ replies recorded locally, %@ tokens";
+"该时段暂无用量明细" = "No usage details for this period";
+"Muse 累计" = "Muse total";
+"来自 /status 的累计快照，共 %@ Token，不计入分时用量。" = "The /status snapshot reports %@ tokens. Period totals are calculated separately.";
+"按 %@ 条有效回复的首尾接收时间估算，已排除过短或异常样本。" = "Estimated from the first and last tokens received for %@ replies. Short or unreliable samples excluded.";
+"从发送到收到首个 Token 的时间。" = "Time from sending to the first token received.";
+"无法保存 Muse 设置，请检查本机配置文件。" = "Could not save Muse settings. Check your local configuration.";
+"在 Muse 主聊天发送一次 /usage on，即可自动统计 Token 和速度。" = "Send /usage on once in the main Muse chat to track tokens and speed automatically.";
+"已自动统计 Token 和速度，仅保存在本机" = "Tokens and speed are tracked on this Mac only.";
+"等待 Muse 的下一条回复" = "Waiting for the next Muse reply";
+"等待 Muse 主聊天记录" = "Waiting for Muse chat history";

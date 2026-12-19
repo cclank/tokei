@@ -104,6 +104,17 @@ struct UsageSummaryBuilderCheck {
         try expect(miniMaxLine?.sessions == 5, "minimax line sessions")
         try expect(usage.minimax.quota.available, "minimax quota decodes alongside ranges")
 
+        var museUsage = usage
+        museUsage.muse.ranges["today"] = MuseRange(input: 900, output: 120, count: 2, speed_count: 1, tps: 100, ttft: 1.8)
+        museUsage.muse.snapshot_total = 3000000
+        let museLine = UsageSummaryBuilder.line(forToolID: "muse", usage: museUsage, range: .today, visibility: allVisible)
+        try expect(museLine?.tokens == 1020 && museLine?.calls == 2 && museLine?.cost == nil,
+                   "Muse shares only selected replies, excluding account totals")
+        try expect(museLine?.extra == nil && museLine?.estimatedTPS == 100 && museLine?.ttft == 1.8,
+                   "Muse speed must appear once, separately from credits or generic information")
+        try expect(UsageSummaryBuilder.line(forToolID: "muse", usage: museUsage, range: .today,
+                                            visibility: UsageToolVisibility()) == nil, "Muse must default to hidden")
+
         var copilotUsage = usage
         var copilotRanges = TokenUsageRanges.empty
         copilotRanges.today = TokenUsageRange(in: 100, out: 13, cr: 50, cw: 10, reason: 7, cost: 0.5, credits: 2, sessions: 1, coverage: "output_only")

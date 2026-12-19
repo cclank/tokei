@@ -4,6 +4,7 @@ import Foundation
 struct UsageToolVisibility: Equatable {
     var claude = true
     var codex = true
+    var skydive = true
     var gemini = true
     var cursor = true
     var zed = true
@@ -29,13 +30,14 @@ struct UsageToolVisibility: Equatable {
     var opencode = true
     var qwencode = true
     var kimicode = true
+    var muse = false
     var musecode = true
     var cmdcode = true
     var copilot = true
     var devin = true
     var minimax = true
 
-    static let allVisible = UsageToolVisibility()
+    static let allVisible = UsageToolVisibility(muse: true)
 }
 
 /// Pure summary builder for copy/share payloads.
@@ -58,8 +60,11 @@ enum UsageSummaryBuilder {
         /// Cache hit percent 0–100 when available.
         var hit: Double?
         var extra: String?
+        var estimatedTPS: Double? = nil
+        var ttft: Double? = nil
         /// Activity-only headline, including a valid zero for the selected period.
         var activityLabel: String? = nil
+        var activityValue: String? = nil
         var sourceCaption: String? = nil
 
         var isEmpty: Bool {
@@ -298,6 +303,16 @@ enum UsageSummaryBuilder {
             )
             if !line.isEmpty { lines.append(line) }
         }
+        if visibility.skydive && usage.skydive.hasActivity {
+            let r = usage.skydive.get(range)
+            lines.append(Line(
+                id: "skydive", name: "Skydive", cost: nil, tokens: nil, sessions: r.sessions,
+                calls: nil, input: nil, output: nil, cacheRead: nil, cacheWrite: nil,
+                reason: nil, hit: nil, extra: nil,
+                activityLabel: L("%@ · 本机会话时长", range.label), activityValue: r.duration,
+                sourceCaption: L("%@ 会话 · %@ 个新建任务", r.sessions, r.tasks)
+            ))
+        }
         if visibility.doubaoWork && usage.doubaoWork.hasActivity {
             lines.append(Line(
                 id: "doubaowork", name: "Doubao Work", cost: nil, tokens: nil,
@@ -399,6 +414,15 @@ enum UsageSummaryBuilder {
             appendTokenTool(&lines, id: "kimicode", name: "Kimi Code",
                             range: usage.kimicode.ranges.get(range), includesCost: false)
         }
+        if visibility.muse {
+            let r = usage.muse.get(range)
+            if r.count > 0 {
+                lines.append(Line(id: "muse", name: "Muse", cost: nil, tokens: r.tokens,
+                                  sessions: nil, calls: r.count, input: r.input, output: r.output,
+                                  cacheRead: nil, cacheWrite: nil, reason: nil, hit: nil,
+                                  extra: nil, estimatedTPS: r.speed_count > 0 ? r.tps : nil, ttft: r.ttft))
+            }
+        }
         if visibility.musecode {
             appendTokenTool(&lines, id: "musecode", name: "Muse Code",
                             range: usage.musecode.ranges.get(range), reasonIncludedInOutput: true)
@@ -469,7 +493,7 @@ enum UsageSummaryBuilder {
     private static func formatLine(_ line: Line) -> String {
         var parts: [String] = []
         if let label = line.activityLabel {
-            parts.append("\(Fmt.human(line.sessions ?? 0)) \(label)")
+            parts.append("\(line.activityValue ?? Fmt.human(line.sessions ?? 0)) \(label)")
             if let caption = line.sourceCaption { parts.append(caption) }
             return "\(line.name)  " + parts.joined(separator: " · ")
         }
@@ -485,6 +509,8 @@ enum UsageSummaryBuilder {
         if let calls = line.calls, calls > 0 {
             parts.append(L("%@ 次调用", calls))
         }
+        if let speed = line.estimatedTPS { parts.append(Fmt.tps(speed, estimated: true)) }
+        if let ttft = line.ttft { parts.append(L("TTFT 中位数") + " " + Fmt.seconds(ttft)) }
         if let extra = line.extra, !extra.isEmpty {
             parts.append(extra)
         }

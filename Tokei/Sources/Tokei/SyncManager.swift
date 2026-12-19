@@ -258,6 +258,15 @@ final class SyncManager {
 
     @discardableResult
     static func setDoubaoWorkQuotaEnabled(_ enabled: Bool) -> Bool {
+        setLocalSwitch("doubaowork_quota_enabled", enabled)
+    }
+
+    @discardableResult
+    static func setMuseEnabled(_ enabled: Bool) -> Bool {
+        setLocalSwitch("muse_enabled", enabled)
+    }
+
+    private static func setLocalSwitch(_ key: String, _ enabled: Bool) -> Bool {
         withConfigLock {
             var dictionary: [String: Any] = [:]
             if FileManager.default.fileExists(atPath: configPath.path) {
@@ -267,7 +276,7 @@ final class SyncManager {
                 }
                 dictionary = object
             }
-            dictionary["doubaowork_quota_enabled"] = enabled
+            dictionary[key] = enabled
             try writeConfigDictionary(dictionary)
             return true
         } ?? false

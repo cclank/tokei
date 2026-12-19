@@ -382,6 +382,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         PanelView.syncQoderIdeConfigOnLaunch()
         PanelView.syncGrokLiveQuotaConfigOnLaunch()
         PanelView.syncQwenWorkQuotaConfigOnLaunch()
+        let museEnabled = UserDefaults.standard.bool(forKey: "showMuse")
+        SyncManager.setMuseEnabled(museEnabled)
         let doubaoQuotaEnabled = UserDefaults.standard.bool(forKey: DoubaoWorkQuotaBridge.defaultsKey)
         SyncManager.setDoubaoWorkQuotaEnabled(doubaoQuotaEnabled)
         DoubaoWorkQuotaBridge.shared.configure(enabled: doubaoQuotaEnabled)

@@ -1374,15 +1374,28 @@ def _claude_view_zone():
     return [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone]
 
 
+_SCAN_PART_NAME = re.compile(r"[A-Za-z0-9_.-]+\.[0-9a-f]{16}\.json")
+
+
+def _scan_part_path(directory, name):
+    if not isinstance(name, str) or not _SCAN_PART_NAME.fullmatch(name):
+        raise ValueError("Invalid scan cache filename")
+    path = os.path.join(directory, name)
+    if os.path.islink(path):
+        raise ValueError("Linked scan cache file")
+    return path
+
+
 def _read_scan_shard(directory, key, name, verify):
-    if not verify:
-        with open(os.path.join(directory, name), encoding="utf-8") as f:
-            return json.load(f)
+    path = _scan_part_path(directory, name)
     pattern = r"(" + re.escape(key) + r"(?:\.b[0-9]{3})?)\.[0-9a-f]{16}\.json"
     match = re.fullmatch(pattern, name)
     if not match:
         raise ValueError("Invalid cache shard name")
-    with open(os.path.join(directory, name), "rb") as f:
+    if not verify:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    with open(path, "rb") as f:
         data = f.read()
     if _scan_shard_name(match[1], data) != name:
         raise ValueError("Cache shard content mismatch")
@@ -1466,7 +1479,7 @@ class _ClaudeScanSummary(dict):
 def _shard_stats(directory, names):
     stats = []
     for name in names if isinstance(names, list) else [names]:
-        info = os.stat(os.path.join(directory, name))
+        info = os.stat(_scan_part_path(directory, name))
         stats.append([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
     return stats
 
@@ -1475,6 +1488,8 @@ def _read_scan_cache_file(*, keys=None, max_age=None, day_summaries=False, quota
     """返回 (缓存, 是否需要重写)。清单与旧版单文件都在时取修改时间更新的那个。"""
     directory = _scan_shard_dir()
     manifest_path = os.path.join(directory, _SCAN_SHARD_MANIFEST)
+    if os.path.islink(directory) or os.path.islink(manifest_path):
+        return {}, True
     try:
         manifest_mtime = os.path.getmtime(manifest_path)
     except OSError:
@@ -1609,6 +1624,8 @@ def _claude_scan_metadata(rows, source_stats):
 
 def _write_sharded_scan_cache(cache):
     directory = _scan_shard_dir()
+    if os.path.islink(directory):
+        raise OSError("Linked scan cache directory")
     os.makedirs(directory, mode=0o700, exist_ok=True)
     try:
         os.chmod(directory, 0o700)
@@ -1675,7 +1692,8 @@ def _write_sharded_scan_cache(cache):
     horizon = _time.time() - _SCAN_SHARD_GRACE
     for entry in os.scandir(directory):
         try:
-            if entry.name not in keep and entry.stat().st_mtime < horizon:
+            if (entry.name not in keep and _SCAN_PART_NAME.fullmatch(entry.name)
+                    and entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < horizon):
                 os.unlink(entry.path)
         except OSError:
             pass
@@ -6690,9 +6708,20 @@ def _gemini_profile_roots():
     profiles = _tokei_config().get("gemini_usage_profiles")
     if not isinstance(profiles, dict):
         return {}
-    return {label: os.path.normcase(os.path.realpath(_expand_path(root)))
-            for label, root in profiles.items()
-            if isinstance(label, str) and label.strip() and isinstance(root, str) and root.strip()}
+    roots = {}
+    for label, root in profiles.items():
+        if not isinstance(label, str) or not label.strip() or not isinstance(root, str):
+            continue
+        # Only explicit local log directories. Never expand environment values
+        # from the label map or recursively enumerate a whole drive or home.
+        path = os.path.expanduser(root.strip())
+        if (not os.path.isabs(path) or path.replace("\\", "/").startswith("//")
+                or "\0" in path or "$" in path or ("%" in path and os.name == "nt")):
+            continue
+        path = os.path.normcase(os.path.realpath(path))
+        if os.path.dirname(path) != path and path != os.path.normcase(os.path.realpath(HOME)):
+            roots[label] = path
+    return roots
 
 
 def _gemini_session_files(profile_roots=()):
@@ -6701,7 +6730,18 @@ def _gemini_session_files(profile_roots=()):
     roots = _path_candidates("TOKEI_GEMINI_DIR", GEMINI_DIR, *GEMINI_DIRS, *profile_roots)
     # The same directory can also be a configured root or a symlink below a project's
     # chats directory. Match anonymous JSONL only in that context and stop symlink cycles.
-    pending = [(os.path.realpath(root), 0, False) for root in roots]
+    pending = [(os.path.realpath(root), 0, False) for root in roots
+               if not root.replace("\\", "/").startswith("//")]
+    permitted = tuple(os.path.normcase(root).rstrip(os.sep) + os.sep for root, _, _ in pending)
+
+    def resolved(entry):
+        if not _IS_WINDOWS and not entry.is_symlink():
+            return entry.path
+        path = os.path.realpath(entry.path)
+        if (os.path.normcase(path).rstrip(os.sep) + os.sep).startswith(permitted):
+            return path
+        return None
+
     visited = set()
     while pending:
         directory, depth, in_chats = pending.pop()
@@ -6722,13 +6762,15 @@ def _gemini_session_files(profile_roots=()):
                                 # A literal 'chats' lookup also works on case-insensitive macOS volumes.
                                 chats = os.path.exists(os.path.join(directory, "chats")) and os.path.samefile(
                                     entry.path, os.path.join(directory, "chats"))
-                            child = os.path.realpath(entry.path) if _IS_WINDOWS or entry.is_symlink() else entry.path
-                            pending.append((child, min(depth + 1, 2), chats))
+                            child = resolved(entry)
+                            if child:
+                                pending.append((child, min(depth + 1, 2), chats))
                         elif (name.endswith(".db") or (name.startswith("session-") and name.endswith((".json", ".jsonl")))
                               or (in_chats and name.endswith(".jsonl"))):
                             if entry.name.casefold() != "conversation_summaries.db" and entry.is_file():
-                                path = os.path.realpath(entry.path) if _IS_WINDOWS or entry.is_symlink() else entry.path
-                                files[os.path.normcase(path)] = path
+                                path = resolved(entry)
+                                if path:
+                                    files[os.path.normcase(path)] = path
                     except OSError:
                         continue
         except OSError:
@@ -11638,19 +11680,23 @@ def fetch_antigravity_quota(on_update=None):
     accounts = _antigravity_account_list(filter(None, completed), entries)
     # A and B can use the same process hours apart. The one-hour fallback TTL
     # must not decide whether a seven-day token total belongs to one account.
-    live = {q["account_id"] for q in accounts if q.get("account") and not q.get("stale")}
+    active = [q for q in accounts if q.get("available") and not q.get("stale")]
+    live = {q["account_id"] for q in active if q.get("account")}
     previous = bundle.get("last_account")
     mixed_since = _provider_number(bundle.get("mixed_since"))
-    mixed_last = _provider_number(bundle.get("mixed_last"))
-    if not mixed_last or not 0 <= now - mixed_last < 7 * 86400:
-        mixed_since = mixed_last = None
-    if len(live) > 1 or (previous and live and previous not in live):
+    mixed_until = _provider_number(bundle.get("mixed_until"))
+    if not mixed_until or not now < mixed_until <= now + 7 * 86400:
+        mixed_since = mixed_until = None
+    if len(active) > 1 or (previous and live and previous not in live):
         mixed_since = mixed_since or now
-        if not mixed_last or now - mixed_last >= _PROVIDER_QUOTA_TTL:
-            mixed_last = now
+        # Resume at the last affected weekly reset, not on a five-hour refill.
+        ends = [w.get("reset") for q in active for w in q.get("windows", [])
+                if w.get("id", "").endswith("-weekly") and type(w.get("reset")) is int
+                and now < w["reset"] <= now + 7 * 86400]
+        mixed_until = max(ends) if ends else mixed_until or now + 7 * 86400
     state = {"available": True, "entries": entries, "retries": retries,
              "last_account": next(iter(live)) if len(live) == 1 else previous,
-             "mixed_since": mixed_since, "mixed_last": mixed_last}
+             "mixed_since": mixed_since, "mixed_until": mixed_until}
     if state != bundle and (state["entries"] or retries or bundle):
         _save_provider_quota_cache("antigravity", _ANTIGRAVITY_ACCOUNT_CACHE, state)
     if errors and not any(quota.get("available") for quota in accounts):

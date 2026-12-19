@@ -139,12 +139,12 @@ final class QuotaHistorySnapshot {
     func antigravitySnapshot(for id: String) -> QuotaHistorySnapshot {
         guard !id.isEmpty else { return self }
         if let scoped, scoped.id == id { return scoped.snapshot }
-        let prefix = id + ":"
+        let keys = AntigravityHistoryWindow.allCases.map { (id + ":" + $0.rawValue, $0.rawValue) }
         let rows = points.compactMap { point -> QuotaHistoryPoint? in
             guard let readings = point.antigravityRemaining else { return nil }
             var values: [String: Double] = [:]
-            for (key, value) in readings where key.hasPrefix(prefix) {
-                values[String(key.dropFirst(prefix.count))] = value
+            for (scopedKey, window) in keys {
+                if let value = readings[scopedKey] { values[window] = value }
             }
             guard !values.isEmpty else { return nil }
             return QuotaHistoryPoint(timestamp: point.timestamp, antigravityRemaining: values)

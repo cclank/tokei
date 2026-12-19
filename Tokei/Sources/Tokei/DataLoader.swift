@@ -720,8 +720,6 @@ final class DataLoader {
     import sys
 
     sys.dont_write_bytecode = True
-    if sys.version_info >= (3, 8):
-        sys.pycache_prefix = os.path.join(os.path.expanduser("~"), ".tokei", "cache", "pycache")
     script_path, device_id, sync_dir, claude_quota = sys.argv[1:5]
     if claude_quota:
         os.environ["TOKEI_CLAUDE_QUOTA_JSON"] = claude_quota

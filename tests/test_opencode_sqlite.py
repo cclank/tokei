@@ -317,7 +317,7 @@ class SyncSnapshotBytecodeTests(unittest.TestCase):
         body = source.split(f'private static let {name} = """', 1)[1].split('"""', 1)[0]
         return textwrap.dedent(body)
 
-    def test_sync_reads_warm_bytecode_and_never_writes_into_the_bundle(self):
+    def test_sync_uses_packaged_source_and_never_writes_into_the_bundle(self):
         import os
         import subprocess
         import sys
@@ -340,12 +340,10 @@ class SyncSnapshotBytecodeTests(unittest.TestCase):
             self.assertEqual(run(main, "--json"), "['--json']")
             cached = list((Path(tmp) / ".tokei" / "cache" / "pycache").rglob("usage.30s.*.pyc"))
             self.assertEqual(len(cached), 1)
-            # Fail if the helper compiles the collector again despite a valid external pyc.
-            guard = ("import sys\n"
-                     "def audit(event, args):\n"
-                     "    if event == 'compile' and args[1] == sys.argv[1]: raise AssertionError('recompile')\n"
-                     "sys.addaudithook(audit)\n")
-            self.assertEqual(run(guard + sync, "device", tmp, ""), "device")
+            # The sync helper has its own credential context. It should read
+            # the bundled source, not a bytecode file under the user's home.
+            self.assertNotIn("pycache_prefix", sync)
+            self.assertEqual(run(sync, "second-device", tmp, ""), "second-device")
             self.assertFalse(any(bundle.rglob("__pycache__")))
 
 

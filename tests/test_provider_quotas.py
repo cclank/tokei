@@ -1247,6 +1247,30 @@ class ProviderQuotaTests(unittest.TestCase):
                 self.assertTrue(switched.get("mixed_since"))
                 self.assertTrue(USAGE._quota_has_multiple_antigravity_accounts({"antigravity": switched}))
 
+    def test_mixed_cycle_resumes_after_the_last_weekly_reset(self):
+        now = int(USAGE._time.time())
+        active = [{"pid": 1}, {"pid": 2}]
+        def collect(process, *args):
+            marker = str(process["pid"])
+            quota = {"available": True, "account": marker,
+                     "account_id": USAGE._provider_credential_marker("antigravity-account", marker),
+                     "updated": now, "windows": [
+                         {"id": "antigravity-gemini-5h", "reset": now + 5},
+                         {"id": "antigravity-gemini-weekly", "reset": now + 5000},
+                         {"id": "antigravity-3p-weekly", "reset": now + 7000}]}
+            return {"marker": marker, "quota": quota, "endpoint": 0}, None
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=active), \
+                 mock.patch.object(USAGE, "_antigravity_instance_quota", side_effect=collect), \
+                 mock.patch.object(USAGE._time, "time", return_value=now) as clock:
+                self.assertEqual(USAGE.fetch_antigravity_quota()["mixed_since"], now)
+                active.pop()
+                clock.return_value = now + 6000
+                self.assertEqual(USAGE.fetch_antigravity_quota()["mixed_since"], now)
+                clock.return_value = now + 7001
+                self.assertNotIn("mixed_since", USAGE.fetch_antigravity_quota())
+
     def test_multi_account_refresh_isolated_across_windows_failures_and_switches(self):
         processes = [{"pid": 1}, {"pid": 2}, {"pid": 3}]
         identities = {1: "a@example.test", 2: "b@example.test", 3: "A@example.test"}

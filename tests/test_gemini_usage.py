@@ -620,6 +620,26 @@ class AntigravityRobustnessTests(unittest.TestCase):
         self.assertEqual((perf["n"], perf["o"], perf["g"], perf["tps"]), (2, 1600, 12.0, 133.3))
         self.assertEqual(perf["models"][USAGE.nice_model("gemini-4-neon")]["tps"], 150.0)
 
+    def test_profile_discovery_rejects_broad_roots_and_external_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            logs = home / "logs"
+            logs.mkdir()
+            outside = home / "private"
+            outside.mkdir()
+            (outside / "session-1.json").touch()
+            if os.name != "nt":
+                (logs / "link").symlink_to(outside, target_is_directory=True)
+                (logs / "external.db").symlink_to(outside / "session-1.json")
+            config = {"gemini_usage_profiles": {"root": home.anchor, "home": str(home),
+                       "unc": "//external/share", "relative": "..", "work": str(logs)}}
+            with mock.patch.object(USAGE, "HOME", str(home)), \
+                 mock.patch.object(USAGE, "_tokei_config", return_value=config), \
+                 mock.patch.object(USAGE, "_gemini_app_databases", return_value=[]), \
+                 mock.patch.object(USAGE, "_path_candidates", return_value=[str(logs)]):
+                self.assertEqual(USAGE._gemini_profile_roots(), {"work": os.path.normcase(str(logs))})
+                self.assertEqual(USAGE._gemini_session_files(), [])
+
     def test_gemini_tree_matches_chats_context_hidden_files_overlapping_roots_and_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp, "sessions[1]")

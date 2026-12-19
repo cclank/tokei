@@ -104,7 +104,9 @@ struct QuotaHistoryView: View {
 
     /// 有周期数据的工具,固定顺序 —— 免得刷新一次卡片就换个位置。
     private var cycleTools: [String] {
-        detail.payload?.cycleIndex.tools ?? []
+        let tools = detail.payload?.cycleIndex.tools ?? []
+        return antigravity?.hasMixedUsage == true && antigravityCycleWindows.isEmpty
+            ? tools.filter { $0 != "antigravity" } : tools
     }
 
     private var visibleCycleTools: [String] {
@@ -114,8 +116,13 @@ struct QuotaHistoryView: View {
     }
 
     private var antigravityCycleWindows: [AntigravityHistoryWindow] {
-        guard let present = detail.payload?.cycleIndex.antigravityWindows else { return [] }
-        return AntigravityHistoryWindow.allCases.filter { present.contains($0.rawValue) }
+        guard let index = detail.payload?.cycleIndex else { return [] }
+        return AntigravityHistoryWindow.allCases.filter { window in
+            if antigravity?.hasMixedUsage == true {
+                return index.group(for: "antigravity", window: window.rawValue)?.completed.isEmpty == false
+            }
+            return index.antigravityWindows.contains(window.rawValue)
+        }
     }
 
     private var selectedAntigravityCycleWindow: AntigravityHistoryWindow {
@@ -355,12 +362,14 @@ struct QuotaHistoryView: View {
     private func cycleGroup(_ tool: String) -> some View {
         let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
         if let group = detail.payload?.cycleIndex.group(for: tool, window: window) {
+            // The detail cache may predate the latest account switch.
+            let current = tool == "antigravity" && antigravity?.hasMixedUsage == true ? nil : group.current
             Card(tint: cycleTint(tool)) {
                 VStack(alignment: .leading, spacing: 12) {
                     if tool == "antigravity" { antigravityCyclePicker }
-                    if let cycle = group.current { cycleCard(cycle) }
+                    if let current { cycleCard(current) }
                     if !group.completed.isEmpty {
-                        if group.current != nil { Divider().overlay(cycleTint(tool).opacity(0.18)) }
+                        if current != nil { Divider().overlay(cycleTint(tool).opacity(0.18)) }
                         completedCyclesSection(tool, group)
                     }
                 }

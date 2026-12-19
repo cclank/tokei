@@ -39,6 +39,31 @@ class ScanCacheShardTests(unittest.TestCase):
         return sorted(p.name for p in self.shard_dir().iterdir()
                       if p.name != USAGE._SCAN_SHARD_MANIFEST)
 
+    def test_manifest_cannot_read_outside_cache_or_prune_unrelated_files(self):
+        self.save({"claude": {"one": 1}, "codex": {"two": 2}})
+        folder = self.shard_dir()
+        manifest = folder / USAGE._SCAN_SHARD_MANIFEST
+        data = json.loads(manifest.read_bytes())
+        outside = self.path.parent / data["shards"]["claude"]
+        outside.write_text('{"outside":true}')
+        for name in ("../" + outside.name, str(outside)):
+            data["shards"]["claude"] = name
+            manifest.write_text(json.dumps(data))
+            result, damaged = USAGE._read_scan_cache_file()
+            self.assertTrue(damaged)
+            self.assertNotIn("claude", result)
+            self.assertEqual(result["codex"], {"two": 2})
+        if os.name != "nt":
+            linked = folder / "claude.0000000000000000.json"
+            linked.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                USAGE._read_scan_shards(folder, "claude", linked.name)
+        unrelated = folder / "notes.json"
+        unrelated.write_text("keep")
+        os.utime(unrelated, (1, 1))
+        self.save({"claude": {"one": 3}})
+        self.assertEqual(unrelated.read_text(), "keep")
+
     def test_an_unchanged_tool_is_not_rewritten(self):
         self.save({"claude": {"a": 1}, "codex": {"big": "x" * 1000}})
         codex = next(self.shard_dir().glob("codex.*.json"))

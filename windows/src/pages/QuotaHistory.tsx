@@ -160,15 +160,21 @@ export default function QuotaHistoryPage() {
   // 每次刷新后重渲染一次，让横轴的「现在」跟着走
   const quota = useUsageStore().usage?.antigravity as ProviderQuotaStat | undefined;
   const detail = useQuotaDetail();
+  const mixed = !!(quota?.mixed_since || (quota?.accounts?.length ?? 0) > 1);
+  // The last on-disk cycle may still describe the previous account while refreshing.
+  const visibleDetail = useMemo(() => !mixed || !detail.payload ? detail : {
+    ...detail, payload: { ...detail.payload, cycles: detail.payload.cycles.filter(
+      cycle => cycle.tool !== "antigravity" || !cycle.current) }
+  }, [mixed, detail]);
   useEffect(() => {
     loadQuotaDetail();
   }, []);
 
   return (
     <VStack gap={13}>
-      {!!(quota?.mixed_since || (quota?.accounts?.length ?? 0) > 1) &&
+      {mixed &&
         <span style={{ color: T.secondary, fontSize: fs(10) }}>{L("Antigravity 周额度按账号记录。本周期的本机 Token 无法区分账号，暂不预测。")}</span>}
-      <CycleSection detail={detail} />
+      <CycleSection detail={visibleDetail} />
       <HistoryGraphs daily={detail.payload?.daily} />
     </VStack>
   );

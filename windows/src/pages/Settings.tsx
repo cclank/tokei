@@ -37,7 +37,7 @@ const LANGUAGE_OPTIONS: { value: LangSetting; label: () => string }[] = [
 /** 「显示卡片」的顺序照 Mac 版设置页（与首页卡片顺序在末尾几张上不同）。 */
 const SETTINGS_CARD_ORDER = [
   "claude", "codex", "gemini", "cursor", "zed", "sub2api", "zai", "grok", "grok-bot", "doubaowork",
-  "qoder", "qoderwork", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "openclaw",
+  "qoder", "qoderwork", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "deveco", "openclaw",
   "pi", "prime_agent", "workbuddy", "workbuddy-ai", "codebuddy", "deepseek_harness", "opencode",
   "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "copilot", "devin", "minimax",
 ];

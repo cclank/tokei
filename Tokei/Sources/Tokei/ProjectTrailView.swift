@@ -254,6 +254,7 @@ struct ProjectTrailView: View {
         case "hermes": return Theme.hermes
         case "zcode": return Theme.zcode
         case "mimocode": return Theme.mimocode
+        case "deveco": return Theme.deveco
         case "pi": return Theme.pi
         case "prime_agent": return Theme.primeAgent
         case "workbuddy": return Theme.workbuddy

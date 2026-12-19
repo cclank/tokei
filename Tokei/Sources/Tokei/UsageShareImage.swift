@@ -139,6 +139,7 @@ enum UsageShareImage {
         case "Hermes": return Theme.hermes
         case "ZCode": return Theme.zcode
         case "MiMoCode": return Theme.mimocode
+        case "DevEco Code": return Theme.deveco
         case "OpenClaw": return Theme.openclaw
         case "Pi": return Theme.pi
         case "WorkBuddy": return Theme.workbuddy

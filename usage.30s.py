@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=40
+# TOKEI_COLLECTOR_REVISION=41
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -255,6 +255,9 @@ ZCODE_DB = os.path.abspath(os.path.expanduser(os.environ.get(
     "TOKEI_ZCODE_DB", os.path.join(HOME, ".zcode", "cli", "db", "db.sqlite"))))
 MIMOCODE_DB = os.path.abspath(os.path.expanduser(os.environ.get("TOKEI_MIMOCODE_DB", ""))) \
     if os.environ.get("TOKEI_MIMOCODE_DB") else ""
+# DevEco Code（华为鸿蒙 AI Agent，OpenCode 分支）：app 名 deveco，XDG 规则同 OpenCode。
+DEVECO_DB = os.path.abspath(os.path.expanduser(os.environ.get("TOKEI_DEVECO_DB", ""))) \
+    if os.environ.get("TOKEI_DEVECO_DB") else ""
 OPENCLAW_STATE_DIR = os.path.abspath(os.path.expanduser(
     os.environ.get("OPENCLAW_STATE_DIR", os.path.join(HOME, ".openclaw"))))
 # Devin（Cognition）。桌面端是改名后的 Windsurf 编辑器：bundle id 仍是
@@ -2209,6 +2212,10 @@ def _empty_devin():
 
 
 def _empty_mimocode():
+    return _empty_opencode()
+
+
+def _empty_deveco():
     return _empty_opencode()
 
 
@@ -15447,7 +15454,8 @@ def _opencode_json_dirs():
     return _existing_dirs(_path_candidates("TOKEI_OPENCODE_DIR", *defaults))
 
 
-def _opencode_message_day(message, session_id="", created_ms=0, estimate_missing_cost=False):
+def _opencode_message_day(message, session_id="", created_ms=0, estimate_missing_cost=False,
+                          *, recorded_cost_only=False):
     if message.get("role") != "assistant":
         return None
     timestamp = (message.get("time") or {}).get("created") or created_ms
@@ -15468,7 +15476,7 @@ def _opencode_message_day(message, session_id="", created_ms=0, estimate_missing
                     + (int(cache.get("write", 0) or 0) / 1e6) * price["cache_write"])
     cost_cny = 0.0
     official = (_deepseek_official_price(model, created)
-                if message.get("providerID") in ("deepseek", "deepseek-official") else None)
+                if not recorded_cost_only and message.get("providerID") in ("deepseek", "deepseek-official") else None)
     if official:
         cost_cny = (int(tokens.get("input", 0) or 0) * official["in"]
                     + (int(tokens.get("output", 0) or 0) + int(tokens.get("reasoning", 0) or 0)) * official["out"]
@@ -15586,7 +15594,7 @@ def _opencode_stream_timing(message, generated_tokens):
     return None
 
 
-def _scan_opencode_database(path, estimate_missing_cost=False):
+def _scan_opencode_database(path, estimate_missing_cost=False, *, recorded_cost_only=False):
     import sqlite3
 
     days = {}
@@ -15595,6 +15603,7 @@ def _scan_opencode_database(path, estimate_missing_cost=False):
     connection = _sqlite_open_readonly(path, timeout=1)
     try:
         connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA trusted_schema=OFF")
         tables = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         # 会话自带工作目录，让 OpenCode / MiMoCode 参与项目足迹与回顾页。
@@ -15620,7 +15629,8 @@ def _scan_opencode_database(path, estimate_missing_cost=False):
             if message_id and str(message_id) in message_ids:
                 continue
             day = _opencode_message_day(message, session_id or "", created_ms or 0,
-                                        estimate_missing_cost=estimate_missing_cost)
+                                        estimate_missing_cost=estimate_missing_cost,
+                                        recorded_cost_only=recorded_cost_only)
             if not day:
                 continue
             if message_id:
@@ -16700,6 +16710,112 @@ def scan_mimocode(bounds, cache):
         cache["_dirty"] = True
 
     for day_key, day in ledger_reconcile("mimocode", entry.get("days", {})).items():
+        try:
+            day_date = date.fromisoformat(day_key)
+        except ValueError:
+            continue
+        for range_key in classify_date(day_date, bounds):
+            _merge_token_day(B[range_key], day)
+            B[range_key]["sessions"].update(day.get("sessions", []))
+    return {"ranges": B}
+
+
+# ---------- DevEco Code ----------
+# 华为 DevEco Code 是 OpenCode 面向鸿蒙开发的分支，消息库沿用同一套 schema
+#（session / session_message / part），数据根目录只是把 app 名换成 deveco。
+# 默认 ~/.local/share/deveco/deveco.db；发布渠道用 deveco-<channel>.db。
+# 内置华为通道免费（官方限流 50 次/分钟），只展示消息里记录的成本，
+# 不给免费模型按价格表捏造美元成本。
+def _deveco_data_dirs():
+    override = os.environ.get("TOKEI_DEVECO_DATA_DIR")
+    if override:
+        return [os.path.abspath(os.path.expanduser(override))]
+    storage_root = os.environ.get("DEVECO_STORAGE_ROOT")
+    if storage_root:
+        return [os.path.abspath(os.path.expanduser(
+            os.path.join(storage_root, "data")))]
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        return [os.path.abspath(os.path.expanduser(os.path.join(xdg_data, "deveco")))]
+    linux = os.path.join(HOME, ".local", "share", "deveco")
+    windows = [os.path.join(LOCALAPPDATA, "deveco"), os.path.join(APPDATA, "deveco")]
+    if os.name == "nt":
+        return list(dict.fromkeys(os.path.abspath(path) for path in windows + [linux]))
+    return [os.path.abspath(linux)]
+
+
+def _deveco_db_paths():
+    def local(path):
+        return not path.replace("\\", "/").startswith("//")
+
+    def usable(path):
+        return local(path) and not os.path.islink(path) and os.path.isfile(path)
+
+    def selected(path):
+        real = os.path.realpath(path)
+        if not local(real) or any(os.path.normcase(real) == os.path.normcase(other)
+                                  for other in _opencode_db_paths()):
+            return []
+        return [real]
+
+    # 只接收本地绝对路径或数据目录内的单个库名。不要扫描父目录或网络共享。
+    configured = DEVECO_DB or os.environ.get("DEVECO_DB")
+    if configured:
+        path = os.path.expanduser(configured)
+        if not os.path.isabs(path):
+            if any(c in path for c in ("/", "\\", ":")) or path in (".", ".."):
+                return []
+            path = os.path.join(_deveco_data_dirs()[0], path)
+        return selected(path) if usable(path) else []
+    for data_dir in _deveco_data_dirs():
+        if not local(data_dir) or os.path.islink(data_dir):
+            continue
+        default = os.path.join(data_dir, "deveco.db")
+        if usable(default):
+            return selected(default)
+        channels = []
+        for path in glob.iglob(os.path.join(glob.escape(data_dir), "deveco-*.db")):
+            channel = os.path.basename(path)[len("deveco-"):-len(".db")]
+            if channel and all(ch.isalnum() or ch in "._-" for ch in channel) and usable(path):
+                try:
+                    channels.append((os.stat(path).st_mtime_ns, path))
+                except OSError:
+                    continue
+        if channels:
+            return selected(max(channels)[1])
+    return []
+
+
+_DEVECO_SCAN_VERSION = 1
+
+
+def scan_deveco(bounds, cache):
+    ledger_touch("deveco")
+    fc = cache.setdefault("deveco", {})
+    B = _empty_token_ranges()
+    db_paths = _deveco_db_paths()
+    entry = {}
+    if db_paths:
+        db_path = db_paths[0]
+        cache_key = "db:" + db_path
+        signature = _sqlite_signature(db_path)
+        entry = fc.get(cache_key) or {}
+        if (entry.get("sig") != signature or entry.get("version") != _DEVECO_SCAN_VERSION):
+            try:
+                days, _ = _scan_opencode_database(db_path, recorded_cost_only=True)
+            except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+                # 数据库临时不可读时沿用同一文件的快照，下轮重试。
+                pass
+            else:
+                entry = {"sig": signature, "days": days, "version": _DEVECO_SCAN_VERSION}
+                fc.clear()
+                fc[cache_key] = entry
+                cache["_dirty"] = True
+    elif fc:
+        fc.clear()
+        cache["_dirty"] = True
+
+    for day_key, day in ledger_reconcile("deveco", entry.get("days", {})).items():
         try:
             day_date = date.fromisoformat(day_key)
         except ValueError:
@@ -19238,6 +19354,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
     dv = _safe_scan("devin", lambda: scan_devin(bounds, cache), _empty_devin, errors)
     mm = _safe_scan("minimax", lambda: scan_minimax(bounds, cache), _empty_minimax, errors)
     mc = _safe_scan("mimocode", lambda: scan_mimocode(bounds, cache), _empty_mimocode, errors)
+    dec = _safe_scan("deveco", lambda: scan_deveco(bounds, cache), _empty_deveco, errors)
     oc = _safe_scan("openclaw", lambda: scan_openclaw(bounds, cache), _empty_openclaw, errors)
     pi = _safe_scan("pi", lambda: scan_pi(bounds, cache), _empty_pi, errors)
     prime = _safe_scan("prime_agent", lambda: scan_prime_agent(bounds, cache), _empty_prime_agent, errors)
@@ -19440,6 +19557,8 @@ def compute(local_only=False, *, opencode_go_quota=False):
     dvranges = {k: token_usage_range(dv["ranges"][k], _format_devin_models) for k in RANGE_KEYS}
     mmranges = {k: token_usage_range(mm["ranges"][k]) for k in RANGE_KEYS}
     mcranges = {k: token_usage_range(mc["ranges"][k]) for k in RANGE_KEYS}
+    decranges = {k: token_usage_range(dec["ranges"][k], lambda models: _format_token_models(
+        models, include_prices=False)) for k in RANGE_KEYS}
     wbranges = {k: token_usage_range(wb["ranges"][k]) for k in RANGE_KEYS}
     wbairanges = {k: token_usage_range(wbai["ranges"][k]) for k in RANGE_KEYS}
     cbranges = {k: token_usage_range(cb["ranges"][k]) for k in RANGE_KEYS}
@@ -19582,6 +19701,9 @@ def compute(local_only=False, *, opencode_go_quota=False):
         },
         "mimocode": {
             "ranges": mcranges,
+        },
+        "deveco": {
+            "ranges": decranges,
         },
         "openclaw": {
             "ranges": oranges,
@@ -20783,7 +20905,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
 
     _empty = lambda: {"claude": 0.0, "codex": 0.0, "codex_reserve": 0.0,
                        "gemini": 0.0, "grok": 0.0,
-                       "zcode": 0.0, "mimocode": 0.0, "devin": 0.0, "minimax": 0.0,
+                       "zcode": 0.0, "mimocode": 0.0, "deveco": 0.0, "devin": 0.0, "minimax": 0.0,
                        "pi": 0.0,
                        "workbuddy": 0.0, "workbuddy_ai": 0.0, "codebuddy": 0.0,
                        "deepseek_harness": 0.0,
@@ -20950,6 +21072,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
                 m[key] += mv.get(key, 0)
 
     for tool_key, suffix in (("zcode", "ZCode"), ("mimocode", "MiMoCode"),
+                             ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
         for dk, day_data in _iter_cached_token_days(cache.get(tool_key, {})):
             if cutoff and dk < cutoff:
@@ -21164,7 +21287,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
     # 输出结构保持完全不变(qoderwork/qoder_ide/qodercli 无成本列,只参与 token 合并)。
     _LEDGER_COST_COLUMNS = frozenset((
         "claude", "codex", "codex_reserve", "gemini", "grok", "hermes", "openclaw", "zcode",
-        "mimocode", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
+        "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
         "deepseek_harness",
         "opencode", "qwencode", "musecode", "cmdcode", "copilot"))
     for tool, tool_days in _load_ledger().get("tools", {}).items():
@@ -21219,6 +21342,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
               "hermes": round(v["hermes"], 2),
               "openclaw": round(v["openclaw"], 2),
               "zcode": round(v["zcode"], 2), "mimocode": round(v["mimocode"], 2),
+              "deveco": round(v["deveco"], 2),
               "devin": round(v["devin"], 2), "minimax": round(v["minimax"], 2),
               "pi": round(v["pi"], 2),
               "workbuddy": round(v["workbuddy"], 2),
@@ -21233,7 +21357,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None):
               "prime_agent": round(v["prime_agent"], 2),
               "total": round(v["claude"] + v["codex"] + v["codex_reserve"]
                              + v["gemini"] + v["grok"] + v["zcode"]
-                             + v["mimocode"] + v["pi"] + v["workbuddy"] + v["workbuddy_ai"]
+                             + v["mimocode"] + v["deveco"] + v["pi"] + v["workbuddy"] + v["workbuddy_ai"]
                              + v["codebuddy"]
                              + v["deepseek_harness"] + v["opencode"] + v["qwencode"]
                              + v["kimicode"] + v["musecode"] + v["cmdcode"] + v["copilot"]
@@ -21503,8 +21627,9 @@ def build_wrapped(period="all", refresh=True, _cache=None):
             name = f"{nice_model(model)} (OpenCode)"
             model_tok[name] = model_tok.get(name, 0) + token_total(usage)
 
-    # --- ZCode / MiMoCode / Devin / MiniMax Code ---
+    # --- ZCode / MiMoCode / DevEco Code / Devin / MiniMax Code ---
     for tool_key, suffix in (("zcode", "ZCode"), ("mimocode", "MiMoCode"),
+                             ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
         for dk, day in _iter_cached_token_days(cache.get(tool_key, {})):
             if cutoff and dk < cutoff:
@@ -22922,6 +23047,7 @@ _PROJECT_DAY_SOURCES = (
     ("hermes",   "Hermes"),
     ("opencode", "OpenCode"),
     ("mimocode", "MiMoCode"),
+    ("deveco",   "DevEco Code"),
 )
 
 # 缓存是 records 而非 days 的工具，各自的去重逻辑已在迭代器里。

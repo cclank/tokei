@@ -20,6 +20,7 @@ struct UsageToolVisibility: Equatable {
     var hermes = true
     var zcode = true
     var mimocode = true
+    var deveco = true
     var openclaw = true
     var pi = true
     var primeAgent = true
@@ -367,6 +368,9 @@ enum UsageSummaryBuilder {
         }
         if visibility.mimocode {
             appendTokenTool(&lines, id: "mimocode", name: "MiMoCode", range: usage.mimocode.ranges.get(range))
+        }
+        if visibility.deveco {
+            appendTokenTool(&lines, id: "deveco", name: "DevEco Code", range: usage.deveco.ranges.get(range))
         }
         if visibility.openclaw {
             let r = usage.openclaw.ranges.get(range)

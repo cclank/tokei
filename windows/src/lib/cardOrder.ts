@@ -44,6 +44,7 @@ export function cardTokens(id: string, usage: Usage, range: RangeKey): number {
     case "hermes":
     case "zcode":
     case "mimocode":
+    case "deveco":
     case "pi":
     case "prime_agent":
     case "workbuddy":

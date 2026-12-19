@@ -53,6 +53,7 @@ export interface DailyCost {
   openclaw?: number | null;
   zcode?: number | null;
   mimocode?: number | null;
+  deveco?: number | null;
   devin?: number | null;
   minimax?: number | null;
   pi?: number | null;

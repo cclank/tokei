@@ -172,6 +172,7 @@ const TOOL_COLORS: Record<string, RGB> = {
   hermes: Theme.hermes,
   zcode: Theme.zcode,
   mimocode: Theme.mimocode,
+  deveco: Theme.deveco,
   pi: Theme.pi,
   prime_agent: Theme.primeAgent,
   workbuddy: Theme.workbuddy,

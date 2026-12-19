@@ -42,6 +42,7 @@ const VISIBILITY_KEYS = {
   hermes: "showHermes",
   zcode: "showZcode",
   mimocode: "showMimoCode",
+  deveco: "showDevEcoCode",
   openclaw: "showOpenClaw",
   pi: "showPi",
   primeAgent: "showPrimeAgent",
@@ -510,6 +511,7 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
   }
   tokenTool("zcode", "zcode", "zcode", "ZCode");
   tokenTool("mimocode", "mimocode", "mimocode", "MiMoCode");
+  tokenTool("deveco", "deveco", "deveco", "DevEco Code");
   if (visible("openclaw")) {
     const r = rangeOf<OpenClawShareRange>(usage, "openclaw", range);
     push({
@@ -570,6 +572,7 @@ const TINTS: Record<string, RGB> = {
   Hermes: Theme.hermes,
   ZCode: Theme.zcode,
   MiMoCode: Theme.mimocode,
+  "DevEco Code": Theme.deveco,
   OpenClaw: Theme.openclaw,
   Pi: Theme.pi,
   WorkBuddy: Theme.workbuddy,

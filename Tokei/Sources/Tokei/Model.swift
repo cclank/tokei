@@ -1605,6 +1605,8 @@ struct Usage: Codable {
     @Boxed var hermes: HermesStat
     @Boxed var zcode: TokenUsageStat
     @Boxed var mimocode: TokenUsageStat
+    /// DevEco Code（华为鸿蒙 AI Agent，OpenCode 分支），与 MiMoCode 同格式、单独统计。
+    @Boxed var deveco: TokenUsageStat
     @Boxed var openclaw: OpenClawStat
     @Boxed var pi: TokenUsageStat
     @Boxed var prime_agent: TokenUsageStat
@@ -1632,7 +1634,7 @@ struct Usage: Codable {
         case claude, codex, gemini, grok, grokBot = "grok_bot"
         case doubaoWork = "doubaowork"
         case skydive, muse
-        case qoder, qoderwork, qodercli, qodercliCN = "qodercli_cn", hermes, zcode, mimocode
+        case qoder, qoderwork, qodercli, qodercliCN = "qodercli_cn", hermes, zcode, mimocode, deveco
         case openclaw, pi, workbuddy, workbuddyAI = "workbuddy_ai"
         case codebuddy
         case deepseekHarness = "deepseek_harness", opencode, qwencode
@@ -1660,6 +1662,7 @@ struct Usage: Codable {
         hermes = try c.decode(HermesStat.self, forKey: .hermes)
         zcode = try c.decodeIfPresent(TokenUsageStat.self, forKey: .zcode) ?? TokenUsageStat(ranges: .empty)
         mimocode = try c.decodeIfPresent(TokenUsageStat.self, forKey: .mimocode) ?? TokenUsageStat(ranges: .empty)
+        deveco = try c.decodeIfPresent(TokenUsageStat.self, forKey: .deveco) ?? TokenUsageStat(ranges: .empty)
         openclaw = try c.decode(OpenClawStat.self, forKey: .openclaw)
         pi = try c.decodeIfPresent(TokenUsageStat.self, forKey: .pi) ?? TokenUsageStat(ranges: .empty)
         prime_agent = try c.decodeIfPresent(TokenUsageStat.self, forKey: .prime_agent) ?? TokenUsageStat(ranges: .empty)

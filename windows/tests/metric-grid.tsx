@@ -37,7 +37,7 @@ function context(step: number): CardContext {
     details: phase % 2 ? [] : [{ label: "Fixture", value: "Synthetic" }],
   };
   const usage: Record<string, unknown> = {};
-  for (const key of ["claude", "codex", "gemini", "grok", "grok_bot", "qoder", "qoderwork", "qoder_ide", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "openclaw", "pi", "prime_agent", "workbuddy", "workbuddy_ai", "codebuddy", "deepseek_harness", "opencode", "qwencode", "devin", "minimax", "kimicode", "musecode", "cmdcode"]) {
+  for (const key of ["claude", "codex", "gemini", "grok", "grok_bot", "qoder", "qoderwork", "qoder_ide", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "deveco", "openclaw", "pi", "prime_agent", "workbuddy", "workbuddy_ai", "codebuddy", "deepseek_harness", "opencode", "qwencode", "devin", "minimax", "kimicode", "musecode", "cmdcode"]) {
     usage[key] = { ranges: allRanges, quota, model: "fixture", session_name: "fixture", session_total: 1200, reserve_ranges: allRanges };
   }
   for (const key of ["cursor", "zed", "sub2api", "zai"]) usage[key] = quota;

@@ -246,7 +246,7 @@ export interface Usage {
   codex: CodexStat;
   doubaowork?: DoubaoWorkStat | null;
   // 其余各家：gemini、grok、grok_bot、qoder、qoderwork、qodercli、qodercli_cn、hermes、
-  // zcode、mimocode、openclaw、pi、prime_agent、workbuddy、workbuddy_ai、codebuddy、
+  // zcode、mimocode、deveco、openclaw、pi、prime_agent、workbuddy、workbuddy_ai、codebuddy、
   // deepseek_harness、opencode、qwencode、qwenwork、kimicode、musecode、cmdcode、devin、
   // minimax、antigravity、cursor、zed、sub2api、zai
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -112,6 +112,8 @@ export function modelTint(tool: string): RGB {
       return Theme.zcode;
     case "mimocode":
       return Theme.mimocode;
+    case "deveco":
+      return Theme.deveco;
     case "openclaw":
       return Theme.openclaw;
     case "pi":

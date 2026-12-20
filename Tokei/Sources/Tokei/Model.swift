@@ -929,6 +929,9 @@ struct TokenUsageRange: Codable {
     var models: [TokenModelStat] = []
     var coverage: String?
     var perf: PerfStat? = nil
+    var has_recorded_cost: Bool? = nil
+
+    var hasRecordedCost: Bool { has_recorded_cost == true || cost > 0 || (cost_cny ?? 0) > 0 }
 
     var totalTokens: Int {
         tokens > 0 ? tokens : `in` + out + cr + cw + reason
@@ -973,6 +976,7 @@ struct TokenUsageRange: Codable {
         sessions = try c.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
         models = try c.decodeIfPresent([TokenModelStat].self, forKey: .models) ?? []
         coverage = try c.decodeIfPresent(String.self, forKey: .coverage)
+        has_recorded_cost = try c.decodeIfPresent(Bool.self, forKey: .has_recorded_cost)
         perf = try? c.decodeIfPresent(PerfStat.self, forKey: .perf)
     }
 }

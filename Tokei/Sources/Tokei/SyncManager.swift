@@ -799,6 +799,7 @@ final class SyncManager {
             var d = dst.get(pair.dst), s = src.get(pair.src)
             d.in += s.in; d.out += s.out; d.cr += s.cr; d.cw += s.cw
             d.reason += s.reason; d.cost += s.cost; d.credits += s.credits; d.sessions += s.sessions
+            if s.has_recorded_cost == true { d.has_recorded_cost = true }
             d.cost_cny = (d.cost_cny ?? 0) + (s.cost_cny ?? 0)
             d.hit = hitRate(cached: d.cr, input: d.in, cacheWrite: d.cw)
             mergeTokenModels(&d.models, s.models)

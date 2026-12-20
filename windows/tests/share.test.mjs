@@ -7,6 +7,7 @@ const runtime = await testRuntime();
 after(() => runtime.close());
 beforeEach(() => runtime.clear());
 const share = await runtime.load("src/lib/share.tsx");
+const { devecoCard, piCard } = await runtime.load("src/cards/tokenUsage.tsx");
 const { cursorCard, zaiCard, zedCard, sub2apiCard, devinCard } = await runtime.load("src/cards/providerQuota.tsx");
 const { grokBotDisplay, grokBotCard } = await runtime.load("src/cards/grok.tsx");
 const ctx = usage => ({ usage, range: "today", rangeLabel: "今日", refreshing: false, pref: (_key, fallback) => fallback });
@@ -16,6 +17,25 @@ const usage = {
   cursor: { usage: { ranges: { today: r } } },
   zai: { usage: { ranges: { today: r } } },
 };
+
+test("DevEco distinguishes zero recorded cost from missing cost on the card and share image", () => {
+  for (const [cost, recorded, label] of [[0, true, "$0.00"], [0, false, "—"], [0.85, true, "$0.85"]]) {
+    const today = { in: 40, out: 8, sessions: 1, cost, has_recorded_cost: recorded,
+      models: [{ name: "Example", in: 40, out: 8, cost }] };
+    const source = { deveco: { ranges: { today } } };
+    const html = renderToStaticMarkup(devecoCard.render(ctx(source)));
+    assert.ok(html.includes("已记录费用") && html.includes(label));
+    assert.doesNotMatch(html, /没有公开价/);
+    const line = share.shareToolLines(source, "today", { showDevEcoCode: true }).find(l => l.id === "deveco");
+    assert.equal(line.cost, recorded ? cost : null);
+    const cells = share.shareLineCells(line, [0, 0.49, 1]);
+    assert.equal(cells.find(cell => cell.label === "已记录费用")?.value, recorded ? label : undefined);
+    if (!recorded) {
+      const other = renderToStaticMarkup(piCard.render(ctx({ pi: source.deveco })));
+      assert.match(other, /没有公开价/);
+    }
+  }
+});
 
 test("share defaults match the default-off provider cards and explicit preferences", () => {
   for (const card of [cursorCard, zaiCard]) {

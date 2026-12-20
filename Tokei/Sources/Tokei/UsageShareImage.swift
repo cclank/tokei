@@ -371,8 +371,8 @@ private func nativeToolCard(
             alignment: .leading,
             spacing: 8
         ) {
-            if let cost = line.cost, cost > 0 || (line.cost_cny ?? 0) > 0 {
-                MetricCell(icon: "dollarsign.circle", label: L("≈成本"),
+            if let cost = line.cost, line.id == "deveco" || cost > 0 || (line.cost_cny ?? 0) > 0 {
+                MetricCell(icon: "dollarsign.circle", label: line.id == "deveco" ? L("已记录费用") : L("≈成本"),
                            value: nativeMoney(cost, line.cost_cny), tint: tint)
             }
             if let extra = line.extra, !extra.isEmpty, line.id != "copilot" || extra.contains(" Premium Requests") {

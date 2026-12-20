@@ -172,6 +172,7 @@ export interface CodexStat {
 }
 
 export interface TokenUsageRange {
+  has_recorded_cost?: boolean;
   tokens?: number;
   hit?: number;
   in?: number;
@@ -193,10 +194,15 @@ export interface TokenUsageStat {
   ranges: Ranges<TokenUsageRange>;
 }
 
+export function hasRecordedCost(r: TokenUsageRange): boolean {
+  return r.has_recorded_cost === true || (r.cost ?? 0) > 0 || (r.cost_cny ?? 0) > 0;
+}
+
 /** 规整成全部字段都有值的 TokenUsageRange，省得每处写 `?? 0`。 */
 export function tokenRange(r?: TokenUsageRange | null): Required<Omit<TokenUsageRange, "coverage" | "perf" | "cost_cny">> &
   Pick<TokenUsageRange, "coverage" | "perf" | "cost_cny"> {
   return {
+    has_recorded_cost: r?.has_recorded_cost ?? false,
     tokens: r?.tokens ?? 0,
     hit: r?.hit ?? 0,
     in: r?.in ?? 0,

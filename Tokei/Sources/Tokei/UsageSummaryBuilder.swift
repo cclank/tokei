@@ -478,7 +478,7 @@ enum UsageSummaryBuilder {
         reasonIncludedInOutput: Bool = false
     ) {
         let outputOnly = id == "copilot"
-        let includesCost = includesCost && !outputOnly
+        let includesCost = includesCost && !outputOnly && (id != "deveco" || r.hasRecordedCost)
         let total = outputOnly ? r.out + r.reason : r.in + r.out + r.cr + r.cw + (reasonIncludedInOutput ? 0 : r.reason)
         if outputOnly && total == 0 && r.sessions == 0 && r.credits == 0 { return }
         let extra = outputOnly ? L("仅输出") + (r.credits > 0 ? " · \(Fmt.credits(r.credits)) Premium Requests" : "") : includesCredits && r.credits > 0

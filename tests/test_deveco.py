@@ -41,6 +41,23 @@ class DevEcoCodeTests(unittest.TestCase):
         connection.commit()
         connection.close()
 
+    def test_zero_cost_is_distinct_from_absent_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "deveco.db"
+            self.create_deveco_db(db, int(datetime.now().timestamp() * 1000))
+            days, _ = USAGE._scan_opencode_database(str(db), recorded_cost_only=True)
+            self.assertTrue(next(iter(days.values()))["has_recorded_cost"])
+            connection = sqlite3.connect(db)
+            try:
+                message = json.loads(connection.execute("SELECT data FROM message").fetchone()[0])
+                del message["cost"]
+                connection.execute("UPDATE message SET data = ?", (json.dumps(message),))
+                connection.commit()
+            finally:
+                connection.close()
+            days, _ = USAGE._scan_opencode_database(str(db), recorded_cost_only=True)
+            self.assertFalse(next(iter(days.values())).get("has_recorded_cost", False))
+
     def test_paid_wal_cost_history_and_failed_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "deveco.db"
@@ -88,6 +105,7 @@ class DevEcoCodeTests(unittest.TestCase):
                 self.assertEqual(USAGE.token_total(history), 80)
                 self.assertEqual(history["sessions"], {"de-session"})
                 self.assertAlmostEqual(history["cost"], 0.85)
+                self.assertTrue(history["has_recorded_cost"])
 
     def test_relative_paths_do_not_escape_or_alias_opencode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,6 +182,7 @@ class DevEcoCodeTests(unittest.TestCase):
         self.assertEqual(drange["sessions"], {"de-session"})
         # 免费通道不估算成本：记录是 0 就展示 0，不按价格表捏造。
         self.assertEqual(drange["cost"], 0)
+        self.assertTrue(drange["has_recorded_cost"])
         self.assertEqual(daily["daily"][0]["tokens"], 65)
         self.assertIn("deveco", daily["daily"][0])
         self.assertEqual({model["tool"] for model in daily["models"]}, {"deveco"})

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=43
+# TOKEI_COLLECTOR_REVISION=44
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -16569,6 +16569,9 @@ def _scan_opencode_database(path, estimate_missing_cost=False, *, recorded_cost_
                 message_ids.add(str(message_id))
             day_key = day.pop("date")
             target = days.setdefault(day_key, _empty_token_day())
+            # Explicit zero is a real DevEco charge. A missing field is not proof of free usage.
+            if recorded_cost_only and type(message.get("cost")) in (int, float):
+                target["has_recorded_cost"] = True
             sample = _opencode_stream_timing(message, day["out"] + day["reason"])
             samples = (sample,) if sample is not None else step_timing.get(message_id, ())
             for gen, ttft, tokens in samples:
@@ -17718,7 +17721,7 @@ def _deveco_db_paths():
     return []
 
 
-_DEVECO_SCAN_VERSION = 1
+_DEVECO_SCAN_VERSION = 2
 
 
 def scan_deveco(bounds, cache):
@@ -17758,6 +17761,8 @@ def scan_deveco(bounds, cache):
             continue
         for range_key in classify_date(day_date, bounds):
             _merge_token_day(B[range_key], day)
+            if day.get("has_recorded_cost"):
+                B[range_key]["has_recorded_cost"] = True
             B[range_key]["sessions"].update(day.get("sessions", []))
     return {"ranges": B}
 
@@ -20500,8 +20505,12 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     dvranges = {k: token_usage_range(dv["ranges"][k], _format_devin_models) for k in RANGE_KEYS}
     mmranges = {k: token_usage_range(mm["ranges"][k]) for k in RANGE_KEYS}
     mcranges = {k: token_usage_range(mc["ranges"][k]) for k in RANGE_KEYS}
-    decranges = {k: token_usage_range(dec["ranges"][k], lambda models: _format_token_models(
-        models, include_prices=False)) for k in RANGE_KEYS}
+    decranges = {}
+    for key in RANGE_KEYS:
+        bucket = dec["ranges"][key]
+        row = token_usage_range(bucket, lambda models: _format_token_models(models, include_prices=False))
+        row["has_recorded_cost"] = bool(bucket.get("has_recorded_cost"))
+        decranges[key] = row
     wbranges = {k: token_usage_range(wb["ranges"][k]) for k in RANGE_KEYS}
     wbairanges = {k: token_usage_range(wbai["ranges"][k]) for k in RANGE_KEYS}
     cbranges = {k: token_usage_range(cb["ranges"][k]) for k in RANGE_KEYS}

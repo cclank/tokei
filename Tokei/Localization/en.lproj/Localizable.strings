@@ -111,6 +111,7 @@
 "z.ai 区域" = "z.ai region";
 "z.ai 账号" = "z.ai account";
 "· %@ 天活跃" = "· %@ active days";
+"已记录费用" = "Recorded cost";
 "≈成本" = "≈Cost";
 "≈成本未计入没有公开价的模型：%@" = "≈Cost excludes models without a public price: %@";
 "万亿先生" = "Trillion Club";

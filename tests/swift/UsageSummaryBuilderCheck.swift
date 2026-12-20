@@ -104,6 +104,14 @@ struct UsageSummaryBuilderCheck {
         try expect(miniMaxLine?.sessions == 5, "minimax line sessions")
         try expect(usage.minimax.quota.available, "minimax quota decodes alongside ranges")
 
+        var devEcoUsage = usage
+        devEcoUsage.deveco.ranges.today = TokenUsageRange(in: 100, sessions: 1)
+        let missingCost = UsageSummaryBuilder.line(forToolID: "deveco", usage: devEcoUsage, range: .today, visibility: allVisible)
+        try expect(missingCost != nil && missingCost?.cost == nil, "DevEco missing cost stays unknown")
+        devEcoUsage.deveco.ranges.today.has_recorded_cost = true
+        let free = UsageSummaryBuilder.line(forToolID: "deveco", usage: devEcoUsage, range: .today, visibility: allVisible)
+        try expect(free?.cost == 0, "DevEco shares recorded zero cost")
+
         var museUsage = usage
         museUsage.muse.ranges["today"] = MuseRange(input: 900, output: 120, count: 2, speed_count: 1, tps: 100, ttft: 1.8)
         museUsage.muse.snapshot_total = 3000000

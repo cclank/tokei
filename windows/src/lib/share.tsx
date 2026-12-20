@@ -20,7 +20,7 @@ import { doubaoWorkActivityLabel, doubaoWorkHasActivity, doubaoWorkQuota, doubao
 import { L } from "./i18n";
 import { getPref } from "./prefs";
 import { rangeLabel } from "./store";
-import { getRange, totalTokens, type RangeKey, type Ranges, type TokenUsageRange, type Usage } from "./types";
+import { getRange, hasRecordedCost, totalTokens, type RangeKey, type Ranges, type TokenUsageRange, type Usage } from "./types";
 
 // ---------------------------------------------------------------------------
 // 显示开关（UsageToolVisibility）：字段 → 偏好里的 show* 键，缺省都是开。
@@ -255,7 +255,7 @@ function tokenToolLine(
   { includesCost = true, includesCredits = false, reasonIncludedInOutput = false } = {},
 ): ShareLine {
   const outputOnly = id === "copilot";
-  includesCost = includesCost && !outputOnly;
+  includesCost = includesCost && !outputOnly && (id !== "deveco" || hasRecordedCost(r));
   const total = outputOnly ? n(r.out) + n(r.reason) : n(r.in) + n(r.out) + n(r.cr) + n(r.cw) + (reasonIncludedInOutput ? 0 : n(r.reason));
   return {
     id,
@@ -890,8 +890,8 @@ function drawShareHeader(
 export function shareLineCells(line: ShareLine, tint: RGB): Cell[] {
   if (line.quotaCells) return line.quotaCells.map(row => metricCell("timer", row.title, row.value, tint));
   const cells: Cell[] = [];
-  if (line.cost != null && (line.cost > 0 || (line.cost_cny ?? 0) > 0)) {
-    cells.push(metricCell("dollarsign.circle", L("≈成本"), Fmt.nativeMoney(line.cost, line.cost_cny), tint));
+  if (line.cost != null && (line.id === "deveco" || line.cost > 0 || (line.cost_cny ?? 0) > 0)) {
+    cells.push(metricCell("dollarsign.circle", line.id === "deveco" ? L("已记录费用") : L("≈成本"), Fmt.nativeMoney(line.cost, line.cost_cny), tint));
   }
   if ((line.hit ?? 0) > 0) cells.push({ kind: "ring", value: line.hit ?? 0, label: "Cache Hit", tint });
   if ((line.input ?? 0) > 0) cells.push(metricCell("arrow.down", L("输入"), Fmt.human(line.input ?? 0), tint));

@@ -1,7 +1,7 @@
 // 通用 token 卡片（PanelView.tokenUsageBlock）和用它的十几家工具，外加 Kimi Code。
 import * as Fmt from "../lib/fmt";
 import { data, L } from "../lib/i18n";
-import { getRange, tokenRange, type Ranges, type TokenModelStat, type TokenUsageRange } from "../lib/types";
+import { getRange, hasRecordedCost, tokenRange, type Ranges, type TokenModelStat, type TokenUsageRange } from "../lib/types";
 import {
   CardHead,
   CostHeadline,
@@ -73,6 +73,7 @@ export function UnpricedModelsNote({ models }: { models: TokenModelStat[] }) {
 export interface TokenUsageOptions {
   inclusiveIO?: boolean;
   showsCost?: boolean;
+  recordedCostOnly?: boolean;
   showsCredits?: boolean;
   reasonIncludedInOutput?: boolean;
   outputOnly?: boolean;
@@ -85,6 +86,7 @@ export function TokenUsageBody({
   ctx,
   inclusiveIO = false,
   showsCost = true,
+  recordedCostOnly = false,
   showsCredits = false,
   reasonIncludedInOutput = false,
   outputOnly = false,
@@ -96,12 +98,14 @@ export function TokenUsageBody({
     <>
       <CostHeadline value={Fmt.human(total)} caption={outputOnly ? `${ctx.rangeLabel} · ${L("仅输出")}` : L("%@ 总量", ctx.rangeLabel)} />
       <MetricGrid
-        top={showsCost && !outputOnly ? [metric("dollarsign.circle", L("≈成本"), estimatedCostLabel(raw))] : []}
+        top={showsCost && !outputOnly ? [recordedCostOnly
+          ? metric("dollarsign.circle", L("已记录费用"), hasRecordedCost(r) ? Fmt.nativeMoney(r.cost, r.cost_cny) : "—")
+          : metric("dollarsign.circle", L("≈成本"), estimatedCostLabel(raw))] : []}
         hit={outputOnly ? 0 : r.hit}
         extra={[...credit, ...(outputOnly ? [metric("arrow.up", L("输出"), Fmt.human(r.out)), metric("brain", L("推理"), Fmt.human(r.reason))] : tokenUsageMetrics(raw, inclusiveIO)), ...perfMetrics(r.perf)]}
         tint={tint}
       />
-      {showsCost && !outputOnly && <UnpricedModelsNote models={r.models} />}
+      {showsCost && !recordedCostOnly && !outputOnly && <UnpricedModelsNote models={r.models} />}
       {outputOnly && r.models.map(m => <div key={m.model_id ?? m.name}>{data(m.name)} · {L("仅输出")}: {Fmt.human(m.out + (m.reason ?? 0))} ({L("输出")} {Fmt.human(m.out)} · {L("推理")} {Fmt.human(m.reason ?? 0)})</div>)}
       {!outputOnly && r.models.length > 0 && (
         <ModelDisclosure
@@ -161,6 +165,7 @@ function tokenCard(config: TokenUsageCardConfig): CardSpec {
         ctx={ctx}
         inclusiveIO={config.inclusiveIO}
         showsCost={config.showsCost}
+        recordedCostOnly={config.recordedCostOnly}
         showsCredits={config.showsCredits}
         reasonIncludedInOutput={config.reasonIncludedInOutput}
         outputOnly={config.outputOnly}
@@ -185,6 +190,7 @@ export const devecoCard = tokenCard({
   title: "DevEco Code",
   visibleKey: "showDevEcoCode",
   tint: Theme.deveco,
+  recordedCostOnly: true,
 });
 export const piCard = tokenCard({ id: "pi", key: "pi", name: "Pi", title: "Pi Coding Agent", visibleKey: "showPi", tint: Theme.pi });
 export const primeAgentCard = tokenCard({

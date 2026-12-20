@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=42
+# TOKEI_COLLECTOR_REVISION=43
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -11334,8 +11334,11 @@ def _antigravity_running_processes(now_epoch=None):
             # 新版 Hub 只读取该 LS 的环境变量。凭据留在内存，不进入旧版缓存。
             env = _antigravity_proc_env(proc["pid"])
             if token := env.get("ANTIGRAVITY_SERVER_CSRF_TOKEN"):
+                # 2.42 的动态 Hub 可能只声明 HTTP。仅保留已核对 PID 和监听端口、
+                # 且与当前进程凭据一致的 Hub 地址。固定 HTTPS 端口仍以启动参数为准。
+                if proc["hub_https_port"] != 0 or proc.get("csrf_token") != token:
+                    proc.pop("daemon_hub_endpoints", None)
                 proc["csrf_token"] = token
-                proc.pop("daemon_hub_endpoints", None)
         credentials_to_save = {}
         if legacy_processes:
             discovered = _discover_antigravity_credentials(legacy_processes)
@@ -11410,7 +11413,7 @@ def _antigravity_endpoints(process):
     return unique
 
 
-def _antigravity_request(endpoint, path, body):
+def _antigravity_request(endpoint, path, body, *, timeout=2):
     scheme, port, csrf, requires_csrf = endpoint
     headers = {
         "Connect-Protocol-Version": "1",
@@ -11420,7 +11423,7 @@ def _antigravity_request(endpoint, path, body):
         headers["X-Codeium-Csrf-Token"] = csrf
     return _provider_json_request(
         f"{scheme}://127.0.0.1:{port}{path}", headers=headers, method="POST", body=body,
-        timeout=2, allow_insecure_loopback_tls=True)
+        timeout=timeout, allow_insecure_loopback_tls=True)
 
 
 def _antigravity_remaining(value):
@@ -11579,8 +11582,11 @@ def _antigravity_instance_quota(process, saved, retries, now):
             if (fresh and (identity.get("account") or "").casefold() ==
                     (cached.get("account") or "").casefold()):
                 return entry, None
+            # 首次刷新需要等待 Hub 向上游查额度。仅在无缓存且只有一个已核验的
+            # Hub 地址时放宽等待，保留账号检查和其他端口的短超时。
+            cold_hub = not cached and len(endpoints) == 1 and process.get("daemon_hub_endpoints")
             payload = _antigravity_request(endpoint, _ANTIGRAVITY_SERVICE + "RetrieveUserQuotaSummary",
-                                           {"forceRefresh": True})
+                                           {"forceRefresh": True}, timeout=4 if cold_hub else 2)
             quota = _normalize_antigravity_quota_summary(payload)
             if not quota["available"]:
                 continue

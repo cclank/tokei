@@ -975,6 +975,26 @@ class ProviderQuotaTests(unittest.TestCase):
             self.assertNotIn("hub-token", Path(USAGE.ANTIGRAVITY_CREDENTIALS_CACHE).read_text())
             self.assertEqual(http.call_count, 2)
 
+    def test_antigravity_only_extends_a_cold_single_hub_summary(self):
+        now = int(USAGE._time.time())
+        hub = {"pid": 123, "csrf_token": "fixture", "daemon_hub_endpoints": [("http", 63019)]}
+        summary = {"groups": [{"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-weekly", "remainingFraction": 0.99}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_provider_json_request",
+                                   side_effect=[{}, summary, {}, {}, summary, {}, summary]) as request:
+                first, error = USAGE._antigravity_instance_quota(hub, {}, {}, now)
+                self.assertIsNone(error)
+                self.assertEqual(first["quota"]["windows"][0]["used_pct"], 1.0)
+                saved = {first["marker"]: first}
+                USAGE._antigravity_instance_quota(hub, saved, {}, now + 1)
+                USAGE._antigravity_instance_quota(hub, saved, {}, now + USAGE._PROVIDER_QUOTA_TTL + 1)
+                hub["daemon_hub_endpoints"].append(("https", 63020))
+                USAGE._antigravity_instance_quota(hub, {}, {}, now)
+            self.assertEqual([call.kwargs["timeout"] for call in request.call_args_list],
+                             [2, 4, 2, 2, 2, 2, 2])
+
     def test_antigravity_hub_requires_credentials_and_its_own_listening_port(self):
         hub = {"pid": 123, "hub_https_port": 63019, "ports": [63019, 63020]}
         self.assertEqual(USAGE._antigravity_endpoints(hub), [])
@@ -1222,7 +1242,7 @@ class ProviderQuotaTests(unittest.TestCase):
 
     def test_identity_is_rechecked_even_for_anonymous_cache_and_after_offline_ttl(self):
         accounts = iter([None, "One@example.test", "ONE@example.test", "Two@example.test", "two@example.test"])
-        def request(endpoint, path, body):
+        def request(endpoint, path, body, *, timeout=2):
             if path.endswith("GetUserStatus"):
                 return {"userStatus": {"email": next(accounts)}}
             return {"groups": [{"displayName": "Gemini Models", "buckets": [
@@ -1277,7 +1297,7 @@ class ProviderQuotaTests(unittest.TestCase):
         fractions = {1: 0.1, 2: 0.9, 3: 0.1}
         failed = set()
 
-        def request(endpoint, path, body):
+        def request(endpoint, path, body, *, timeout=2):
             pid = endpoint[1]
             if pid in failed:
                 raise TimeoutError()

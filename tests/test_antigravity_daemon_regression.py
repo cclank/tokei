@@ -15,6 +15,38 @@ class AntigravityDaemonRegressionTests(unittest.TestCase):
         return {"pid": 4321, "kind": "ide", "csrf_token": "", "ports": [51213],
                 "extension_port": None, "extension_csrf_token": None}
 
+    def hub_endpoints(self, *, token="live-hub", http_port=51213, https_flag=0):
+        command = ("4321 /Applications/Antigravity.app/Contents/Resources/bin/language_server "
+                   f"--standalone --subclient_type hub --https_server_port {https_flag}")
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "hub_test.json").write_text(json.dumps({
+                "pid": 4321, "csrfToken": token, "httpPort": http_port,
+            }))
+            with mock.patch.object(USAGE, "ANTIGRAVITY_DAEMON_DIRS", [tmp]), \
+                 mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+                 mock.patch.object(USAGE, "_antigravity_scan_recently_empty", return_value=False), \
+                 mock.patch.object(USAGE, "_record_antigravity_scan"), \
+                 mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(stdout=command)), \
+                 mock.patch.object(USAGE, "_antigravity_pid_alive", return_value=True), \
+                 mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[51212, 51213]), \
+                 mock.patch.object(USAGE, "_antigravity_proc_env", return_value={
+                     "ANTIGRAVITY_SERVER_CSRF_TOKEN": "live-hub",
+                 }), mock.patch.object(USAGE, "_atomic_write_json") as save:
+                process, = USAGE._antigravity_running_processes()
+                self.assertEqual(save.call_args.args[1]["credentials"], {})
+                return USAGE._antigravity_endpoints(process)
+
+    def test_dynamic_hub_keeps_verified_http_endpoint_with_matching_environment(self):
+        # Antigravity 2.42 advertises HTTP only even with --https_server_port 0.
+        self.assertEqual(self.hub_endpoints(), [("http", 51213, "live-hub", True)])
+
+    def test_http_requires_a_matching_daemon_and_cannot_override_pinned_https(self):
+        for kwargs in ({"token": "old-hub"}, {"http_port": 59999}):
+            with self.subTest(**kwargs):
+                self.assertEqual(self.hub_endpoints(**kwargs), [
+                    ("https", 51212, "live-hub", True), ("https", 51213, "live-hub", True)])
+        self.assertEqual(self.hub_endpoints(https_flag=51212), [("https", 51212, "live-hub", True)])
+
     def test_known_process_ignores_daemon_with_no_matching_live_port(self):
         process = self.process()
         stale = {"pid": 4321, "token": "stale-fixture", "ports": [54570]}

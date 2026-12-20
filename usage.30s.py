@@ -6020,6 +6020,65 @@ def _codex_perf_backfill_targets(file_cache, paths, now=None):
     return targets
 
 
+def _codex_week_slot(limits):
+    for name in ("primary", "secondary"):
+        slot = (limits or {}).get(name)
+        if not isinstance(slot, dict):
+            continue
+        minutes = slot.get("window_minutes")
+        if minutes == 10080 or (minutes is None and name == "secondary"):
+            used, reset = slot.get("used_percent"), slot.get("resets_at")
+            if (type(used) in (int, float) and 0 <= used <= 100
+                    and type(reset) in (int, float) and math.isfinite(reset) and reset > 0):
+                return name, slot
+    return None, None
+
+
+def _codex_same_week_reading(left, right):
+    _, a = _codex_week_slot(left)
+    _, b = _codex_week_slot(right)
+    return (a is not None and b is not None and left.get("plan_type") == right.get("plan_type")
+            and a["used_percent"] == b["used_percent"] and abs(a["resets_at"] - b["resets_at"]) <= 2)
+
+
+def _codex_resolve_week(entry, entries, live, at):
+    """会话恢复可能给旧周额度贴上新时间。仅替换有独立证据的周窗口，保留最新 5h。"""
+    limits = entry["limits"]
+    name, week = _codex_week_slot(limits)
+    since = _iso_to_epoch(entry.get("week_since"))
+    if not week or not at or not since or since >= at or week["resets_at"] <= at:
+        return limits, at
+    used, reset = week["used_percent"], week["resets_at"]
+    if used == 0:  # 新到的满额读数绝不回退
+        return limits, at
+
+    def candidates():
+        if live:
+            yield live[0], live[2]
+        for other in entries:
+            if other is entry or not other.get("limits_ts"):
+                continue
+            if other["limits_ts"] <= entry["week_since"]:
+                continue
+            yield other["limits"], _iso_to_epoch(other["limits_ts"])
+
+    best, observed = None, since
+    for other, timestamp in candidates():
+        if not timestamp or not observed < timestamp < at or at - timestamp > _CODEX_QUOTA_TTL:
+            continue
+        _, prior = _codex_week_slot(other)
+        if not prior or entry.get("plan") != other.get("plan_type") or prior["resets_at"] <= at:
+            continue
+        delta = prior["resets_at"] - reset
+        retired = delta > 600 and used > prior["used_percent"]
+        rebound = abs(delta) <= 2 and 0 < prior["used_percent"] - used <= 3
+        if retired or rebound:
+            best, observed = prior, timestamp
+    if best is None:
+        return limits, at
+    return {**limits, name: best}, int(observed)
+
+
 def scan_codex(bounds, cache, local_only=False):
     ledger_touch("codex")
     fc = cache.setdefault("codex", {})
@@ -6095,6 +6154,7 @@ def scan_codex(bounds, cache, local_only=False):
                 events = []
                 session_id, forked_from_id, history_base = _codex_session_meta(f)
                 file_limits = None; file_limits_ts = None; file_plan = None
+                week_since = None
                 file_g_limits = None; file_g_ts = None; file_g_plan = None
                 file_r_limits = None; file_r_ts = None
                 file_last_total = None
@@ -6114,6 +6174,7 @@ def scan_codex(bounds, cache, local_only=False):
                 # 老缓存没有这个键时保持「未知」，由 _codex_page_key 按需补读。
                 history_base = entry.get("history_base", _CODEX_UNKNOWN)
                 file_limits = entry.get("limits"); file_limits_ts = entry.get("limits_ts")
+                week_since = entry.get("week_since") or file_limits_ts
                 file_plan = entry.get("plan")
                 file_g_limits = entry.get("g_limits"); file_g_ts = entry.get("g_ts")
                 file_g_plan = entry.get("g_plan")
@@ -6253,6 +6314,8 @@ def scan_codex(bounds, cache, local_only=False):
                             file_g_limits = rl
                             file_g_plan = rl.get("plan_type")
                         if rl.get("limit_id") == "codex" and (file_limits_ts is None or ts_iso > file_limits_ts):
+                            if not week_since or not _codex_same_week_reading(rl, file_limits):
+                                week_since = ts_iso
                             file_limits_ts = ts_iso
                             file_limits = rl
                             file_plan = rl.get("plan_type")
@@ -6338,6 +6401,7 @@ def scan_codex(bounds, cache, local_only=False):
                 "deduped_days": deduped_days,
                 "session_id": session_id, "forked_from_id": forked_from_id,
                 "limits": file_limits, "limits_ts": file_limits_ts, "plan": file_plan,
+                "week_since": week_since,
                 "g_limits": file_g_limits, "g_ts": file_g_ts, "g_plan": file_g_plan,
                 "reserve_limits": file_r_limits, "reserve_limits_ts": file_r_ts,
                 "last_total": file_last_total, "prev_total_key": prev_total_key,
@@ -6518,11 +6582,13 @@ def scan_codex(bounds, cache, local_only=False):
 
     # Find latest limits across all cached files
     latest_limits = None; latest_ts = None; plan_type = None
+    latest_entry = None
     reserve_limits = None; reserve_ts = None
     g_limits = None; g_ts = None
     for entry in fc.values():
         if entry.get("limits_ts"):
             if latest_ts is None or entry["limits_ts"] > latest_ts:
+                latest_entry = entry
                 latest_ts = entry["limits_ts"]
                 latest_limits = entry["limits"]
                 plan_type = entry["plan"]
@@ -6546,14 +6612,14 @@ def scan_codex(bounds, cache, local_only=False):
     # live_updated 只在 if live 分支内有定义,先在外面兜底。
     limits_updated = _iso_to_epoch(selected_limits_ts)
     live = None if local_only else fetch_codex_live_limits()
-    if live:
-        live_limits, live_plan, live_updated = live
-        if _codex_live_snapshot_is_current(live_updated, selected_limits_ts):
-            latest_limits = live_limits
-            # The selected reading may be from a different account. Never
-            # attach a previous log's plan to an unlabelled live window.
-            plan_type = live_plan or (live_limits or {}).get("plan_type")
-            limits_updated = int(live_updated)
+    if live and _codex_live_snapshot_is_current(live[2], selected_limits_ts):
+        latest_limits, live_plan, live_updated = live
+        # The selected reading may be from a different account. Never
+        # attach a previous log's plan to an unlabelled live window.
+        plan_type = live_plan or (latest_limits or {}).get("plan_type")
+        limits_updated = int(live_updated)
+    elif latest_entry and latest_limits is latest_entry.get("limits"):
+        latest_limits, limits_updated = _codex_resolve_week(latest_entry, fc.values(), live, limits_updated)
 
     # 窗口翻篇后本机又消耗了多少 —— 用来区分「确实回满了」和「读数已经失真」。
     # now_epoch=0 让映射函数只做槽位归类,不触发过期处理。

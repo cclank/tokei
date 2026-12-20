@@ -3767,9 +3767,10 @@ struct PanelView: View {
                     L("登录时启动"),
                     isOn: Binding(
                         get: { loginItem.enabled },
-                        set: { loginItem.setEnabled($0) }
+                        set: { value in Task { await loginItem.setEnabled(value) } }
                     )
                 )
+                .disabled(loginItem.isChanging)
 
                 if loginItem.requiresApproval {
                     HStack(spacing: 7) {

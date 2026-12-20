@@ -145,11 +145,12 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
 }
 
 enum LoginItemServiceFactory {
-    static func selectBackend() -> @Sendable () -> LoginItemServicing {
-        if LaunchAgentLoginItemService().hasConfiguration || SMAppService.mainApp.status == .notFound {
-            return { LaunchAgentLoginItemService() }
+    static func make() -> LoginItemServicing {
+        let agent = LaunchAgentLoginItemService()
+        if agent.hasConfiguration || SMAppService.mainApp.status == .notFound {
+            return agent
         }
-        return { SMAppService.mainApp }
+        return SMAppService.mainApp
     }
 }
 
@@ -164,40 +165,78 @@ private enum LoginItemManagerError: LocalizedError {
     }
 }
 
-@MainActor
-final class LoginItemManager: ObservableObject {
-    static let shared = LoginItemManager(defaults: .standard, makeService: LoginItemServiceFactory.selectBackend())
-    nonisolated static let requestedDefaultsKey = "launchAtLoginRequested"
-
-    @Published private(set) var enabled = false
-    @Published private(set) var requiresApproval = false
-    @Published private(set) var errorMessage: String?
-
+// Process.waitUntilExit() can pump its caller's run loop. Never run launchctl
+// inside SwiftUI layout or the one-time initializer of LoginItemManager.shared.
+private actor LoginItemWorker {
     private let makeService: @Sendable () -> LoginItemServicing
-    private let defaults: UserDefaults
-    private var pendingStatusRead: UUID?
+    private lazy var service = makeService()
 
-    init(defaults: UserDefaults, makeService: @escaping @Sendable () -> LoginItemServicing) {
+    init(makeService: @escaping @Sendable () -> LoginItemServicing) {
         self.makeService = makeService
-        self.defaults = defaults
-        repairRegistrationIfNeeded()
     }
 
-    // Reading a LaunchAgent's status can wait for launchctl. Keep this passive
-    // settings check off the UI thread and discard it if the user changes the setting.
+    func status() -> SMAppService.Status { service.status }
+
+    func setEnabled(_ shouldEnable: Bool) -> (status: SMAppService.Status, error: Error?) {
+        do {
+            switch (shouldEnable, service.status) {
+            case (true, .notRegistered):
+                try service.register()
+            case (true, .notFound):
+                throw LoginItemManagerError.applicationNotFound
+            case (false, .enabled), (false, .requiresApproval):
+                try service.unregister()
+            default:
+                break
+            }
+            return (service.status, nil)
+        } catch {
+            return (service.status, error)
+        }
+    }
+}
+
+@MainActor
+final class LoginItemManager: ObservableObject {
+    static let shared = LoginItemManager(defaults: .standard) { LoginItemServiceFactory.make() }
+    nonisolated static let requestedDefaultsKey = "launchAtLoginRequested"
+
+    @Published private(set) var enabled: Bool
+    @Published private(set) var requiresApproval = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var isChanging = false
+
+    private let worker: LoginItemWorker
+    private let defaults: UserDefaults
+    private var pendingStatusRead: UUID?
+    private var needsInitialCheck = true
+
+    init(defaults: UserDefaults, makeService: @escaping @Sendable () -> LoginItemServicing) {
+        self.worker = LoginItemWorker(makeService: makeService)
+        self.defaults = defaults
+        self.enabled = defaults.bool(forKey: Self.requestedDefaultsKey)
+    }
+
+    // Only the visible settings page requests a read. An explicit toggle wins
+    // over an older result, including a pending first-time repair.
     func refreshInBackground() async {
-        guard pendingStatusRead == nil else { return }
+        guard !isChanging, pendingStatusRead == nil else { return }
         let ticket = UUID()
         pendingStatusRead = ticket
-        let status = await Task.detached(priority: .utility) { [makeService] in
-            makeService().status
-        }.value
+        let status = await worker.status()
         guard pendingStatusRead == ticket else { return }
+        pendingStatusRead = nil
+        if needsInitialCheck {
+            needsInitialCheck = false
+            if status == .notRegistered && defaults.bool(forKey: Self.requestedDefaultsKey) {
+                await setEnabled(true)
+                return
+            }
+        }
         apply(status)
     }
 
     private func apply(_ status: SMAppService.Status) {
-        pendingStatusRead = nil
         let isEnabled = status == .enabled || status == .requiresApproval
         if enabled != isEnabled { enabled = isEnabled }
         let needsApproval = status == .requiresApproval
@@ -213,45 +252,19 @@ final class LoginItemManager: ObservableObject {
         }
     }
 
-    func setEnabled(_ shouldEnable: Bool) {
-        let service = makeService()
+    func setEnabled(_ shouldEnable: Bool) async {
+        guard !isChanging else { return }
+        isChanging = true
+        pendingStatusRead = nil
+        needsInitialCheck = false
         errorMessage = nil
         defaults.set(shouldEnable, forKey: Self.requestedDefaultsKey)
-        do {
-            switch (shouldEnable, service.status) {
-            case (true, .notRegistered):
-                try service.register()
-            case (true, .notFound):
-                throw LoginItemManagerError.applicationNotFound
-            case (false, .enabled), (false, .requiresApproval):
-                try service.unregister()
-            default:
-                break
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        apply(service.status)
+        enabled = shouldEnable
+        let result = await worker.setEnabled(shouldEnable)
+        errorMessage = result.error?.localizedDescription
+        apply(result.status)
+        isChanging = false
         scheduleRefresh()
-    }
-
-    @discardableResult
-    func repairRegistrationIfNeeded() -> Bool {
-        let service = makeService()
-        let status = service.status
-        guard defaults.bool(forKey: Self.requestedDefaultsKey), status == .notRegistered else {
-            apply(status)
-            return false
-        }
-        do {
-            try service.register()
-            errorMessage = nil
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        apply(service.status)
-        scheduleRefresh()
-        return enabled
     }
 
     func openSystemSettings() {
@@ -275,8 +288,7 @@ enum LoginItemCommandLine {
 
     static func runIfRequested(arguments: [String] = CommandLine.arguments) -> Bool {
         guard let command = commands.first(where: arguments.contains) else { return false }
-        let makeService = LoginItemServiceFactory.selectBackend()
-        let service = makeService()
+        let service = LoginItemServiceFactory.make()
         let defaults = UserDefaults.standard
         let outputPath = argumentValue(after: "--login-item-output", in: arguments)
 

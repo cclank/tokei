@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import date
 from unittest import mock
 
 try:
@@ -116,6 +117,63 @@ class WrappedYearPeriodTests(unittest.TestCase):
             payload = USAGE.build_dashboard("2026")
         compute.assert_called_once_with(local_only=True)
         self.assertEqual(payload["wrapped"]["total_tokens"], 0)
+
+    def test_story_context_reports_tool_months_and_last_year_like_for_like(self):
+        ledger = {
+            "claude": {"2025-02-28": {"in": 40}, "2025-03-01": {"in": 60}, "2025-12-31": {"in": 900},
+                       "2026-01-05": {"in": 10}, "2026-03-02": {"in": 5}},
+            "hermes": {"2026-03-09": {"in": 30}, "2026-12-31": {"in": 7}, "2024-06-01": {"in": 1}},
+        }
+        with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": ledger}), \
+             mock.patch.object(USAGE, "_load_dashboard_cache", return_value={}):
+            payload = USAGE.build_dashboard("2026")
+            # 29 February 2028 is compared with 28 February 2027, never with 1 March.
+            leap = USAGE._wrapped_story_context(2028, {}, today=date(2028, 2, 29))
+            dated = USAGE._wrapped_story_context(2026, {}, today=date(2026, 2, 28))
+        self.assertEqual(payload["tool_months"], {"claude": [10, 0, 5] + [0] * 9,
+                                                  "hermes": [0, 0, 30] + [0] * 8 + [7]})
+        self.assertEqual(sum(map(sum, payload["tool_months"].values())), payload["wrapped"]["total_tokens"])
+        self.assertEqual(payload["wrapped_years"], [2026, 2025, 2024])
+        previous = payload["story"]["previous_year"]
+        self.assertEqual((previous["year"], previous["tokens"], previous["active_days"], previous["first_day"]),
+                         (2025, 1000, 3, "2025-02-28"))
+        self.assertEqual(leap["previous_year"]["through"], "2027-02-28")
+        self.assertEqual(dated["today"], "2026-02-28")
+        self.assertEqual((dated["previous_year"]["tokens_to_date"], dated["previous_year"]["active_days_to_date"]),
+                         (40, 1))
+
+    def test_missing_history_is_reported_as_missing_not_as_zero_growth(self):
+        with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": {"pi": {"2026-05-01": {"in": 9}}}}), \
+             mock.patch.object(USAGE, "_load_dashboard_cache", return_value={}):
+            payload = USAGE.build_dashboard("2026")
+            relative = USAGE.build_dashboard("30d")
+        previous = payload["story"]["previous_year"]
+        self.assertEqual((previous["tokens"], previous["active_days"], previous["first_day"]), (0, 0, ""))
+        # Relative periods carry the year list for the dashboard entry, but no story context.
+        self.assertEqual(relative["wrapped_years"], [2026])
+        self.assertNotIn("story", relative)
+        self.assertNotIn("tool_months", relative)
+
+    def test_year_picker_uses_positive_live_and_retained_days_outside_the_period(self):
+        cache = {
+            "codex": {"s": {"days": {"2022-11-12": {"in": 3, "out": 2}}}},
+            "claude": {"s": {"days": {"2023-03-01": {"in": 10}, "2026-10-01": {"in": 20}}}},
+            "hermes": {"s": {"days": {"2020-05-01": {"in": 0}}}},
+        }
+        ledger = {"tools": {"pi": {"2018-01-01": {"cost": 1}, "2025-05-01": {"out": 42}}}}
+        with mock.patch.object(USAGE, "_load_dashboard_cache", return_value=cache), \
+             mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+            for period in ["2026", "2022", "all", "30d"]:
+                with self.subTest(period=period):
+                    payload = USAGE.build_dashboard(period)
+                    self.assertEqual(payload["wrapped_years"], [2026, 2025, 2023, 2022])
+                    if period == "2026":
+                        self.assertEqual(payload["wrapped"]["total_tokens"], 20)
+                        self.assertEqual(payload["story"]["previous_year"]["tokens"], 42)
+
+    def test_subcent_annual_charge_is_available_to_usd_formatter(self):
+        payload = self.dashboard({}, {"claude": {"2026-03-09": {"in": 5, "cost": 0.001}}})
+        self.assertEqual(payload["wrapped"]["total_cost"], 0.001)
 
     def test_fixed_year_cny_amounts_and_empty_days(self):
         days = {key: {"in": amount, "cost_cny": amount,

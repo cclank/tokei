@@ -5216,7 +5216,7 @@ def _codex_migrate_mixed_ledger(main_sources, reserve_sources):
         _ledger_mark_dirty()
 
 
-def _codex_accounted_day_pools(cache, cutoff=None):
+def _codex_accounted_day_pools(cache, cutoff=None, *, _years=None):
     """Split each cached session day once and reconcile each pool with its own retained ledger."""
     main, reserve = {}, {}
     for entry in cache.get("codex", {}).values():
@@ -5224,6 +5224,7 @@ def _codex_accounted_day_pools(cache, cutoff=None):
             continue
         for dk, day in (entry.get("days") or {}).items():
             if cutoff and dk < cutoff:
+                _note_usage_year(_years, dk, day, "codex")
                 continue
             main_day, reserve_day = _codex_split_day(day)
             for live, selected in ((main, main_day), (reserve, reserve_day)):
@@ -21879,7 +21880,21 @@ def _cny_breakdown(cache, cutoff=None):
     return daily, models, daily_tools
 
 
-def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None):
+def _note_usage_year(years, day_key, day, tool=None):
+    """Index live and retained history while scanning it, without another ledger traversal."""
+    if years is None or not isinstance(day_key, str) or len(day_key) != 10:
+        return
+    prefix = day_key[:4]
+    if prefix in years or not isinstance(day, dict) or _ledger_token_sum(day, tool) <= 0:
+        return
+    try:
+        date.fromisoformat(day_key)
+    except ValueError:
+        return
+    years.add(prefix)
+
+
+def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None, _years=None):
     """按天+按模型的成本 JSON 数据,从扫描缓存聚合。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -21888,6 +21903,14 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     days = {}
     models = {}
     live_tool_tokens = {}   # {day: {ledger工具名: 实时token}},供账本逐工具高水位合并
+
+    def outside_period(dk, row, tool=None):
+        if cutoff and dk < cutoff:
+            # These dates are absent from the returned daily rows but still
+            # belong in the year picker. Never reaggregate their models.
+            _note_usage_year(_years, dk, row, tool)
+            return True
+        return False
 
     def _add_day_tokens(d, dk, tool, amount):
         d["tokens"] += amount
@@ -21920,7 +21943,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for fp, entry in cache.get("claude", {}).items():
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["claude"] += day.get("cost", 0)
@@ -21938,7 +21961,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     main_days, reserve_days = _codex_days if _codex_days is not None else _codex_accounted_day_pools(cache, cutoff)
     for dk, day in main_days.items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["codex"] += day.get("cost", 0)
@@ -21957,7 +21980,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                 model[key] += mv.get(key, 0)
 
     for dk, day in reserve_days.items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["codex_reserve"] += day.get("cost", 0)
@@ -21977,7 +22000,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                 model[key] += mv.get(key, 0)
 
     for dk, day in cache.get(_GEMINI_DAYS_CACHE_KEY, {}).items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["gemini"] += day.get("cost", 0)
@@ -21998,7 +22021,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["prime_agent"] += day.get("cost", 0)
@@ -22016,7 +22039,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                     model[key] += usage.get(key, 0)
 
     for dk, day in cache.get(_GROK_DAYS_CACHE_KEY, {}).items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day):
             continue
         d = days.setdefault(dk, _empty())
         d["grok"] += day.get("cost", 0)
@@ -22035,7 +22058,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for fp, entry in cache.get("pi", {}).items():
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["pi"] += day.get("cost", 0)
@@ -22051,7 +22074,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                     m[key] += mv.get(key, 0)
 
     for dk, day_data in _iter_cached_token_days(cache.get("opencode", {})):
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day_data):
             continue
         d = days.setdefault(dk, _empty())
         d["opencode"] += day_data.get("cost", 0)
@@ -22067,7 +22090,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                              ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
         for dk, day_data in _iter_cached_token_days(cache.get(tool_key, {})):
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day_data):
                 continue
             d = days.setdefault(dk, _empty())
             d[tool_key] += day_data.get("cost", 0)
@@ -22087,7 +22110,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
             ("codebuddy", "cb", "CodeBuddy")):
         for _, _, record in _iter_workbuddy_records(cache.get(tool_key, {})):
             dk = record.get("date")
-            if not dk or (cutoff and dk < cutoff):
+            if not dk or outside_period(dk, record):
                 continue
             d = days.setdefault(dk, _empty())
             d[tool_key] += record.get("cost", 0)
@@ -22109,7 +22132,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for _, _, record in _iter_deepseek_harness_records(cache.get("deepseek_harness", {})):
         dk = record.get("date")
-        if not dk or (cutoff and dk < cutoff):
+        if not dk or outside_period(dk, record):
             continue
         d = days.setdefault(dk, _empty())
         d["deepseek_harness"] += record.get("cost", 0)
@@ -22130,7 +22153,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         dk = entry.get("date")
         if not dk:
             continue
-        if cutoff and dk < cutoff:
+        if outside_period(dk, entry):
             continue
         d = days.setdefault(dk, _empty())
         d["qwencode"] += entry.get("cost", 0)
@@ -22148,7 +22171,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             _add_day_tokens(d, dk, "kimicode", token_total(day))
@@ -22164,7 +22187,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day, "musecode"):
                 continue
             d = days.setdefault(dk, _empty())
             d["musecode"] += day.get("cost", 0)
@@ -22182,7 +22205,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["cmdcode"] += day.get("cost", 0)
@@ -22198,7 +22221,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for fp, entry in cache.get("hermes", {}).items():
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             d["hermes"] += day.get("cost", 0)
@@ -22213,7 +22236,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
                     model[key] += mv.get(key, 0)
 
     for dk, day in cache.get("openclaw", {}).get("_selected_days", {}).items():
-        if cutoff and dk < cutoff:
+        if outside_period(dk, day, "openclaw"):
             continue
         d = days.setdefault(dk, _empty())
         d["openclaw"] += day.get("cost", 0)
@@ -22230,7 +22253,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     for fp, entry in cache.get("qoder", {}).items():
         model_name = entry.get("model") or "QoderWork"
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             input_tokens = day.get("in", 0)
@@ -22246,7 +22269,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     for fp, entry in cache.get("qoder_ide", {}).items():
         model_name = entry.get("model") or "Qoder"
         for dk, day in entry.get("days", {}).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             input_total = day.get("in", 0)
@@ -22261,7 +22284,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
 
     for qcli_tool, (_root, _env, qcli_label) in _QODERCLI_DIRS.items():
         for dk, day in _qodercli_usage_days(cache.get(qcli_tool, {})).items():
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day):
                 continue
             d = days.setdefault(dk, _empty())
             _add_day_tokens(d, dk, qcli_tool, token_total(day))
@@ -22289,7 +22312,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         for dk, day in tool_days.items():
             if not isinstance(day, dict):
                 continue
-            if cutoff and dk < cutoff:
+            if outside_period(dk, day, tool):
                 continue
             ledger_tok = _ledger_token_sum(day, tool)
             if tool == "copilot" and isinstance(cutoff, _DayWindow):
@@ -22465,16 +22488,18 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     result = {"daily": daily, "models": model_list, "provider_models": provider_model_list}
     if isinstance(cutoff, _DayWindow):
         # The ledger can retain tool totals after individual model rows disappear.
-        totals = {}
-        for per_tool in live_tool_tokens.values():
+        tool_months = {}
+        for day_key, per_tool in live_tool_tokens.items():
+            month = int(day_key[5:7]) - 1
             for tool, tokens in per_tool.items():
                 if tokens > 0:
-                    totals[tool] = totals.get(tool, 0) + tokens
-        result["tool_tokens"] = totals
+                    tool_months.setdefault(tool, [0] * 12)[month] += tokens
+        result["tool_months"] = tool_months
+        result["tool_tokens"] = {tool: sum(months) for tool, months in tool_months.items()}
         # Keep sub-cent charges until the end of the year. Summing rounded
         # daily amounts can lose a small user's entire annual estimate.
-        result["year_cost"] = round(sum(sum(day[key] for key in _LEDGER_COST_COLUMNS)
-                                        for day in days.values()), 2)
+        amount = math.fsum(day[key] for day in days.values() for key in _LEDGER_COST_COLUMNS)
+        result["year_cost"] = amount if 0 < amount < 0.005 else round(amount, 2)
     return result
 
 
@@ -23050,7 +23075,7 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
 
     return {
         "total_tokens": total_tokens,
-        "total_cost": round(total_cost, 2),
+        "total_cost": total_cost if isinstance(cutoff, _DayWindow) else round(total_cost, 2),
         "cost_cny": sum(_cny_breakdown(cache, cutoff)[0].values()),
         "active_days": len(active),
         "streak_max": streak_max,
@@ -24147,11 +24172,51 @@ def quota_detail():
 def build_dashboard(period="all"):
     cutoff = _period_cutoff(period)
     cache = _load_dashboard_cache(local_only=isinstance(cutoff, _DayWindow))
-    codex_days = _codex_accounted_day_pools(cache, cutoff)
-    result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days)
+    years = set()
+    codex_days = _codex_accounted_day_pools(cache, cutoff, _years=years)
+    result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days, _years=years)
     result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days,
                                       _year_usage=result)
+    for row in result["daily"]:
+        if row["tokens"] > 0:
+            years.add(row["date"][:4])
+    result["wrapped_years"] = sorted((int(y) for y in years), reverse=True)
+    if isinstance(cutoff, _DayWindow):
+        result["story"] = _wrapped_story_context(int(period), cache)
     return result
+
+
+def _wrapped_story_context(year, cache, today=None):
+    """What the year-end story needs beyond the selected year's own rows.
+
+    `previous_year` holds last year's totals twice: for the whole year, and through the same
+    local month and day as today, so a year in progress is compared with the same stretch of
+    last year. Nothing here is a growth figure; the app decides whether a comparison is fair.
+    """
+    today = today or date.today()
+    if not 2 <= year <= 9999:
+        return {"today": today.isoformat()}
+    rows = [(row["date"], row["tokens"])
+            for row in build_daily_costs(f"{year - 1:04d}", refresh=False, _cache=cache)["daily"]
+            if row["tokens"] > 0]
+    try:
+        through = today.replace(year=year - 1)
+    except ValueError:  # 29 February has no counterpart in a common year.
+        through = today.replace(year=year - 1, day=28)
+    cutoff = through.isoformat()
+    to_date = [tokens for day, tokens in rows if day <= cutoff]
+    return {
+        "today": today.isoformat(),
+        "previous_year": {
+            "year": year - 1,
+            "tokens": sum(tokens for _, tokens in rows),
+            "active_days": len(rows),
+            "tokens_to_date": sum(to_date),
+            "active_days_to_date": len(to_date),
+            "through": cutoff,
+            "first_day": rows[0][0] if rows else "",
+        },
+    }
 
 
 def dashboard():

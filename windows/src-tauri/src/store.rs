@@ -219,7 +219,7 @@ pub(crate) struct CollectorCredentials {
 
 /// Read credentials for the current collector invocation.
 pub(crate) fn collector_credentials(args: &[String]) -> CollectorCredentials {
-    if args.iter().any(|arg| arg == "--local-only") {
+    if args.iter().any(|arg| arg == "--local-only") || crate::collector::is_wrapped_year(args) {
         return CollectorCredentials::default();
     }
     let go_live_json = opencode_go_live_json(args);

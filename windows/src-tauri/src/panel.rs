@@ -291,6 +291,7 @@ fn show_ready_quick(app: &AppHandle) {
 
 pub fn hide(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = app.emit_to(LABEL, "tokei://panel-hidden", ());
         let _ = window.hide();
     }
 }

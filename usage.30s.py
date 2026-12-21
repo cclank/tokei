@@ -23779,7 +23779,16 @@ def _record_quota_anchor(anchors, tool, reset, used, now, confirmed_reset=False,
         (latest_previous and
          latest_previous.get("max_used", 0) >= _QUOTA_CYCLE_MIN_USED_PCT)
     )
-    for row in rows:
+    candidates = sorted(rows, key=lambda r: abs(r["reset"] - reset)) if tool == "codex" else rows
+    for row in candidates:
+        # Distinguish a fresh full week from countdown jitter, even after a short draw.
+        if (tool == "codex" and window == "week" and used == 0
+                and 2 < reset - row["reset"] <= _QUOTA_ANCHOR_JITTER
+                and row.get("max_used", 0) >= _QUOTA_CYCLE_MIN_USED_PCT
+                and row.get("last_seen", 0) < now
+                and abs(now + _QUOTA_WEEK_HOURS * 3600 - reset) <= _QUOTA_ANCHOR_JITTER):
+            confirmed_reset = True
+            continue
         if (row.get("window", "week") == window and
                 abs(int(row.get("reset", 0)) - reset) <= _QUOTA_ANCHOR_JITTER):
             changed = (
@@ -23941,7 +23950,15 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
                     or type(remaining) not in (int, float) or not math.isfinite(remaining)
                     or not 0 <= remaining <= 100):
                 continue
-            samples.append((timestamp, 100 - remaining))
+            deadline = 0
+            if tool == "codex":
+                read_at = point.get("codexReadingAt")
+                if type(read_at) in (int, float) and math.isfinite(read_at) and read_at > 0:
+                    timestamp = read_at
+                deadline = point.get("codexWeekResetAt") or 0
+                if type(deadline) not in (int, float) or not math.isfinite(deadline):
+                    continue
+            samples.append((timestamp, 100 - remaining, deadline))
         if not samples:
             continue
         samples.sort()
@@ -23951,9 +23968,8 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
                 continue
             reset = start + span
             # peer 提供边界可避免跨周期归错；只补本机已有的锚点，不把 peer 的账回写。
-            own = next((row for row in anchors.get(tool, [])
-                        if abs(int(row["reset"]) - reset) <= _QUOTA_ANCHOR_JITTER), None)
-            if own is None:
+            own = min(anchors[tool], key=lambda r: abs(r["reset"] - reset))
+            if abs(own["reset"] - reset) > _QUOTA_ANCHOR_JITTER:
                 continue
             # A calculated start can precede the first reading of a re-anchored window.
             # Untagged minute samples before the first observation may belong to the old reset.
@@ -23965,10 +23981,16 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
             hi = bisect_left(samples, (min(end, now + 1),), lo)
             if lo == hi:
                 continue
-            peak = max(used for _timestamp, used in samples[lo:hi])
+            matched = [(ts, used) for ts, used, deadline in samples[lo:hi]
+                       if not deadline or (abs(deadline - reset) <= _QUOTA_ANCHOR_JITTER
+                           and not any(abs(r["reset"] - deadline) < abs(reset - deadline)
+                                       for r in boundaries[tool]))]
+            if not matched:
+                continue
+            peak = max(used for _, used in matched)
             if peak > own.get("max_used", 0):
                 own["max_used"] = peak
-                own["last_seen"] = max(own.get("last_seen", 0), samples[hi - 1][0])
+                own["last_seen"] = max(own.get("last_seen", 0), matched[-1][0])
                 dirty = True
     return dirty
 

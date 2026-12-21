@@ -249,6 +249,8 @@ final class Store: ObservableObject {
                 ? nil : claudeQuotaSource.claude.qf.map { 100 - $0 },
             codexWeekRemaining: usage.codex.pw_stale == true
                 ? nil : usage.codex.pw.map { 100 - $0 },
+            codexReadingAt: usage.codex.q_updated,
+            codexWeekResetAt: usage.codex.rw,
             claudeModelTotals: claudeModels,
             codexModelTotals: codexModels,
             antigravityRemaining: usage.antigravity.antigravityHistory()

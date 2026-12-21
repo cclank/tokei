@@ -39,11 +39,15 @@ struct QuotaHistoryStoreCheck {
                 claudeWeekRemaining: 60.5,
                 claudeFableWeekRemaining: 16.5,
                 codexWeekRemaining: 48.5,
+                codexReadingAt: 1800000025,
+                codexWeekResetAt: 1800600000,
                 claudeModelTotals: ["claude-opus": 130],
                 codexModelTotals: ["gpt-5": 225]
             ),
             at: base.addingTimeInterval(30)
         )
+        try expect(store.points[0].codexReadingAt == 1800000025 && store.points[0].codexWeekResetAt == 1800600000,
+                   "the timestamp and deadline follow the same-minute weekly reading")
         try expect(originalSnapshot !== store.snapshot, "a same-minute edit must replace cached chart inputs")
         try expect(store.snapshot.projection(since: base, tool: .codex, window: nil).latestValues["周"] == 48.5,
                    "the updated projection must show the corrected reading")

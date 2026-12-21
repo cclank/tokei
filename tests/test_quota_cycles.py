@@ -434,6 +434,20 @@ usage._record_local_quota_readings({'codex': {'pw': 100, 'rw': int(sys.argv[3])}
 
 
 class HistoryQuotaPeakTests(unittest.TestCase):
+    def test_replay_cannot_raise_a_new_week_after_a_fast_refill(self):
+        start = 5 * WEEK
+        reset = start + WEEK
+        anchors = {}
+        for offset, used, deadline in [(0, 4, reset), (90, 0, reset + 90), (120, 3, reset + 90)]:
+            USAGE._record_quota_anchor(anchors, "codex", deadline, used, start + offset)
+        points = [{"timestamp": start + 150, "codexWeekRemaining": 0, "codexWeekResetAt": reset},
+                  {"timestamp": start + 160, "codexWeekRemaining": 91,
+                   "codexReadingAt": start + 20, "codexWeekResetAt": reset},
+                  {"timestamp": start + 170, "codexWeekRemaining": 95, "codexWeekResetAt": reset + 90}]
+        with mock.patch.object(USAGE, "_load_quota_history_points", return_value=points):
+            USAGE._reconcile_quota_anchor_peaks(anchors, anchors, start + 200)
+        self.assertEqual([row["max_used"] for row in anchors["codex"]], [9, 5])
+
     def test_existing_minute_history_repairs_the_completed_cycle_and_survives_pruning(self):
         old_reset, new_reset = 6 * WEEK, 6 * WEEK + 2 * 86400
         boundary = new_reset - WEEK

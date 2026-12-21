@@ -1,6 +1,8 @@
 import json
+import tempfile
 import unittest
 from datetime import date
+from pathlib import Path
 from unittest import mock
 
 try:
@@ -61,6 +63,65 @@ class WrappedYearPeriodTests(unittest.TestCase):
         with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": tools}), \
              mock.patch.object(USAGE, "_load_dashboard_cache", return_value=cache):
             return USAGE.build_dashboard("2026")
+
+    def test_cursor_account_is_in_the_receipt_once_including_dates_and_models(self):
+        model = "grok-4.7-xhigh-fast"
+        usage = {"tokens": 110, "in": 8, "out": 2, "cr": 90, "cw": 10, "cost": 0.124}
+        day = {**usage, "models": {model: usage}, "hours": [0, 110] + [0] * 22}
+        cache = {USAGE._CURSOR_PROVIDER_DAYS_CACHE_KEY: {
+            "2025-02-01": day, "2026-01-01": day, "2026-12-31": day, "2027-01-01": day},
+            USAGE._ZAI_PROVIDER_DAYS_CACHE_KEY: {"2026-01-01": day}}
+        tools = {"claude": {"2026-01-01": {"in": 30, "cost": 1.0}}}
+        result = self.dashboard(cache, tools)
+        self.assertEqual(result["wrapped_years"], [2027, 2026, 2025])
+        self.assertEqual(result["story"]["previous_year"]["tokens"], 110)
+        self.assertEqual(result["tool_tokens"], {"claude": 30, "cursor": 220})
+        self.assertEqual(result["tool_months"]["cursor"], [110] + [0] * 10 + [110])
+        self.assertEqual([r["tokens"] for r in result["daily"]], [140, 110])
+        self.assertEqual([r["total"] for r in result["daily"]], [1.12, 0.12])
+        self.assertEqual([r["tool"] for r in result["provider_models"]], ["zai"])
+        self.assertEqual(len(result["models"]), 1)
+        row = result["models"][0]
+        self.assertEqual((row["tool"], row["tokens"], row["cr"], row["cw"]), ("cursor", 220, 180, 20))
+        wrapped = result["wrapped"]
+        self.assertEqual(wrapped["top_model"], {"name": "Grok 4.7 Xhigh Fast (Cursor)", "tokens": 220})
+        self.assertEqual(wrapped["total_tokens"], 250)
+        self.assertEqual(wrapped["total_cost"], 1.25)
+        self.assertEqual(wrapped["active_days"], 2)
+        self.assertEqual(wrapped["hours"], [0, 220] + [0] * 22)
+        self.assertEqual(sum(wrapped["weekday"]), 250)
+        self.assertEqual(wrapped["project_count"], 0)
+        self.assertEqual(result, self.dashboard(cache, tools))
+        with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": tools}), \
+                mock.patch.object(USAGE, "_load_dashboard_cache", return_value=cache):
+            self.assertEqual(USAGE.build_dashboard("all")["wrapped_years"], [2027, 2026, 2025])
+            self.assertEqual(USAGE.build_wrapped("2026", refresh=False, _cache=cache), wrapped)
+
+    def test_same_cursor_account_on_two_devices_never_enters_additive_snapshots(self):
+        day = date.today().isoformat()
+        year = day[:4]
+        account = {day: {"tokens": 700, "in": 700, "cost": 3, "hours": [700] + [0] * 23,
+                         "models": {"grok-4.7": {"tokens": 700, "in": 700, "cost": 3}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            for device, local in (("mac", 10), ("laptop", 20)):
+                cache = {USAGE._CURSOR_PROVIDER_DAYS_CACHE_KEY: account,
+                         "claude": {"a": {"days": {day: {"in": local, "out": 0}}}}}
+                config = {"sync_dir": directory, "device_id": device}
+                with mock.patch.object(USAGE, "_load_tokei_config", return_value=config), \
+                        mock.patch.object(USAGE, "_read_scan_view", return_value=cache), \
+                        mock.patch.object(USAGE, "_load_ledger", return_value={"tools": {}}):
+                    receipt = USAGE.build_dashboard(year)
+                    self.assertEqual(receipt["wrapped"]["total_tokens"], local + 700)
+                    self.assertTrue(USAGE._write_configured_sync_snapshot({"cursor": {"usage": account}}))
+                snapshot = json.loads(Path(directory, device + ".json").read_text())
+                self.assertNotIn("cursor", snapshot)
+                dashboard = snapshot["_dashboard"]
+                self.assertEqual(dashboard["daily"][0]["tokens"], local)
+                for period, recap in dashboard["wrapped"].items():
+                    self.assertEqual(recap["total_tokens"], local, period)
+                    self.assertEqual(recap["total_cost"], 0, period)
+                    self.assertEqual(sum(recap["hours"]), 0, period)
+                self.assertNotIn("Grok 4.7", json.dumps(snapshot))
 
     def test_projects_rank_the_same_sources_as_project_trail(self):
         day = "2026-07-21"

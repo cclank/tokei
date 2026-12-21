@@ -388,7 +388,8 @@ struct WrappedStoryView: View {
             }
             .buttonStyle(.plain)
             yearSelector
-            Text(L("本机")).font(.system(size: 11)).foregroundStyle(Theme.tTertiary).lineLimit(1)
+            Text(model.data?.includesCursor == true ? L("本机") + " + Cursor" : L("本机"))
+                .font(.system(size: 11)).foregroundStyle(Theme.tTertiary).lineLimit(1).minimumScaleFactor(0.8)
             Spacer(minLength: 4)
             if model.phase == .ready {
                 iconButton("slider.horizontal.3", L("自定义总结")) { open(.summary) }

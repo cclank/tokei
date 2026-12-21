@@ -368,6 +368,7 @@ extension WrappedStoryData {
                 }
             }
             page.extra.insert(Row(name: L("工具"), value: "\(toolCount)"), at: 0)
+            if includesCursor { page.caveats.append(L("Cursor 按账号统计，跨设备只计一次")) }
             if let partial = coverage(toolTokens) { page.caveats.append(partial) }
 
         case .models:

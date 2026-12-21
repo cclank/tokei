@@ -464,6 +464,7 @@ struct WrappedStoryData {
     let costliestModel: (name: String, cost: Double)?
     let hasNonUSDCost: Bool
     let includesCopilot: Bool
+    let includesCursor: Bool
     let modelTokens: Int
     let splitTokens: Int
     let toolTokens: Int
@@ -519,6 +520,7 @@ struct WrappedStoryData {
             }
         }
         includesCopilot = byTool[Self.toolName("copilot")] != nil
+        includesCursor = byTool[Self.toolName("cursor")] != nil
         toolTokens = byTool.values.reduce(0, +)
         let toolTotal = max(toolTokens, payload.wrapped.total_tokens)
         let ranked = byTool.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
@@ -900,7 +902,7 @@ struct WrappedStoryData {
         "Codex", "Codex Reserve", "Command Code", "Gemini", "Grok Build", "Hermes", "Kimi Code", "Muse Code",
         "OpenClaw", "OpenCode", "Pi", "Prime Agent", "Qoder", "QoderWork", "Qwen Code", "Qoder CLI", "Qoder CN",
         "ZCode", "MiMoCode", "DevEco Code", "Devin", "MiniMax Code", "WorkBuddy", "WorkBuddy Intl.", "CodeBuddy",
-        "DeepSeek Harness", "GitHub Copilot",
+        "DeepSeek Harness", "GitHub Copilot", "Cursor",
     ]
 
     /// The model itself, without the tool it was used through, so that one model reached from
@@ -919,6 +921,7 @@ struct WrappedStoryData {
         case "claude": return "Claude Code"
         case "codex", "codex_reserve": return "Codex"
         case "gemini": return "Gemini"
+        case "cursor": return "Cursor"
         case "antigravity": return "Antigravity"
         case "grok": return "Grok Build"
         case "hermes": return "Hermes"

@@ -415,6 +415,16 @@ func L(_ key: String, _ args: Any...) -> String {
         // A model table may cover only the live fraction of the retained tool totals.
         let retained = story(top: ["tool_tokens": ["claude": 600, "hermes": 400]])
         precondition(retained.tools.map(\.name) == ["Claude Code", "Hermes"] && retained.toolTokens == 1000)
+        let cursor = story(models: [
+            ["name": "Grok 4.7 (Cursor)", "tool": "cursor", "in": 20, "out": 10, "cr": 670, "tokens": 700],
+            ["name": "Grok 4.7 (Grok Build)", "tool": "grok", "in": 300, "tokens": 300]
+        ], top: ["tool_tokens": ["cursor": 700, "grok": 300],
+                 "tool_months": ["cursor": [700] + Array(repeating: 0, count: 11)]])
+        precondition(cursor.includesCursor && !retained.includesCursor)
+        precondition(cursor.tools.map(\.name) == ["Cursor", "Grok Build"] && cursor.toolTokens == 1000)
+        precondition(cursor.toolMonths["Cursor"]?.first == 700)
+        precondition(cursor.models.map(\.name) == ["Grok 4.7"] && cursor.modelTokens == 1000)
+        precondition(cursor.page(for: .tools, options: hidden).caveats.contains("Cursor 按账号统计，跨设备只计一次"))
         let covered = story(["total_tokens": 2000])
         precondition(covered.page(for: .models, options: open).caveats.contains("明细覆盖 50% 的 token"))
         precondition(covered.page(for: .models, options: open).note == nil && covered.highlight(.topModel, options: open) == nil)

@@ -704,6 +704,7 @@
 "缓存写入" = "Écriture du cache";
 "按 API 价格估算" = "Aux tarifs de l'API";
 "≈ %@ 字，约 %@ 部《战争与和平》" = "≈ %@ mots = Guerre et Paix ×%@";
+"Cursor 按账号统计，跨设备只计一次" = "Le compte Cursor est compté une seule fois, tous appareils confondus.";
 "年度最常用工具" = "Outil n° 1";
 "高峰时段" = "Heure de pointe";
 "最忙的星期" = "Jour le plus chargé";

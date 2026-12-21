@@ -4671,19 +4671,58 @@ def _codex_peak_slot(limits):
     return None, None
 
 
+def _codex_peak_history(entry):
+    """Read both the old single peak and the new chronological high-water marks."""
+    raw = entry.get("week_peak_history", entry.get("week_peaks"))
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for key, rows in raw.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,11}", key):
+            continue
+        if not isinstance(rows, list) or not rows:
+            continue
+        if type(rows[0]) in (int, float):
+            rows = [rows]
+        reset = int(key)
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 2:
+                continue
+            ts, used = row
+            if (type(ts) is int and reset - 604800 <= ts < reset
+                    and type(used) in (int, float) and 0 < used <= 100):
+                result.setdefault(key, []).append([ts, used])
+    return result
+
+
 def _codex_record_week_peak(peaks, limits, timestamp):
-    # Keep the earliest high reading for each deadline, not the time of a later replay.
     _, slot = _codex_peak_slot(limits)
     if not slot or not slot["used_percent"]:
         return
     reset = int(slot["resets_at"])
-    if not reset - 7 * 86400 <= timestamp < reset:
+    if not reset - 604800 <= timestamp < reset:
         return
-    key = str(reset)
+    # A later replay can exceed the real peak after an early refill. Keep
+    # every record high until we know the actual end of this cycle.
+    rows = peaks.setdefault(str(reset), [])
     used = slot["used_percent"]
-    previous = peaks.get(key)
-    if not previous or used > previous[1] or (used == previous[1] and timestamp < previous[0]):
-        peaks[key] = [timestamp, used]
+    if rows and timestamp >= rows[-1][0] and used <= rows[-1][1]:
+        return
+    if not rows or timestamp > rows[-1][0]:
+        rows.append([timestamp, used])
+        return
+    # Out-of-order events: rebuild the increasing envelope in timestamp order.
+    ordered = sorted(rows + [[timestamp, used]], key=lambda pair: (pair[0], -pair[1]))
+    rows.clear()
+    for row in ordered:
+        if not rows or row[1] > rows[-1][1]:
+            rows.append(row)
+
+
+def _codex_log_peaks(cache):
+    return [(ts, used, int(key)) for entry in (cache.get("codex") or {}).values()
+            if isinstance(entry, dict) and entry.get("canonical")
+            for key, rows in _codex_peak_history(entry).items() for ts, used in rows]
 
 
 def _codex_quota_rows(path, entry, days):
@@ -6159,7 +6198,7 @@ def scan_codex(bounds, cache, local_only=False):
                 perf_trigger, perf_first = (list(entry.get("perf_state") or []) + [None, None])[:2]
                 parse_start = append_from
 
-            week_peaks = dict(entry.get("week_peaks", {})) if append_from is not None else {}
+            week_peaks = _codex_peak_history(entry) if append_from is not None else {}
             try:
                 for record_kind, record in _iter_codex_usage_records(
                         f, start_offset=parse_start, end_offset=complete_offset):
@@ -6369,7 +6408,7 @@ def scan_codex(bounds, cache, local_only=False):
                 "sig": sig, "days": entry.get("days", {}) if isinstance(entry, dict) else {},
                 "deduped_days": deduped_days,
                 "session_id": session_id, "forked_from_id": forked_from_id,
-                "week_peaks": week_peaks,
+                "week_peak_history": week_peaks,
                 "limits": file_limits, "limits_ts": file_limits_ts, "plan": file_plan,
                 "g_limits": file_g_limits, "g_ts": file_g_ts, "g_plan": file_g_plan,
                 "reserve_limits": file_r_limits, "reserve_limits_ts": file_r_ts,
@@ -23974,8 +24013,32 @@ def _reconcile_quota_anchor_peaks(anchors, boundaries, now):
     return dirty
 
 
+def _reconcile_codex_log_peaks(anchors, boundaries, now, log_peaks):
+    # Persist only local observations. Peer boundaries can shorten a cycle
+    # but must never turn into local anchors or receive another week's peak.
+    if not log_peaks or not anchors.get("codex"):
+        return False
+    local = {row["reset"]: row for row in anchors["codex"]}
+    dirty = False
+    for start, end, _, _, window in _quota_anchor_cycles(
+            boundaries, "codex", _QUOTA_CYCLE_HISTORY, now):
+        reset = start + _QUOTA_WEEK_HOURS * 3600
+        own = local.get(reset)
+        if window != "week" or own is None:
+            continue
+        for ts, value, deadline in log_peaks:
+            if (start <= ts < min(end, now + 1) and value > own.get("max_used", 0)
+                    and abs(deadline - reset) <= _QUOTA_ANCHOR_JITTER
+                    and not any(abs(row["reset"] - deadline) <= abs(reset - deadline)
+                                for row in boundaries["codex"] if row["reset"] != reset)):
+                own["max_used"] = value
+                own["last_seen"] = max(own.get("last_seen", 0), ts)
+                dirty = True
+    return dirty
+
+
 @_with_quota_anchor_lock
-def _quota_cycle_specs(payload, devices, peer_anchors, now):
+def _quota_cycle_specs(payload, devices, peer_anchors, now, log_peaks=()):
     """→ (能切出周期的工具, 一条锚点都没有的工具, 锚点表)，顺便把这次读到的锚点落盘。
 
     额度是账号级的:本机读不到就用同步过来的(Grok 只在 Air 上登录就属于这种),
@@ -23997,6 +24060,7 @@ def _quota_cycle_specs(payload, devices, peer_anchors, now):
     for incoming in peer_anchors:
         _merge_quota_anchors(boundaries, incoming)
     dirty |= _reconcile_quota_anchor_peaks(anchors, boundaries, now)
+    dirty |= _reconcile_codex_log_peaks(anchors, boundaries, now, log_peaks)
     if dirty:
         _save_quota_anchors(anchors)
     for incoming in peer_anchors:
@@ -24048,7 +24112,8 @@ def build_quota_detail():
     payload, cache = _quota_detail_inputs()
     now = int(datetime.now().timestamp())
     devices, peer_anchors = _quota_device_ledgers()
-    charted, missing, anchors = _quota_cycle_specs(payload, devices, peer_anchors, now)
+    log_peaks = _codex_log_peaks(cache)
+    charted, missing, anchors = _quota_cycle_specs(payload, devices, peer_anchors, now, log_peaks)
 
     planned = []
     boundary_days = {}
@@ -24062,9 +24127,6 @@ def build_quota_detail():
             if tool == "codex":
                 codex_spans.append((start, end))
 
-    log_peaks = [(ts, value, int(deadline)) for entry in (cache.get("codex") or {}).values()
-                 if entry.get("canonical")
-                 for deadline, (ts, value) in entry.get("week_peaks", {}).items()]
     events_by_tool = {}
     for tool, needed in boundary_days.items():
         if not needed or tool == "grok":
@@ -24085,12 +24147,6 @@ def build_quota_detail():
         if current:
             used = _quota_current_used(payload, devices, tool, end, window, now)
         elif tool == "codex" and window == "week":
-            reset = start + _QUOTA_WEEK_HOURS * 3600
-            for ts, value, deadline in log_peaks:
-                if (start <= ts < end and abs(deadline - reset) <= _QUOTA_ANCHOR_JITTER
-                        and not any(abs(row["reset"] - deadline) < abs(reset - deadline)
-                                    for row in anchors[tool])):
-                    used = max(used, value)
             # Join only after checking all device totals. A real short draw
             # remains visible even if usage rounded down to zero percent.
             if (used == 0 and tokens == 0 and cycles and cycles[-1]["tool"] == tool

@@ -1,7 +1,9 @@
 import Foundation
 
 /// The year-end story: Wrapped data for one calendar year, laid out as a run of receipt slips.
-/// This file holds the data and the wording only, so it can be checked without SwiftUI.
+/// This file holds the data, the insight rules and the wording only, so it can be checked
+/// without SwiftUI. Every string that can reach a picture or a caption is produced here, which
+/// is what lets the tests prove that hidden names and costs do not leak.
 enum WrappedStory {
     /// Set to "1" to offer the story outside December and January (for testing and screenshots).
     static let seasonOverrideKey = "TOKEI_WRAPPED_STORY"
@@ -25,6 +27,12 @@ enum WrappedStory {
     static func isClosed(year: Int, on date: Date = Date(), calendar: Calendar = Calendar(identifier: .gregorian)) -> Bool {
         (calendar.dateComponents([.year], from: date).year ?? year) > year
     }
+
+    /// Years offered by the year selector, newest first: every year with usage, and always the
+    /// year the story defaults to, so the current year can be opened before it has any data.
+    static func selectableYears(_ known: [Int], defaultYear: Int) -> [Int] {
+        Array(Set(known.filter { $0 > 2000 } + [defaultYear])).sorted(by: >)
+    }
 }
 
 /// One model row of the dashboard payload, reduced to what the story needs.
@@ -47,16 +55,80 @@ struct WrappedStoryModelRow: Decodable {
     }
 }
 
-/// `usage.30s.py --dashboard --period <year>`, read for the story.
+/// One day of the selected year. Only the date and the reconciled token total are read.
+struct WrappedStoryDay: Decodable, Equatable {
+    var date: String
+    var tokens: Int? = nil
+}
+
+/// Last year's totals: for the whole year, and through the same local month and day as today.
+struct WrappedStoryPreviousYear: Decodable, Equatable {
+    var year: Int
+    var tokens = 0
+    var active_days = 0
+    var tokens_to_date = 0
+    var active_days_to_date = 0
+    var through = ""
+    var first_day = ""
+
+    private enum CodingKeys: String, CodingKey {
+        case year, tokens, active_days, tokens_to_date, active_days_to_date, through, first_day
+    }
+
+    /// Only the year is required: a missing figure is an absent baseline, not a failed story.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        year = try values.decode(Int.self, forKey: .year)
+        tokens = try values.decodeIfPresent(Int.self, forKey: .tokens) ?? 0
+        active_days = try values.decodeIfPresent(Int.self, forKey: .active_days) ?? 0
+        tokens_to_date = try values.decodeIfPresent(Int.self, forKey: .tokens_to_date) ?? 0
+        active_days_to_date = try values.decodeIfPresent(Int.self, forKey: .active_days_to_date) ?? 0
+        through = try values.decodeIfPresent(String.self, forKey: .through) ?? ""
+        first_day = try values.decodeIfPresent(String.self, forKey: .first_day) ?? ""
+    }
+}
+
+struct WrappedStoryContext: Decodable {
+    var today: String? = nil
+    var previous_year: WrappedStoryPreviousYear? = nil
+}
+
+/// `usage.30s.py --dashboard --period <year>`, read for the story. Everything after `wrapped`
+/// is optional, so payloads saved by older versions still open; their newer insights are
+/// simply left out.
 struct WrappedStoryPayload: Decodable {
     var models: [WrappedStoryModelRow]
     var wrapped: WrappedData
     var tool_tokens: [String: Int]? = nil
+    var daily: [WrappedStoryDay]? = nil
+    var tool_months: [String: [Int]]? = nil
+    var story: WrappedStoryContext? = nil
+    var wrapped_years: [Int]? = nil
 }
 
 enum WrappedStorySlide: String, CaseIterable, Identifiable {
-    case cover, tokens, tools, models, rhythm, days, projects, achievements, summary
+    case cover, tokens, tools, models, rhythm, days, months, projects, achievements, summary
     var id: String { rawValue }
+}
+
+/// The two pictures a receipt can be saved as. Both are 1080 pixels wide at 3x.
+enum WrappedReceiptFormat: String, CaseIterable, Identifiable {
+    /// 9:16, 1080 x 1920.
+    case story
+    /// 4:5, 1080 x 1350.
+    case feed
+
+    var id: String { rawValue }
+    var width: Double { 360 }
+    var height: Double { self == .story ? 640 : 450 }
+}
+
+/// What the person has chosen to leave out of pictures and captions, and the picture's shape.
+/// Both privacy switches start on for every visit to the story.
+struct WrappedStoryOptions: Hashable {
+    var hideProjects = true
+    var hideCosts = true
+    var format: WrappedReceiptFormat = .story
 }
 
 /// Pausing the last slide and finishing the story are different states.
@@ -69,6 +141,13 @@ struct WrappedStoryPlayback {
         guard count > 0 else { return }
         let current = min(index, count - 1)
         index = min(max(current + step, 0), count - 1)
+        finished = false
+    }
+
+    /// Go straight to a slip, e.g. from a thumbnail or the "summary" shortcut.
+    mutating func jump(to target: Int, count: Int) {
+        guard count > 0 else { return }
+        index = min(max(target, 0), count - 1)
         finished = false
     }
 
@@ -88,6 +167,19 @@ struct WrappedStoryPlayback {
         }
         playing.toggle()
     }
+}
+
+/// Numbers every load of a year, so an answer that arrives late (the person has already picked
+/// another year) is recognised and dropped instead of replacing the newer selection.
+struct WrappedStoryRequests {
+    private(set) var latest = 0
+
+    mutating func begin() -> Int {
+        latest += 1
+        return latest
+    }
+
+    func isCurrent(_ request: Int) -> Bool { request == latest }
 }
 
 /// An export must never overwrite another image or mix private and redacted sets.
@@ -136,6 +228,149 @@ struct WrappedStoryShare: Identifiable, Equatable {
     var id: String { name }
 }
 
+/// How numbers, dates and names are spelled. The app supplies its own formatters; the checks
+/// use the plain defaults, so the rules can be tested without the app's language tables.
+struct WrappedStoryText {
+    var tokens: (Int) -> String = WrappedStoryText.plainTokens
+    /// "2026-07-21" as a short month and day.
+    var day: (String) -> String = { $0 }
+    /// 1...12 as a month name.
+    var month: (Int) -> String = { String($0) }
+    var model: (String) -> String = { $0 }
+    var badgeTitle: (String) -> String = { $0 }
+    var badgeDetail: (WrappedAchievement) -> String = { $0.desc }
+
+    static func plainTokens(_ value: Int) -> String {
+        let v = Double(value)
+        if v >= 1_000_000_000 { return String(format: "%.1fB", v / 1_000_000_000) }
+        if v >= 1_000_000 { return String(format: "%.1fM", v / 1_000_000) }
+        if v >= 1_000 { return String(format: "%.0fK", v / 1_000) }
+        return String(value)
+    }
+}
+
+// MARK: - Insight values
+
+/// The biggest day measured against a usual one.
+struct WrappedDayRatio: Equatable {
+    var date: String
+    var tokens: Int
+    /// Median tokens across the days that had any usage.
+    var usual: Int
+    var ratio: Double
+}
+
+struct WrappedBusiestMonth: Equatable {
+    /// 1...12.
+    var month: Int
+    var tokens: Int
+    /// Percent of the selected year's tokens.
+    var share: Double
+    /// True while that month is still running.
+    var toDate: Bool
+}
+
+enum WrappedToolEvolution: Equatable {
+    /// The leading tool changed between two adjacent months that both have reliable usage.
+    case switched(month: Int, from: String, to: String, changes: Int)
+    /// One tool led every month that has reliable usage.
+    case steady(tool: String, months: Int)
+}
+
+struct WrappedYearChange: Equatable {
+    var previousYear: Int
+    /// Percent change in tokens against the baseline, which is never zero.
+    var tokens: Double
+    var activeDays: Int
+    /// True when a year in progress is compared with the same stretch of last year.
+    var toDate: Bool
+    /// The last day of the baseline stretch, when `toDate`.
+    var through: String
+    /// True when last year's records start after January, so the baseline may be incomplete.
+    var partialBaseline: Bool
+    var baselineStart: String
+}
+
+/// An earned label for how the year's usage is shaped. See `WrappedStoryData.personality`.
+enum WrappedPersonality: String, CaseIterable {
+    case nightOwl, earlyBird, weekendWarrior, modelExplorer, toolLoyalist, marathoner, steady
+}
+
+/// A single fact that can be the summary's headline, one of its supporting stats, or a line of
+/// the caption.
+enum WrappedHighlight: String, CaseIterable, Codable, Identifiable {
+    case tokens, activeDays, personality, topTool, busiestMonth, dayRatio, cacheReuse, streak
+    case yearChange, topModel, projectFocus, output, peakHour, cost
+    var id: String { rawValue }
+}
+
+struct WrappedHighlightValue: Equatable, Identifiable {
+    var id: WrappedHighlight
+    var label: String
+    var value: String
+    /// A first-person sentence for captions and the cover.
+    var sentence: String
+}
+
+/// What the person picked for the final receipt. `badge` is an achievement title, or empty for
+/// no badge.
+struct WrappedSummarySelection: Codable, Hashable {
+    var headline: WrappedHighlight
+    var stats: [WrappedHighlight]
+    var badge: String
+}
+
+/// One receipt, as text. The view lays this out for either picture format; nothing else is
+/// drawn, so `allText` is everything a viewer of the picture can read.
+struct WrappedReceiptPage: Equatable {
+    struct Row: Equatable {
+        var name: String
+        var value: String
+        var bold = false
+        var circled = false
+        /// 0...1 for a bar under the row.
+        var bar: Double? = nil
+        /// Names of projects and models keep their own spelling.
+        var keepNameCase = false
+        var keepValueCase = false
+    }
+
+    struct Chart: Equatable {
+        /// 0...1 per bar.
+        var bars: [Double]
+        var marked: Int?
+        var ticks: [String]
+    }
+
+    var slide: WrappedStorySlide
+    var label: String
+    var hero: String
+    /// Point size of the hero in the 9:16 picture.
+    var heroSize: Double = 92
+    var heroKeepCase = false
+    /// Small text set beside the hero, e.g. "/ 13".
+    var heroSuffix: String? = nil
+    /// The printed sentence under the hero that says what the number is.
+    var caption: String? = nil
+    var rows: [Row] = []
+    var chart: Chart? = nil
+    /// The blue handwritten remark.
+    var note: String? = nil
+    /// Supporting rows under a second rule. The 4:5 picture drops these first.
+    var extra: [Row] = []
+    /// Small printed disclosures: partial coverage, estimates, the basis of a comparison.
+    var caveats: [String] = []
+    var stamp: String? = nil
+    var footer: String
+    /// A ring left by a cup, next to a coffee comparison.
+    var coffeeRing = false
+
+    var allText: [String] {
+        [label, hero, heroSuffix, caption, note, stamp, footer].compactMap { $0 }
+            + (rows + extra).flatMap { [$0.name, $0.value] } + caveats + (chart?.ticks ?? [])
+    }
+}
+
 struct WrappedStoryData {
     /// Categories the collector can award (token, cost, streak, single day, projects per day,
     /// focus, breadth, all hours, loop, night, morning, weekend, tenure).
@@ -143,6 +378,12 @@ struct WrappedStoryData {
     static let wordsPerToken = 0.6
     static let wordsInWarAndPeace = 587_287.0
     static let coffeePrice = 4.0
+    /// A "usual day" needs at least this many days with usage behind it.
+    static let minimumDaysForUsualDay = 14
+    /// A month counts towards tool evolution only if it holds at least this share of the year.
+    static let minimumMonthShare = 2.0
+    /// Badges about money. They are left out, and not counted, when costs are hidden.
+    static let costBadges: Set<String> = ["破千刀", "破万刀", "十万刀"] // l10n-ignore
 
     let year: Int
     let wrapped: WrappedData
@@ -151,17 +392,27 @@ struct WrappedStoryData {
     let toolCount: Int
     /// Every model by token share, largest first. Names are as the collector wrote them.
     let models: [WrappedStoryShare]
-    /// The model with the largest bill at API prices, which is not always the most used one.
-    /// Nil when no model has a recorded cost.
+    /// The model with the largest US dollar bill at API prices. Nil when no model has one.
     let costliestModel: (name: String, cost: Double)?
-    let costliestCNYModel: (name: String, cost: Double)?
     let includesCopilot: Bool
     let modelTokens: Int
     let splitTokens: Int
     let toolTokens: Int
+    /// Output tokens across the known breakdown, with reasoning counted once.
+    let outputTokens: Int
     /// Percent of tokens by kind: input, output (with reasoning), cache read, cache write.
     let split: (input: Double, output: Double, cacheRead: Double, cacheWrite: Double)?
     let isClosed: Bool
+    /// Days with usage, oldest first.
+    let days: [WrappedStoryDay]
+    /// Tokens per calendar month, January first. Empty when the payload has no daily rows.
+    let months: [Int]
+    /// Monthly tokens per tool, by display name.
+    let toolMonths: [String: [Int]]
+    let previousYear: WrappedStoryPreviousYear?
+    /// The collector's local date when the payload was built.
+    let today: String?
+    let knownYears: [Int]
 
     init(payload: WrappedStoryPayload, year: Int, isClosed: Bool, othersName: String) {
         self.year = year
@@ -169,7 +420,7 @@ struct WrappedStoryData {
         wrapped = payload.wrapped
 
         var byTool: [String: Int] = [:]
-        var byModel: [String: (tokens: Int, cost: Double, cny: Double)] = [:]
+        var byModel: [String: (tokens: Int, cost: Double)] = [:]
         var input = 0, output = 0, cacheRead = 0, cacheWrite = 0
         // Grok Bot rows are account-level figures that the Wrapped totals do not include.
         for row in payload.models where row.tool != "grok_bot" {
@@ -179,9 +430,10 @@ struct WrappedStoryData {
             guard tokens > 0 else { continue }
             byTool[Self.toolName(row.tool), default: 0] += tokens
             let model = row.name.map(Self.modelName) ?? Self.toolName(row.tool)
-            byModel[model, default: (0, 0, 0)].tokens += tokens
-            byModel[model, default: (0, 0, 0)].cost += max(0, row.cost ?? 0)
-            byModel[model, default: (0, 0, 0)].cny += max(0, row.cost_cny ?? 0)
+            byModel[model, default: (0, 0)].tokens += tokens
+            // Only US dollar amounts are ranked. A charge recorded in another currency has no
+            // dollar figure for the same usage, and is never converted or relabelled.
+            byModel[model, default: (0, 0)].cost += max(0, row.cost ?? 0)
             input += reads
             output += writes
             cacheRead += cached
@@ -219,16 +471,38 @@ struct WrappedStoryData {
         costliestModel = byModel.filter { $0.value.cost > 0 }
             .max { $0.value.cost != $1.value.cost ? $0.value.cost < $1.value.cost : $0.key > $1.key }
             .map { ($0.key, $0.value.cost) }
-        costliestCNYModel = byModel.filter { $0.value.cny > 0 }
-            .max { $0.value.cny != $1.value.cny ? $0.value.cny < $1.value.cny : $0.key > $1.key }
-            .map { ($0.key, $0.value.cny) }
 
+        outputTokens = output
         splitTokens = input + output + cacheRead + cacheWrite
         let splitTotal = splitTokens
         split = splitTotal > 0
             ? (Self.percent(input, of: splitTotal), Self.percent(output, of: splitTotal),
                Self.percent(cacheRead, of: splitTotal), Self.percent(cacheWrite, of: splitTotal))
             : nil
+
+        // Only days inside the selected local Gregorian year count, whatever the payload holds.
+        let prefix = String(format: "%04d-", year)
+        days = (payload.daily ?? [])
+            .filter { ($0.tokens ?? 0) > 0 && $0.date.count == 10 && $0.date.hasPrefix(prefix) }
+            .sorted { $0.date < $1.date }
+        var monthly = Array(repeating: 0, count: 12)
+        for day in days {
+            if let month = Int(day.date.dropFirst(5).prefix(2)), (1...12).contains(month) {
+                monthly[month - 1] += day.tokens ?? 0
+            }
+        }
+        months = days.isEmpty ? [] : monthly
+        var perTool: [String: [Int]] = [:]
+        for (key, values) in payload.tool_months ?? [:] where key != "grok_bot" && values.count == 12 {
+            let name = Self.toolName(key)
+            var merged = perTool[name] ?? Array(repeating: 0, count: 12)
+            for month in 0..<12 { merged[month] += max(0, values[month]) }
+            perTool[name] = merged
+        }
+        toolMonths = perTool
+        previousYear = payload.story?.previous_year
+        today = payload.story?.today
+        knownYears = payload.wrapped_years ?? []
     }
 
     // MARK: - Derived figures
@@ -273,9 +547,24 @@ struct WrappedStoryData {
         return total > 0 ? Self.percent(wrapped.weekday[5] + wrapped.weekday[6], of: total) : nil
     }
 
+    /// Share of tokens recorded from 22:00 to 04:59. It describes when tokens were used, which
+    /// with automated agents says nothing about when anyone was awake.
+    var lateShare: Double? {
+        guard wrapped.hours.count == 24 else { return nil }
+        let total = wrapped.hours.reduce(0, +)
+        let late = [22, 23, 0, 1, 2, 3, 4].reduce(0) { $0 + wrapped.hours[$1] }
+        return total > 0 ? Self.percent(late, of: total) : nil
+    }
+
+    /// Share of tokens recorded from 05:00 to 08:59.
+    var earlyShare: Double? {
+        guard wrapped.hours.count == 24 else { return nil }
+        let total = wrapped.hours.reduce(0, +)
+        return total > 0 ? Self.percent(wrapped.hours[5...8].reduce(0, +), of: total) : nil
+    }
+
     var words: Double { Double(wrapped.total_tokens) * Self.wordsPerToken }
     var copiesOfWarAndPeace: Int { Int((words / Self.wordsInWarAndPeace).rounded()) }
-    var coffees: Int { Int((wrapped.total_cost / Self.coffeePrice).rounded()) }
 
     /// How many projects get a row of their own: four, or all five when there are exactly five,
     /// so the last row never reads "1 others".
@@ -283,10 +572,15 @@ struct WrappedStoryData {
         min(wrapped.projects.count, projectCount == 5 ? 5 : 4)
     }
 
+    /// Tokens attributed to any project, including the long tail the payload does not list.
+    var projectTokens: Int {
+        max(wrapped.project_tokens ?? 0, wrapped.projects.reduce(0) { $0 + $1.tokens })
+    }
+
     /// Projects by token share: the top ones, then one row for everything else.
     func projectRows(othersName: (Int) -> String) -> [WrappedStoryShare] {
         let listed = wrapped.projects.prefix(projectsListed)
-        let total = max(wrapped.project_tokens ?? 0, wrapped.projects.reduce(0) { $0 + $1.tokens })
+        let total = projectTokens
         guard total > 0 else { return [] }
         var rows = listed.map { WrappedStoryShare(name: $0.name, tokens: $0.tokens, share: Self.percent($0.tokens, of: total)) }
         let rest = total - listed.reduce(0) { $0 + $1.tokens }
@@ -308,11 +602,163 @@ struct WrappedStoryData {
             case .tools: return !tools.isEmpty
             case .models: return !models.isEmpty
             case .rhythm: return peakHour != nil
-            case .days: return !(wrapped.peak_days ?? []).isEmpty
+            case .days: return !(wrapped.peak_days ?? []).isEmpty || dayRatio != nil
+            case .months: return busiestMonth != nil
             case .projects: return !wrapped.projects.isEmpty
             case .achievements: return !wrapped.achievements.isEmpty
             }
         }
+    }
+
+    // MARK: - Insights
+
+    /// Biggest day against the usual one: peak daily tokens over the median of the days that
+    /// had usage. Skipped for short histories, where a median says little.
+    var dayRatio: WrappedDayRatio? {
+        guard days.count >= Self.minimumDaysForUsualDay else { return nil }
+        let sorted = days.compactMap(\.tokens).sorted()
+        let middle = sorted.count / 2
+        let usual = sorted.count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+        // Ties go to the earliest day.
+        guard usual > 0, let peak = days.max(by: { ($0.tokens ?? 0, $1.date) < ($1.tokens ?? 0, $0.date) }),
+              let tokens = peak.tokens else { return nil }
+        return WrappedDayRatio(date: peak.date, tokens: tokens, usual: usual, ratio: Double(tokens) / Double(usual))
+    }
+
+    /// The month with the most tokens. Ties go to the earlier month.
+    var busiestMonth: WrappedBusiestMonth? {
+        guard months.count == 12, let most = months.max(), most > 0,
+              let index = months.firstIndex(of: most) else { return nil }
+        let running = !isClosed && today.map { $0.hasPrefix(String(format: "%04d-%02d", year, index + 1)) } == true
+        return WrappedBusiestMonth(month: index + 1, tokens: most,
+                                   share: Self.percent(most, of: months.reduce(0, +)), toDate: running)
+    }
+
+    /// When the leading tool changed, from monthly totals per tool. A month takes part only if
+    /// it has a reliable amount of usage and one tool clearly ahead; a change is only claimed
+    /// between two such months that are next to each other on the calendar. The annual ranking
+    /// alone never establishes a switch.
+    var toolEvolution: WrappedToolEvolution? {
+        let total = toolMonths.values.reduce(0) { $0 + $1.reduce(0, +) }
+        guard total > 0 else { return nil }
+        var leaders: [Int: String] = [:]
+        for month in 0..<12 {
+            let ranked = toolMonths.map { ($0.key, $0.value[month]) }.filter { $0.1 > 0 }
+                .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
+            let monthTotal = ranked.reduce(0) { $0 + $1.1 }
+            guard Self.percent(monthTotal, of: total) >= Self.minimumMonthShare, let first = ranked.first else { continue }
+            if ranked.count > 1, ranked[1].1 == first.1 { continue }  // a tie has no leader
+            leaders[month] = first.0
+        }
+        var changes: [(month: Int, from: String, to: String)] = []
+        for month in 1..<12 {
+            if let before = leaders[month - 1], let after = leaders[month], before != after {
+                changes.append((month + 1, before, after))
+            }
+        }
+        if let last = changes.last {
+            return .switched(month: last.month, from: last.from, to: last.to, changes: changes.count)
+        }
+        let distinct = Set(leaders.values)
+        if leaders.count >= 2, distinct.count == 1, let tool = distinct.first {
+            return .steady(tool: tool, months: leaders.count)
+        }
+        return nil
+    }
+
+    /// Cache-read share of the tokens whose breakdown is known.
+    var cacheReuse: Double? {
+        guard let split, split.cacheRead > 0 else { return nil }
+        return split.cacheRead
+    }
+
+    /// The top two projects' share of all project-attributed tokens.
+    var projectFocus: (share: Double, projects: Int)? {
+        let total = projectTokens
+        guard total > 0, !wrapped.projects.isEmpty else { return nil }
+        let top = wrapped.projects.prefix(2).reduce(0) { $0 + $1.tokens }
+        return (min(100, Self.percent(top, of: total)), projectCount)
+    }
+
+    /// This year against last year. A finished year is compared with the whole of the one
+    /// before; a year in progress with the same stretch of last year. Without a baseline there
+    /// is no comparison at all, so missing history is never shown as zero growth.
+    var yearChange: WrappedYearChange? {
+        guard let previous = previousYear, previous.year == year - 1, wrapped.total_tokens > 0 else { return nil }
+        let toDate = !isClosed
+        let baseTokens = toDate ? previous.tokens_to_date : previous.tokens
+        let baseDays = toDate ? previous.active_days_to_date : previous.active_days
+        guard baseTokens > 0 else { return nil }
+        let change = (Double(wrapped.total_tokens) - Double(baseTokens)) / Double(baseTokens) * 100
+        return WrappedYearChange(
+            previousYear: previous.year, tokens: change, activeDays: wrapped.active_days - baseDays,
+            toDate: toDate, through: previous.through,
+            partialBaseline: previous.first_day > String(format: "%04d-01-31", previous.year),
+            baselineStart: previous.first_day)
+    }
+
+    /// An earned label. Each candidate has a threshold; the one furthest past its threshold
+    /// wins, ties go to the order below, and a year that crosses none of them is "steady".
+    ///
+    /// - night owl: 30% or more of tokens between 22:00 and 04:59
+    /// - early bird: 12% or more between 05:00 and 08:59 (the achievement's rule)
+    /// - weekend warrior: 30% or more at weekends (the achievement's rule)
+    /// - model explorer: 8 or more models
+    /// - tool loyalist: one tool with 80% or more of all tokens
+    /// - marathoner: a streak of 30 days or more (the "iron" achievement's rule)
+    var personality: (kind: WrappedPersonality, stat: Double) {
+        let fullTools = toolTokens >= wrapped.total_tokens
+        let candidates: [(WrappedPersonality, Double, Double)] = [
+            (.nightOwl, lateShare ?? 0, 30),
+            (.earlyBird, earlyShare ?? 0, 12),
+            (.weekendWarrior, weekendShare ?? 0, 30),
+            (.modelExplorer, Double(models.count), 8),
+            (.toolLoyalist, fullTools ? (tools.first?.share ?? 0) : 0, 80),
+            (.marathoner, Double(wrapped.streak_max), 30),
+        ]
+        var best: (WrappedPersonality, Double, Double)? = nil
+        for candidate in candidates where candidate.1 >= candidate.2 {
+            if best == nil || candidate.1 / candidate.2 > best!.1 / best!.2 { best = candidate }
+        }
+        return best.map { ($0.0, $0.1) } ?? (.steady, attendance)
+    }
+
+    // MARK: - Money
+
+    /// The year's cost in US dollars at API prices, or nil when there is no dollar figure.
+    /// `partial` means some usage was charged in another currency with no dollar amount recorded
+    /// for it. Those charges are left out, never converted, and the dollar figure is a subtotal.
+    var usd: (total: Double, partial: Bool)? {
+        wrapped.total_cost > 0 ? (wrapped.total_cost, (wrapped.cost_cny ?? 0) > 0) : nil
+    }
+
+    /// Usage was charged, but none of it has a dollar figure. A zero would be false.
+    var costUnavailable: Bool { wrapped.total_cost <= 0 && (wrapped.cost_cny ?? 0) > 0 }
+
+    /// Rankings and comparisons need the whole bill in one currency.
+    func comparesCosts(_ options: WrappedStoryOptions) -> Bool {
+        !options.hideCosts && usd?.partial == false
+    }
+
+    /// Every amount in Wrapped is written this way, in every language and region.
+    static func usd(_ value: Double) -> String {
+        if value > 0, value < 0.005 { return "<US$0.01" }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 2
+        return "US$" + (formatter.string(from: NSNumber(value: value)) ?? String(format: "%.2f", value))
+    }
+
+    /// Badges that may be shown. With costs hidden the money badges are gone, and so is their
+    /// category, so the count gives nothing away.
+    func achievements(_ options: WrappedStoryOptions) -> [WrappedAchievement] {
+        options.hideCosts ? wrapped.achievements.filter { !Self.costBadges.contains($0.title) } : wrapped.achievements
+    }
+
+    func achievementCategories(_ options: WrappedStoryOptions) -> Int {
+        Self.achievementCategories - (options.hideCosts ? 1 : 0)
     }
 
     // MARK: - Helpers
@@ -328,6 +774,17 @@ struct WrappedStoryData {
         return "\(Int(value.rounded()))%"
     }
 
+    /// "17.3×", or "120×" once the decimal stops mattering.
+    static func timesText(_ ratio: Double) -> String {
+        ratio >= 100 ? "\(grouped(Int(ratio.rounded())))×" : String(format: "%.1f×", ratio)
+    }
+
+    /// "+212%" or "−18%".
+    static func changeText(_ percent: Double) -> String {
+        let rounded = Int(percent.rounded())
+        return (rounded >= 0 ? "+" : "−") + grouped(abs(rounded)) + "%"
+    }
+
     static func grouped(_ value: Int) -> String {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
@@ -336,6 +793,11 @@ struct WrappedStoryData {
     }
 
     static func hourText(_ hour: Int) -> String { String(format: "%02d:00", hour) }
+
+    /// "A", "B", ... for projects whose names are hidden.
+    static func maskedProject(_ index: Int) -> String {
+        L("匿名项目 %@", String(UnicodeScalar(UInt8(65 + min(index, 25)))))
+    }
 
     /// Tool labels the collector appends to model names, as in "GPT-5 (Codex)".
     private static let modelSuffixes: Set<String> = [
@@ -387,124 +849,6 @@ struct WrappedStoryData {
         case "qodercli": return "Qoder CLI"
         case "qodercli_cn": return "Qoder CN"
         default: return key
-        }
-    }
-}
-
-// MARK: - Wording
-
-/// The handwritten remarks and printed footers. Each remark is picked by a rule on the user's own
-/// numbers, the same way achievements are, so two people rarely get the same receipt.
-extension WrappedStoryData {
-    /// The remark written under the main figures of a slide.
-    func note(for slide: WrappedStorySlide, hideProjects: Bool = false,
-              displayModel: (String) -> String = { $0 }) -> String? {
-        switch slide {
-        case .cover:
-            let rate = Self.percentText(attendance)
-            if attendance >= 75 { return L("出勤率 %@，比健身房会员卡勤快多了。", rate) }
-            if attendance >= 40 { return L("出勤率 %@，细水长流。", rate) }
-            return L("出勤率 %@，贵精不贵多。", rate)
-        case .tokens:
-            guard let split else { return nil }
-            if split.cacheRead >= 50 { return L("%@ 是缓存复用，很环保。", Self.percentText(split.cacheRead)) }
-            if split.output > 0, split.output <= 5 {
-                return L("每写 1 个 token，要先读 %@ 个。", Self.grouped(Int(((100 - split.output) / split.output).rounded())))
-            }
-            return nil
-        case .tools:
-            guard let top = tools.first else { return nil }
-            if toolTokens < wrapped.total_tokens { return nil }
-            if toolCount == 1 { return L("从一而终，别无二心。") }
-            if top.share >= 50 {
-                return toolCount >= 3 ? L("试了 %@ 个工具，真爱只有一个。", toolCount)
-                                      : L("嘴上说都试试，心里只有它。")
-            }
-            return L("%@ 个工具雨露均沾，谁也不得罪。", toolCount)
-        case .models:
-            guard let top = models.first else { return nil }
-            if models.count == 1 {
-                return modelTokens < wrapped.total_tokens ? nil : L("全年只用一个模型，够专一。")
-            }
-            if costliestCNYModel == nil, let costliest = costliestModel, costliest.name != top.name {
-                return L("%@ 用得不算最多，账单却最高。品味不便宜。", displayModel(costliest.name))
-            }
-            if top.share >= 70 { return L("%@ 包办了 %@，其他模型都在坐冷板凳。", displayModel(top.name), Self.percentText(top.share)) }
-            if models.count >= 8 { return L("换过 %@ 个模型，还在找对的那个？", models.count) }
-            return L("%@ 领跑，但你没把鸡蛋放在一个篮子里。", displayModel(top.name))
-        case .rhythm:
-            guard let hour = peakHour else { return nil }
-            let time = Self.hourText(hour)
-            switch hour {
-            case 22...23: return L("别人 %@ 准备睡觉，你打开了终端。", time)
-            case 0...4: return L("%@ 还在写。睡觉也是一项功能。", time)
-            case 5...8: return L("%@ 就开工，早起的鸟儿有 token 吃。", time)
-            case 9...17: return L("高峰在 %@，作息健康得可疑。", time)
-            default: return L("高峰在 %@，下班才是真正的上班。", time)
-            }
-        case .days:
-            return nil  // The day and the streak each get their own remark below.
-        case .projects:
-            if hideProjects { return L("项目名已隐藏，你自己心里有数。") }
-            let rows = projectRows { _ in "" }
-            guard let top = rows.first else { return nil }
-            if top.share >= 50 { return L("%@ 占了 %@，绝对主角。", top.name, Self.percentText(top.share)) }
-            if projectCount >= 10 { return L("碰过 %@ 个项目，都写完了吗？", projectCount) }
-            return L("%@ 是今年的心头好。", top.name)
-        case .achievements:
-            let count = wrapped.achievements.count
-            guard count > 0 else { return nil }
-            if count == Self.achievementCategories { return L("全部成就解锁，集齐了！") }
-            return count >= 5 ? L("解锁 %@ 个，快成收藏家了。", count) : L("解锁 %@ 个，明年继续。", count)
-        case .summary:
-            return L("好年。%@ 再来一张？", String(year + 1))
-        }
-    }
-
-    /// Only compare dollar-only estimates with the dollar price of a coffee.
-    var coffeeNote: String? {
-        (wrapped.cost_cny ?? 0) == 0 && coffees >= 10 ? L("= %@ 杯咖啡，你还好吗？", Self.grouped(coffees)) : nil
-    }
-
-    func biggestDayNote(date: String) -> String {
-        L("不管 %@ 那天上线了什么，希望它没出事。", date)
-    }
-
-    var streakNote: String? {
-        let streak = wrapped.streak_max
-        if streak >= 30 { return L("连续 %@ 天没休息，敬你。", streak) }
-        if streak >= 7 { return L("连续 %@ 天，手感正热。", streak) }
-        return nil
-    }
-
-    static func dayCount(_ days: Int) -> String {
-        days == 1 ? L("1 天") : L("%@ 天", days)
-    }
-
-    /// The deadpan line printed above the barcode.
-    func footer(for slide: WrappedStorySlide) -> String {
-        switch slide {
-        case .cover: return L("感谢你的每一次提交")
-        case .tokens: return L("TOKEN 售出，概不退换")
-        case .tools: return L("忠诚本身就是回报")
-        case .models: return L("模型偶有幻觉，恕不负责")
-        case .rhythm: return L("看来是 24 小时营业")
-        case .days: return L("记得喝水")
-        case .projects: return L("项目按现状售出，含 bug")
-        case .achievements: return L("积分不可兑换现金")
-        case .summary: return L("请保留此小票，绩效考核时出示")
-        }
-    }
-
-    func weekdayName(_ index: Int) -> String {
-        switch index {
-        case 0: return L("周一")
-        case 1: return L("周二")
-        case 2: return L("周三")
-        case 3: return L("周四")
-        case 4: return L("周五")
-        case 5: return L("周六")
-        default: return L("周日")
         }
     }
 }

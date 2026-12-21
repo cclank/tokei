@@ -947,7 +947,8 @@ if let idx = CommandLine.arguments.firstIndex(of: "--lang"),
 
 if let idx = CommandLine.arguments.firstIndex(of: "--wrapped-story-shot") {
     guard CommandLine.arguments.count > idx + 2 else {
-        fputs("Tokei --wrapped-story-shot <payload.json> <folder> [--year N] [--hide-projects] [--closed]\n", stderr)
+        fputs("Tokei --wrapped-story-shot <payload.json> <folder> [--year N] [--format story|feed] "
+              + "[--hide-projects] [--hide-costs] [--closed]\n", stderr)
         exit(64)
     }
     WrappedStoryShot.run(payloadPath: CommandLine.arguments[idx + 1], folder: CommandLine.arguments[idx + 2])

@@ -289,7 +289,7 @@ struct DashboardView: View {
     @ObservedObject var store: Store
     var measuring = false
     /// Opens the year-end receipt story, which is another page of the panel.
-    var onOpenStory: () -> Void = {}
+    var onOpenStory: (Int) -> Void = { _ in }
     private let dashboardRepository = DashboardRepository.shared
     @State private var days = DashboardDays.empty
     @State private var topModels: [ModelCost] = []
@@ -318,8 +318,12 @@ struct DashboardView: View {
                     .frame(height: 200)
             } else {
                 if WrappedStory.isInSeason() {
-                    WrappedStoryBanner(year: WrappedStory.year(), action: onOpenStory)
+                    WrappedStoryBanner(year: WrappedStory.year()) { onOpenStory(WrappedStory.year()) }
                 }
+                // All year round: any year with usage can be printed from here.
+                WrappedStoryEntry(years: WrappedStory.selectableYears(base?.wrappedYears ?? [],
+                                                                      defaultYear: WrappedStory.year()),
+                                  action: onOpenStory)
                 if let w = wrapped, w.total_tokens > 0 {
                     WrappedView(data: w, period: $wrappedPeriod) { p in loadWrapped(p) }
                 }

@@ -11,9 +11,11 @@ enum DataLoader {
 @main
 struct WrappedExportCheck {
     // PNG encoders can add per-write metadata. Compare the rendered pixels.
-    static func pixels(_ data: Data) -> Data {
+    static func pixels(_ data: Data, _ format: WrappedReceiptFormat = .story) -> Data {
         let bitmap = NSBitmapImageRep(data: data)!
-        precondition(bitmap.pixelsWide == 1080 && bitmap.pixelsHigh == 1920)
+        // 9:16 is 1080 x 1920 and 4:5 is 1080 x 1350, whatever the screen's own scale.
+        precondition(bitmap.pixelsWide == 1080 && bitmap.pixelsHigh == (format == .story ? 1920 : 1350),
+                     "\(bitmap.pixelsWide) x \(bitmap.pixelsHigh)")
         return Data(bytes: bitmap.bitmapData!, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
     }
 
@@ -30,22 +32,32 @@ struct WrappedExportCheck {
         }
     }
 
-    static func story(_ name: String, hasHours: Bool = true) -> WrappedStoryData {
+    /// A small synthetic year. Only the project name and the dollar amounts vary between calls.
+    static func story(_ name: String, cost: Double = 25.50, hasHours: Bool = true) -> WrappedStoryData {
         var wrapped = WrappedData()
         wrapped.period = "2026"
         wrapped.total_tokens = 1_000_000
         wrapped.active_days = 1
         wrapped.streak_max = 1
         wrapped.hours = hasHours ? [1_000_000] + Array(repeating: 0, count: 23) : []
-        wrapped.total_cost = 25.50
-        wrapped.cost_cny = 47.20
-        wrapped.projects = [WrappedProject(name: name, tokens: 1_000_000, cost: 25.50)]
+        wrapped.total_cost = cost
+        wrapped.projects = [WrappedProject(name: name, tokens: 1_000_000, cost: cost)]
         wrapped.peak_days = [WrappedPeakDay(date: "2026-01-01", tokens: 1_000_000, projects: [name])]
-        wrapped.achievements = [WrappedAchievement(icon: "scope", title: "专一", desc: "主项目占 100%")]
-        let model = WrappedStoryModelRow(name: "Sample", cost: 25.5, cost_cny: 47.2, tool: "claude",
-                                         in: 800_000, out: 200_000)
-        let payload = WrappedStoryPayload(models: [model], wrapped: wrapped)
+        wrapped.achievements = [WrappedAchievement(icon: "scope", title: "专一", desc: "主项目占 100%"),
+                                WrappedAchievement(icon: "banknote", title: "破千刀", desc: "≈$\(Int(cost))")]
+        let model = WrappedStoryModelRow(name: "Sample", cost: cost, tool: "claude", in: 800_000, out: 200_000)
+        let other = WrappedStoryModelRow(name: "Other", cost: cost * 2, tool: "claude", in: 0, out: 0, tokens: 0)
+        var payload = WrappedStoryPayload(models: [model, other], wrapped: wrapped)
+        payload.daily = [WrappedStoryDay(date: "2026-01-01", tokens: 1_000_000)]
         return WrappedStoryData(payload: payload, year: 2026, isClosed: true, othersName: L("其他"))
+    }
+
+    static func render(_ slide: WrappedStorySlide, _ data: WrappedStoryData, _ options: WrappedStoryOptions,
+                       selection: WrappedSummarySelection? = nil) -> Data {
+        MainActor.assumeIsolated {
+            pixels(WrappedStoryExport.png(WrappedStoryExport.image(slide, data: data, options: options,
+                                                                   selection: selection)!)!, options.format)
+        }
     }
 
     @MainActor static func main() throws {
@@ -53,39 +65,99 @@ struct WrappedExportCheck {
         let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let clipboard = NSPasteboard.withUniqueName()
         defer { clipboard.releaseGlobally() }
-        for lang in [AppLanguage.en, .zhHant, .zhHK] {
-            L10n.forcedLanguage = lang
-            let first = story("private-a")
-            let second = story("completely different name")
-            let visible = WrappedStoryExport.image(.projects, data: first, hideProjects: false)!
-            let masked = WrappedStoryExport.image(.projects, data: first, hideProjects: true)!
-            let other = WrappedStoryExport.image(.projects, data: second, hideProjects: true)!
-            let redacted = pixels(WrappedStoryExport.png(masked)!)
-            precondition(sameImage(redacted, pixels(WrappedStoryExport.png(other)!)))
-            precondition(!sameImage(redacted, pixels(WrappedStoryExport.png(visible)!)))
-            precondition(WrappedStoryExport.copy(.projects, data: first, hideProjects: true, to: clipboard))
-            guard let copied = clipboard.data(forType: .png) else {
-                fatalError("Missing pasteboard PNG. Types: \(String(describing: clipboard.types))")
-            }
-            precondition(sameImage(pixels(copied), redacted), "Pasted pixels differ for \(lang)")
-            precondition(ReceiptStyle.money(47.20, cny: true) == "CN¥47.20")
-            precondition(ReceiptStyle.money(25.5) == "US$25.50")
+        let languages: [AppLanguage] = [.zh, .zhHant, .zhHK, .en, .fr, .ja, .ko]
+        let priced = WrappedSummarySelection(headline: .cost, stats: [.tokens], badge: "破千刀")
+
+        for language in languages {
+            L10n.forcedLanguage = language
+            // The amount is written the same way in every language, and never in another currency.
+            precondition(ReceiptStyle.money(25.5) == "US$25.50" && ReceiptStyle.money(1234.5) == "US$1,234.50", "\(language)")
+            let text = WrappedStoryCheckText.everything(story("private-a"), WrappedStoryOptions(hideProjects: false, hideCosts: false))
+            precondition(text.contains("US$25.50"), "\(language)")
+            for other in ["¥", "CN¥", "HK$", "€", "25,50"] { precondition(!text.contains(other), "\(language): \(other)") }
         }
 
-        // An additional rhythm slide shifts the project image to a different filename.
-        let open = WrappedStoryExport.saveAll(data: story("secret", hasHours: false),
-                                               hideProjects: false, into: folder)!
-        let masked = WrappedStoryExport.saveAll(data: story("secret"), hideProjects: true, into: folder)!
-        precondition(open != masked)
-        let names = try FileManager.default.contentsOfDirectory(atPath: masked.path).sorted()
-        precondition(names.count == 9 && names.filter { $0.hasSuffix("-projects.png") }.count == 1)
-        let changed = story("another-client")
-        for (slide, file) in zip(changed.slides, names) {
-            let saved = try Data(contentsOf: masked.appendingPathComponent(file))
-            let control = WrappedStoryExport.image(slide, data: changed, hideProjects: true)!
-            precondition(sameImage(pixels(saved), pixels(WrappedStoryExport.png(control)!)),
-                         "Private project affected \(file)")
+        for language in [AppLanguage.en, .zhHant, .zhHK] {
+            L10n.forcedLanguage = language
+            for format in WrappedReceiptFormat.allCases {
+                let masked = WrappedStoryOptions(hideProjects: true, hideCosts: true, format: format)
+                let named = WrappedStoryOptions(hideProjects: false, hideCosts: true, format: format)
+                let costs = WrappedStoryOptions(hideProjects: true, hideCosts: false, format: format)
+                let first = story("private-a"), renamed = story("completely different name")
+                let pricier = story("private-a", cost: 9_876.54)
+
+                // Hidden names: two different project names give the same picture on every slip.
+                for slide in first.slides(masked) {
+                    precondition(sameImage(render(slide, first, masked, selection: priced),
+                                           render(slide, renamed, masked, selection: priced)),
+                                 "\(language) \(format) \(slide): a hidden project name changed the picture")
+                    // Hidden costs: two different bills give the same picture on every slip, even
+                    // when the person had picked a cost headline and a money badge for the summary.
+                    precondition(sameImage(render(slide, first, masked, selection: priced),
+                                           render(slide, pricier, masked, selection: priced)),
+                                 "\(language) \(format) \(slide): a hidden cost changed the picture")
+                }
+                // Showing them does change the slips they belong on, so the switches are real.
+                precondition(!sameImage(render(.projects, first, masked), render(.projects, first, named)))
+                precondition(!sameImage(render(.tokens, first, masked), render(.tokens, first, costs)))
+                precondition(!sameImage(render(.tokens, first, costs), render(.tokens, pricier, costs)))
+                precondition(!sameImage(render(.summary, first, costs, selection: priced),
+                                        render(.summary, pricier, costs, selection: priced)))
+
+                // The clipboard gets exactly the picture that was rendered, in all four combinations.
+                for options in [masked, named, costs, WrappedStoryOptions(hideProjects: false, hideCosts: false, format: format)] {
+                    precondition(WrappedStoryExport.copy(.projects, data: first, options: options, to: clipboard))
+                    guard let copied = clipboard.data(forType: .png) else {
+                        fatalError("Missing pasteboard PNG. Types: \(String(describing: clipboard.types))")
+                    }
+                    precondition(sameImage(pixels(copied, format), render(.projects, first, options)),
+                                 "Pasted pixels differ for \(language) \(format)")
+                }
+            }
         }
-        print("Wrapped image and private pasteboard checks passed")
+
+        // The caption goes to the clipboard as plain text and follows the same privacy settings.
+        L10n.forcedLanguage = .en
+        let hiddenOptions = WrappedStoryOptions(), shown = WrappedStoryOptions(hideProjects: false, hideCosts: false)
+        let data = story("secret-client")
+        let safe = data.caption(selection: priced, options: hiddenOptions, text: ReceiptStyle.text)
+        let revealing = data.caption(selection: priced, options: shown, text: ReceiptStyle.text)
+        precondition(WrappedStoryExport.copy(caption: safe, to: clipboard) && clipboard.string(forType: .string) == safe)
+        precondition(!safe.contains("$") && !safe.contains("secret-client") && safe.contains("#TokeiWrapped"))
+        precondition(revealing.contains("US$25.50") && !revealing.contains("secret-client"))
+        precondition(clipboard.data(forType: .png) == nil)
+
+        // Every complete batch gets a fresh folder, and the two shapes never share a file name.
+        let story916 = WrappedStoryExport.saveAll(data: story("secret", hasHours: false), options: shown, into: folder)!
+        let again = WrappedStoryExport.saveAll(data: story("secret"), options: hiddenOptions, into: folder)!
+        let feedOptions = WrappedStoryOptions(hideProjects: true, hideCosts: true, format: .feed)
+        let feed = WrappedStoryExport.saveAll(data: story("secret"), options: feedOptions, into: folder)!
+        precondition(Set([story916, again, feed]).count == 3)
+        let names = try FileManager.default.contentsOfDirectory(atPath: again.path).sorted()
+        let feedNames = try FileManager.default.contentsOfDirectory(atPath: feed.path).sorted()
+        let slides = story("secret").slides(hiddenOptions)
+        precondition(names.count == slides.count && names.allSatisfy { $0.hasSuffix("-9x16.png") })
+        precondition(feedNames.count == slides.count && feedNames.allSatisfy { $0.hasSuffix("-4x5.png") })
+        precondition(names.filter { $0.contains("-projects-") }.count == 1 && Set(names).isDisjoint(with: feedNames))
+        // A single slip saved twice keeps both files.
+        let once = WrappedStoryExport.save(.cover, data: data, options: hiddenOptions, into: folder)!
+        let twice = WrappedStoryExport.save(.cover, data: data, options: hiddenOptions, into: folder)!
+        precondition(once != twice && FileManager.default.fileExists(atPath: once.path))
+        // What was saved is what a different private project would also have produced.
+        let changed = story("another-client", cost: 4_321)
+        for slide in slides {
+            let file = WrappedStoryExport.fileName(slide, data: changed, options: hiddenOptions)
+            let saved = try Data(contentsOf: again.appendingPathComponent(file))
+            precondition(sameImage(pixels(saved), render(slide, changed, hiddenOptions)), "Private data affected \(file)")
+        }
+        print("Wrapped image, caption and private pasteboard checks passed")
+    }
+}
+
+/// Everything the pictures and the caption can say, in the app's current language.
+enum WrappedStoryCheckText {
+    static func everything(_ data: WrappedStoryData, _ options: WrappedStoryOptions) -> String {
+        let pages = data.slides(options).flatMap { data.page(for: $0, options: options, text: ReceiptStyle.text).allText }
+        return (pages + [data.caption(selection: nil, options: options, text: ReceiptStyle.text)]).joined(separator: "\n")
     }
 }

@@ -201,6 +201,8 @@ struct PanelView: View {
     enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings, wrappedStory }
     @StateObject private var wrappedStory = WrappedStoryModel(year: WrappedStory.year())
     @State private var storyOrigin: PanelMode = .cards
+    /// The year the story opens on for this visit.
+    @State private var storyYear = WrappedStory.year()
     /// The year whose receipt banner was dismissed from the main page.
     @AppStorage(WrappedStoryBanner.dismissedYearKey) private var storyBannerDismissedYear = 0
 
@@ -378,8 +380,9 @@ struct PanelView: View {
         }
     }
 
-    private func openWrappedStory() {
+    private func openWrappedStory(year: Int) {
         storyOrigin = mode
+        storyYear = year
         withAnimation(.easeInOut(duration: 0.35)) { mode = .wrappedStory }
     }
 
@@ -474,7 +477,8 @@ struct PanelView: View {
             } else if mode == .dashboard {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
             } else if mode == .wrappedStory {
-                WrappedStoryView(model: wrappedStory, measuring: measuring, visible: store.popoverVisible) {
+                WrappedStoryView(model: wrappedStory, initialYear: storyYear, measuring: measuring,
+                                 visible: store.popoverVisible) {
                     withAnimation(.easeInOut(duration: 0.35)) { mode = storyOrigin }
                 }
                 .fittingPanel(height: scrollable ? maxPanelHeight : nil)
@@ -488,7 +492,7 @@ struct PanelView: View {
                 if WrappedStory.isInSeason(), storyBannerDismissedYear != WrappedStory.year() {
                     WrappedStoryBanner(year: WrappedStory.year(), onDismiss: {
                         withAnimation(.easeInOut(duration: 0.25)) { storyBannerDismissedYear = WrappedStory.year() }
-                    }, action: openWrappedStory)
+                    }, action: { openWrappedStory(year: WrappedStory.year()) })
                 }
                 AntigravityRefreshView(state: store.antigravityUpdates) { quota in
                     usageCards(preview: quota)

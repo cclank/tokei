@@ -4,7 +4,12 @@ import AppKit
 /// Look of the year-end receipt. The slip is always light paper with black ink, whatever the
 /// app's appearance, so that the picture a user saves is the picture they saw.
 enum ReceiptStyle {
+    /// The 9:16 slip, which is also the size shown in the panel.
     static let size = CGSize(width: 360, height: 640)
+
+    static func size(_ format: WrappedReceiptFormat) -> CGSize {
+        CGSize(width: format.width, height: format.height)
+    }
     static let paper = Color(red: 0.965, green: 0.961, blue: 0.941)
     static let paperEdge = Color(red: 0.910, green: 0.902, blue: 0.875)
     static let ink = Color(red: 0.106, green: 0.106, blue: 0.106)
@@ -41,35 +46,51 @@ enum ReceiptStyle {
         return .system(size: size * 0.8, weight: .semibold, design: .rounded).italic()
     }
 
-    static func money(_ value: Double, cny: Bool = false) -> String {
-        let symbol = cny ? "CN¥" : "US$"
-        if value > 0, value < 0.005 { return "<" + symbol + "0.01" }
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.locale = Locale(identifier: "en_US")
-        formatter.minimumFractionDigits = 2
-        formatter.maximumFractionDigits = 2
-        return symbol + (formatter.string(from: NSNumber(value: value)) ?? String(format: "%.2f", value))
+    /// Every amount in Wrapped is in US dollars with an explicit prefix, whatever the app's
+    /// language or the Mac's region.
+    static func money(_ value: Double) -> String { WrappedStoryData.usd(value) }
+
+    /// The app language's own locale for dates. It follows the language chosen in Tokei, not
+    /// the system region, and never affects currency.
+    static var locale: Locale {
+        switch AppLanguage.current {
+        case .zh: return Locale(identifier: "zh_CN")
+        case .zhHant: return Locale(identifier: "zh_Hant")
+        case .zhHK: return Locale(identifier: "zh_HK")
+        case .fr: return Locale(identifier: "fr_FR")
+        case .ja: return Locale(identifier: "ja_JP")
+        case .ko: return Locale(identifier: "ko_KR")
+        default: return Locale(identifier: "en_US")
+        }
     }
 
     /// "2026-07-21" as a short month and day in the app's language, e.g. "Jul 21".
     static func day(_ iso: String) -> String {
         let parser = DateFormatter()
+        parser.calendar = Calendar(identifier: .gregorian)
         parser.locale = Locale(identifier: "en_US_POSIX")
         parser.dateFormat = "yyyy-MM-dd"
         guard let date = parser.date(from: iso) else { return iso }
         let formatter = DateFormatter()
-        switch AppLanguage.current {
-        case .zh: formatter.locale = Locale(identifier: "zh_CN")
-        case .zhHant: formatter.locale = Locale(identifier: "zh_Hant")
-        case .zhHK: formatter.locale = Locale(identifier: "zh_HK")
-        case .fr: formatter.locale = Locale(identifier: "fr_FR")
-        case .ja: formatter.locale = Locale(identifier: "ja_JP")
-        case .ko: formatter.locale = Locale(identifier: "ko_KR")
-        default: formatter.locale = Locale(identifier: "en_US")
-        }
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = locale
         formatter.setLocalizedDateFormatFromTemplate("MMMd")
         return formatter.string(from: date)
+    }
+
+    /// 1...12 as the month's name in the app's language, e.g. "November".
+    static func month(_ number: Int) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = locale
+        let names = formatter.standaloneMonthSymbols ?? []
+        return (1...names.count).contains(number) ? names[number - 1] : String(number)
+    }
+
+    /// How the app spells the story's numbers, dates and names.
+    static var text: WrappedStoryText {
+        WrappedStoryText(tokens: Fmt.human, day: day, month: month, model: L10n.data,
+                         badgeTitle: L10n.data, badgeDetail: { $0.displayDesc })
     }
 }
 
@@ -144,20 +165,76 @@ private struct ReceiptBarcode: View {
                 i += 1
             }
         }
-        .frame(height: 28)
         .accessibilityHidden(true)
     }
 }
 
-/// One slip of the year-end receipt, drawn at a fixed 360 x 640 so it can be saved as an image.
+/// Sizes that change between the 9:16 and the 4:5 picture. The 4:5 one is shorter, so it sets
+/// smaller type, shows fewer supporting rows and drops the second block before anything is
+/// squeezed or cut.
+private struct ReceiptMetrics {
+    let format: WrappedReceiptFormat
+    var compact: Bool { format == .feed }
+    var topPadding: CGFloat { compact ? 20 : 30 }
+    var bottomPadding: CGFloat { compact ? 14 : 24 }
+    var rulePadding: CGFloat { compact ? 7 : 11 }
+    var heroScale: CGFloat { compact ? 0.62 : 1 }
+    var rowHeight: CGFloat { compact ? 18 : 19 }
+    var penSize: CGFloat { compact ? 20 : 23 }
+    var barcodeHeight: CGFloat { compact ? 14 : 28 }
+    var footerSpacing: CGFloat { compact ? 4 : 7 }
+
+    func chartHeight(_ page: WrappedReceiptPage) -> CGFloat { compact ? 38 : 84 }
+
+    /// How many primary rows fit. Only the list of badges says how many were left out; on the
+    /// other slips the rows are separate facts, least important last, and the tail is dropped.
+    func rows(_ page: WrappedReceiptPage) -> Int {
+        if page.slide == .achievements { return compact ? 7 : 13 }
+        if compact { return page.chart == nil ? 5 : 3 }
+        return 7
+    }
+
+    /// How many secondary rows are kept.
+    func extra(_ page: WrappedReceiptPage) -> Int {
+        guard compact else { return 3 }
+        guard page.chart == nil, page.stamp == nil, page.slide != .achievements else { return 0 }
+        return page.rows.contains { $0.bar != nil } ? 1 : 2
+    }
+
+    func caveats(_ page: WrappedReceiptPage) -> Int { compact ? 2 : 4 }
+
+    /// Levels of detail, fullest first: everything; one disclosure line; then one and two
+    /// fewer supporting rows; then no second block; then the bare receipt.
+    static let levels = 6
+
+    func rows(_ page: WrappedReceiptPage, level: Int) -> Int {
+        // Counted from the rows the receipt really has, so a level always removes something.
+        max(1, min(page.rows.count, rows(page)) - [0, 0, 1, 2, 0, 2][level])
+    }
+
+    func extra(_ page: WrappedReceiptPage, level: Int) -> Int { level >= 4 ? 0 : extra(page) }
+
+    func caveats(_ page: WrappedReceiptPage, level: Int) -> Int {
+        level == 0 ? caveats(page) : (level == 5 ? 0 : 1)
+    }
+
+    func stamp(_ page: WrappedReceiptPage, level: Int) -> Bool {
+        level < 5 && !(compact && page.rows.count > 4)
+    }
+}
+
+/// One slip of the year-end receipt, drawn at a fixed size so it can be saved as an image:
+/// 360 x 640 points for the 9:16 picture, 360 x 450 for the 4:5 one.
 struct WrappedReceiptSlideView: View {
     let slide: WrappedStorySlide
     let data: WrappedStoryData
     /// 1-based position of this slip and how many there are, printed in the corner.
     let number: Int
     let count: Int
-    /// Replace project names with "Project A", "Project B"...
-    var hideProjects = false
+    /// What is left out of the picture, and its shape.
+    var options = WrappedStoryOptions()
+    /// The person's choices for the final receipt.
+    var selection: WrappedSummarySelection? = nil
     /// What shows through the torn edge.
     var desk: Color = ReceiptStyle.desk
     /// The slips that share this paper, in order. When set, the part under the header is drawn
@@ -172,7 +249,10 @@ struct WrappedReceiptSlideView: View {
     /// Draws only the printed strip under the header. Used for the slips on the roll.
     var stripOnly = false
 
-    private var w: WrappedData { data.wrapped }
+    private var metrics: ReceiptMetrics { ReceiptMetrics(format: options.format) }
+    private var page: WrappedReceiptPage {
+        data.page(for: slide, options: options, selection: selection, text: ReceiptStyle.text)
+    }
 
     @ViewBuilder
     var body: some View {
@@ -181,16 +261,22 @@ struct WrappedReceiptSlideView: View {
 
     /// Everything below the header: the figures, the remarks and the footer.
     private var strip: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            content
-            Spacer(minLength: 0)
-            footer
+        let page = self.page
+        return VStack(alignment: .leading, spacing: 0) {
+            // Text runs longer in some languages than in others. The receipt is tried at five
+            // levels of detail and the fullest one that fits above the footer is printed, so
+            // supporting lines are left out before anything is squeezed, cut or overlapped.
+            ViewThatFits(in: .vertical) {
+                ForEach(0..<ReceiptMetrics.levels, id: \.self) { level in content(page, level: level) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            footer(page)
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 24)
+        .padding(.bottom, metrics.bottomPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .overlay(alignment: .bottomTrailing) {
-            if slide == .tokens, data.coffeeNote != nil {
+            if page.coffeeRing, !metrics.compact {
                 Circle().stroke(ReceiptStyle.ring.opacity(0.15), lineWidth: 5)
                     .frame(width: 78, height: 78)
                     .padding(.trailing, 18).padding(.bottom, 132)
@@ -200,7 +286,8 @@ struct WrappedReceiptSlideView: View {
     }
 
     private var slip: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let size = ReceiptStyle.size(options.format)
+        return VStack(alignment: .leading, spacing: 0) {
             // The header stays where it is; only the page number in it changes.
             header.padding(.horizontal, 24)
             // The roll is clipped here, so while it feeds it passes under the header's rule
@@ -211,7 +298,7 @@ struct WrappedReceiptSlideView: View {
                 VStack(spacing: 0) {
                     ForEach(slides) { item in
                         WrappedReceiptSlideView(slide: item, data: data, number: number, count: count,
-                                                hideProjects: hideProjects, stripOnly: true)
+                                                options: options, selection: selection, stripOnly: true)
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             // Each slip keeps to its own stretch of the roll.
                             .clipped()
@@ -225,8 +312,8 @@ struct WrappedReceiptSlideView: View {
         }
         .font(ReceiptStyle.mono(12.5))
         .foregroundColor(ReceiptStyle.ink)
-        .padding(.top, 30)
-        .frame(width: ReceiptStyle.size.width, height: ReceiptStyle.size.height, alignment: .topLeading)
+        .padding(.top, metrics.topPadding)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .background(ReceiptPaper())
         .clipShape(ReceiptEdge())
         .background(desk)
@@ -235,6 +322,7 @@ struct WrappedReceiptSlideView: View {
 
     // MARK: - Shared pieces
 
+    /// The year and the Tokei name are on every slip, so one shared alone still says what it is.
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline) {
@@ -243,19 +331,20 @@ struct WrappedReceiptSlideView: View {
                 Text("\(String(data.year)) · \(number)/\(count)")
             }
             Text(L("AI 编程用量计 · 年度小票").uppercased()).font(ReceiptStyle.mono(10.5))
+                .lineLimit(1).minimumScaleFactor(0.7)
             rule
         }
     }
 
-    private var footer: some View {
-        VStack(spacing: 7) {
+    private func footer(_ page: WrappedReceiptPage) -> some View {
+        VStack(spacing: metrics.footerSpacing) {
             if data.includesCopilot {
                 Text("GitHub Copilot · " + L("仅输出"))
                     .font(ReceiptStyle.mono(10, .bold))
             }
-            Text(data.footer(for: slide).uppercased())
+            Text(page.footer.uppercased())
                 .font(ReceiptStyle.mono(10.5)).lineLimit(1).minimumScaleFactor(0.7)
-            ReceiptBarcode()
+            ReceiptBarcode().frame(height: metrics.barcodeHeight)
             Text("tokei.lanshuagent.com").font(ReceiptStyle.mono(10.5))
         }
         .frame(maxWidth: .infinity)
@@ -263,353 +352,148 @@ struct WrappedReceiptSlideView: View {
 
     private var rule: some View {
         ReceiptLine().stroke(ReceiptStyle.ink, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
-            .frame(height: 1).padding(.vertical, 11)
+            .frame(height: 1).padding(.vertical, metrics.rulePadding)
     }
 
-    private func label(_ text: String) -> some View {
-        Text(text.uppercased()).font(ReceiptStyle.mono(12.5, .bold))
-    }
-
-    private func big(_ text: String, size: CGFloat = 92) -> some View {
-        Text(text).font(ReceiptStyle.mono(size, .heavy)).tracking(-2)
-            .lineLimit(1).minimumScaleFactor(0.3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 6)
-    }
-
-    /// A printed line item: label, dotted leader, value.
-    /// `upper` and `upperValue` are off for names that must keep their case (projects, models).
-    /// `squeezeValue` lets a long value shrink so the label stays whole; `rigidLabel` keeps the
-    /// label at full size so `ViewThatFits` can tell when the row is too wide.
-    private func row(_ name: String, _ value: String, bold: Bool = false, circled: Bool = false,
-                     upper: Bool = true, upperValue: Bool = true, squeezeValue: Bool = false,
-                     rigidLabel: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(upper ? name.uppercased() : name).lineLimit(1).truncationMode(.tail)
-                .minimumScaleFactor(0.75)
-                .fixedSize(horizontal: squeezeValue || rigidLabel, vertical: false)
-            ReceiptLine().stroke(ReceiptStyle.ink, style: StrokeStyle(lineWidth: 1, dash: [1, 2]))
-                .frame(height: 1).frame(minWidth: 12)
-                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
-            Text(upperValue ? value.uppercased() : value).lineLimit(1)
-                .minimumScaleFactor(squeezeValue ? 0.55 : 1)
-                .fixedSize(horizontal: !squeezeValue, vertical: false)
-                .layoutPriority(squeezeValue ? 1 : 0)
-                .padding(.horizontal, circled ? 6 : 0)
-                .overlay {
-                    if circled {
-                        Ellipse().stroke(ReceiptStyle.pen, lineWidth: 2)
-                            .padding(.vertical, -2).rotationEffect(.degrees(-3))
-                    }
+    /// A printed line item: label, dotted leader, value. When the two do not fit side by side,
+    /// the longer one gives way: a long value shrinks so the label stays whole, and a long name
+    /// is cut so the figures stay readable.
+    private func row(_ item: WrappedReceiptPage.Row) -> some View {
+        let name = item.keepNameCase ? item.name : item.name.uppercased()
+        let value = item.keepValueCase ? item.value : item.value.uppercased()
+        let squeezeValue = value.count > name.count
+        return VStack(alignment: .leading, spacing: 3) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(name).lineLimit(1).fixedSize()
+                    ReceiptLine().stroke(ReceiptStyle.ink, style: StrokeStyle(lineWidth: 1, dash: [1, 2]))
+                        .frame(height: 1).frame(minWidth: 12)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                    circled(Text(value).lineLimit(1).fixedSize(), item.circled)
                 }
-        }
-        .font(ReceiptStyle.mono(12.5, bold ? .bold : .regular))
-        .frame(height: 19)
-    }
-
-    private func total(_ name: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(name.uppercased())
-            Spacer()
-            Text(value)
-        }
-        .font(ReceiptStyle.mono(20, .heavy))
-        .lineLimit(1).minimumScaleFactor(0.6)
-    }
-
-    @ViewBuilder
-    private var estimate: some View {
-        if w.total_cost > 0 || (w.cost_cny ?? 0) > 0 {
-            let amounts = [w.total_cost > 0 ? ReceiptStyle.money(w.total_cost) : nil,
-                           w.cost_cny.flatMap { $0 > 0 ? ReceiptStyle.money($0, cny: true) : nil }]
-            total(L("合计"), amounts.compactMap { $0 }.joined(separator: " + "))
-            Text(L("按 API 价格估算").uppercased()).font(ReceiptStyle.mono(11))
-        }
-    }
-
-    @ViewBuilder
-    private func coverage(_ tokens: Int) -> some View {
-        if tokens < w.total_tokens {
-            Text(L("明细覆盖 %@ 的 token", WrappedStoryData.percentText(WrappedStoryData.percent(tokens, of: w.total_tokens))))
-                .font(ReceiptStyle.mono(11, .bold)).lineLimit(1).minimumScaleFactor(0.8)
-                .padding(.top, 4)
-        }
-    }
-
-    @ViewBuilder
-    private func pen(_ text: String?, trailing: Bool = false) -> some View {
-        if let text {
-            Text(text).font(ReceiptStyle.pen(23)).foregroundColor(ReceiptStyle.pen)
-                .lineLimit(2).minimumScaleFactor(0.75).lineSpacing(-2)
-                .multilineTextAlignment(trailing ? .trailing : .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .rotationEffect(.degrees(-2.5), anchor: trailing ? .trailing : .leading)
-                .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
-                .padding(.top, 9).padding(.bottom, 5)
-        }
-    }
-
-    private func stamp(_ text: String) -> some View {
-        Text(text.uppercased()).font(ReceiptStyle.mono(13, .heavy)).tracking(2)
-            .foregroundColor(ReceiptStyle.stamp)
-            .padding(.horizontal, 11).padding(.vertical, 5)
-            .overlay(Rectangle().stroke(ReceiptStyle.stamp, lineWidth: 2))
-            .rotationEffect(.degrees(-8))
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.top, 8).padding(.trailing, 4)
-    }
-
-    /// A share row with a bar under it, as on the tools slip.
-    private func shareRow(_ item: WrappedStoryShare, largest: Double) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            row(item.name, "\(Fmt.human(item.tokens)) \(WrappedStoryData.percentText(item.share))")
-            GeometryReader { proxy in
-                // Bars are drawn relative to the largest share so the leader spans the slip.
-                Rectangle().fill(ReceiptStyle.ink)
-                    .frame(width: max(3, proxy.size.width * CGFloat(item.share / max(largest, 1))))
-            }
-            .frame(height: 6)
-        }
-    }
-
-    // MARK: - Slips
-
-    @ViewBuilder
-    private var content: some View {
-        switch slide {
-        case .cover: cover
-        case .tokens: tokens
-        case .tools: tools
-        case .models: models
-        case .rhythm: rhythm
-        case .days: days
-        case .projects: projects
-        case .achievements: achievements
-        case .summary: summary
-        }
-    }
-
-    private var cover: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            big(String(data.year), size: 112).padding(.top, 8)
-            Text(L("年度回顾").uppercased()).font(ReceiptStyle.mono(22, .heavy)).tracking(8).padding(.top, 10)
-            Text(L("你这一年的 AI 编程账单"))
-            rule.padding(.top, 8)
-            row(L("期间"), "01/01 – 12/31")
-            row(L("活跃天数"), "\(w.active_days) / \(data.daysInYear)")
-            if data.toolCount > 0 { row(L("工具"), "\(data.toolCount)") }
-            if let top = data.tools.first { row(L("收银员"), top.name.uppercased()) }
-            pen(data.note(for: .cover))
-            stamp(data.isClosed ? L("年度结清") : L("仍在计数"))
-        }
-    }
-
-    private var tokens: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            label(L("今年烧掉的 token"))
-            big(Fmt.human(w.total_tokens))
-            rule.padding(.top, 4)
-            if let split = data.split, !(data.includesCopilot && data.toolCount == 1) {
-                row(L("输入"), WrappedStoryData.percentText(split.input))
-                row(L("输出"), WrappedStoryData.percentText(split.output))
-                row(L("缓存读取"), WrappedStoryData.percentText(split.cacheRead), circled: split.cacheRead >= 50)
-                row(L("缓存写入"), WrappedStoryData.percentText(split.cacheWrite))
-                if data.splitTokens < w.total_tokens { coverage(data.splitTokens) }
-                else { pen(data.note(for: .tokens), trailing: true) }
-                rule
-            }
-            estimate
-            if data.copiesOfWarAndPeace >= 1 {
-                Text(L("≈ %@ 字，约 %@ 部《战争与和平》", Fmt.human(Int(data.words)),
-                       WrappedStoryData.grouped(data.copiesOfWarAndPeace)).uppercased())
-                    .font(ReceiptStyle.mono(11)).lineLimit(1).minimumScaleFactor(0.7)
-            }
-            if w.total_cost > 0 { pen(data.coffeeNote) }
-        }
-    }
-
-    private var tools: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            label(L("年度最常用工具"))
-            big(data.tools.first?.name.uppercased() ?? "-", size: 42).padding(.top, 2)
-            rule.padding(.top, 4)
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(data.tools) { item in shareRow(item, largest: data.tools.map(\.share).max() ?? 100) }
-            }
-            pen(data.note(for: .tools))
-            coverage(data.toolTokens)
-            rule
-            row(L("工具"), "\(data.toolCount)")
-        }
-    }
-
-    /// Which models did the work. Model names keep their own spelling and case.
-    private var models: some View {
-        let rows = data.modelRows { L("另外 %@ 个", $0) }
-        let listed = data.modelsListed
-        let largest = rows.map(\.share).max() ?? 100
-        return VStack(alignment: .leading, spacing: 0) {
-            label(L("本命模型"))
-            big(L10n.data(data.models.first?.name ?? "-"), size: 56).padding(.top, 2)
-            rule.padding(.top, 4)
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { index, item in
-                    VStack(alignment: .leading, spacing: 3) {
-                        row(L10n.data(item.name),
-                            "\(Fmt.human(item.tokens)) \(WrappedStoryData.percentText(item.share))",
-                            bold: index == 0, upper: index >= listed)
-                        GeometryReader { proxy in
-                            Rectangle().fill(ReceiptStyle.ink)
-                                .frame(width: max(3, proxy.size.width * CGFloat(item.share / max(largest, 1))))
-                        }
-                        .frame(height: 6)
-                    }
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(name).lineLimit(1).truncationMode(.tail)
+                        .minimumScaleFactor(squeezeValue ? 1 : 0.75)
+                        .fixedSize(horizontal: squeezeValue, vertical: false)
+                    Spacer(minLength: 0)
+                    circled(Text(value).lineLimit(1).minimumScaleFactor(squeezeValue ? 0.5 : 1)
+                        .fixedSize(horizontal: !squeezeValue, vertical: false), item.circled)
+                        .layoutPriority(squeezeValue ? 0 : 1)
                 }
             }
-            if data.modelTokens < w.total_tokens { coverage(data.modelTokens) }
-            else { pen(data.note(for: .models, displayModel: L10n.data)) }
-            rule
-            row(L("模型数"), "\(data.models.count)")
-            if let usd = data.costliestModel, let cny = data.costliestCNYModel {
-                label(L("账单最高")).padding(.top, 3)
-                row(L10n.data(usd.name), ReceiptStyle.money(usd.cost), circled: true, upper: false)
-                row(L10n.data(cny.name), ReceiptStyle.money(cny.cost, cny: true), circled: true, upper: false)
-            } else if let costliest = data.costliestModel ?? data.costliestCNYModel {
-                row(L("账单最高"), L10n.data(costliest.name), bold: true, upperValue: false, squeezeValue: true)
-                row(L("金额"), ReceiptStyle.money(costliest.cost, cny: data.costliestModel == nil), circled: true)
-            }
-            if data.costliestModel != nil || data.costliestCNYModel != nil {
-                Text(L("按 API 价格估算").uppercased()).font(ReceiptStyle.mono(10))
+            .font(ReceiptStyle.mono(12.5, item.bold ? .bold : .regular))
+            .frame(height: metrics.rowHeight)
+            if let bar = item.bar {
+                GeometryReader { proxy in
+                    // Bars are drawn relative to the largest share so the leader spans the slip.
+                    Rectangle().fill(ReceiptStyle.ink)
+                        .frame(width: max(3, proxy.size.width * CGFloat(min(max(bar, 0), 1))))
+                }
+                .frame(height: metrics.compact ? 4 : 6)
             }
         }
     }
 
-    private var rhythm: some View {
-        let peak = data.peakHour ?? 0
-        let most = CGFloat(max(w.hours.max() ?? 1, 1))
-        return VStack(alignment: .leading, spacing: 0) {
-            label(L("高峰时段"))
-            big(WrappedStoryData.hourText(peak))
+    private func circled<V: View>(_ view: V, _ on: Bool) -> some View {
+        view.padding(.horizontal, on ? 6 : 0)
+            .overlay {
+                if on {
+                    Ellipse().stroke(ReceiptStyle.pen, lineWidth: 2)
+                        .padding(.vertical, -2).rotationEffect(.degrees(-3))
+                }
+            }
+    }
+
+    private func chart(_ chart: WrappedReceiptPage.Chart, height: CGFloat) -> some View {
+        VStack(spacing: 4) {
             HStack(alignment: .bottom, spacing: 3) {
-                ForEach(0..<24, id: \.self) { hour in
-                    let value = hour < w.hours.count ? CGFloat(w.hours[hour]) : 0
-                    Rectangle().fill(hour == peak ? ReceiptStyle.stamp : ReceiptStyle.ink)
+                ForEach(Array(chart.bars.enumerated()), id: \.offset) { index, value in
+                    Rectangle().fill(index == chart.marked ? ReceiptStyle.stamp : ReceiptStyle.ink)
                         .frame(maxWidth: .infinity)
-                        .frame(height: max(2, 84 * value / most))
+                        .frame(height: max(2, height * CGFloat(min(max(value, 0), 1))))
                 }
             }
-            .frame(height: 84, alignment: .bottom).padding(.top, 14)
+            .frame(height: height, alignment: .bottom)
             HStack {
-                ForEach(["00", "06", "12", "18", "23"], id: \.self) { tick in
+                ForEach(Array(chart.ticks.enumerated()), id: \.offset) { index, tick in
                     Text(tick)
-                    if tick != "23" { Spacer() }
+                    if index < chart.ticks.count - 1 { Spacer() }
                 }
             }
-            .font(ReceiptStyle.mono(10.5)).padding(.top, 4)
-            pen(data.note(for: .rhythm))
-            rule
-            if let weekday = data.busiestWeekday { row(L("最忙的星期"), data.weekdayName(weekday)) }
-            if let weekend = data.weekendShare { row(L("周末占比"), WrappedStoryData.percentText(weekend)) }
-            row(L("凌晨占比"), WrappedStoryData.percentText(w.night_share))
+            .font(ReceiptStyle.mono(10))
         }
+        .accessibilityHidden(true)
     }
 
-    private var days: some View {
-        let peaks = Array((w.peak_days ?? []).prefix(3))
-        return VStack(alignment: .leading, spacing: 0) {
-            label(L("最猛的一天"))
-            big(ReceiptStyle.day(peaks.first?.date ?? "").uppercased(), size: 80)
-            rule.padding(.top, 4)
-            ForEach(Array(peaks.enumerated()), id: \.element.date) { index, peak in
-                row("\(index + 1). \(ReceiptStyle.day(peak.date))", Fmt.human(peak.tokens), bold: index == 0)
-            }
-            if let first = peaks.first { pen(data.biggestDayNote(date: ReceiptStyle.day(first.date))) }
-            rule
-            row(L("最长连续"), WrappedStoryData.dayCount(w.streak_max), circled: w.streak_max >= 7)
-            if !data.isClosed, w.streak_cur > 0 { row(L("当前连续"), WrappedStoryData.dayCount(w.streak_cur)) }
-            pen(data.streakNote, trailing: true)
-        }
-    }
+    // MARK: - One receipt
 
-    private var projects: some View {
-        let rows = data.projectRows { L("另外 %@ 个", $0) }
-        let listed = data.projectsListed
-        func name(_ index: Int) -> String {
-            guard index < listed else { return rows[index].name }
-            return hideProjects ? L("匿名项目 %@", String(UnicodeScalar(UInt8(65 + index)))) : rows[index].name
-        }
-        return VStack(alignment: .leading, spacing: 0) {
-            label(L("头号项目"))
-            big(rows.isEmpty ? "-" : name(0), size: 80)
-            rule.padding(.top, 4)
-            ForEach(Array(rows.enumerated()), id: \.offset) { index, item in
-                row(name(index), "\(Fmt.human(item.tokens)) \(WrappedStoryData.percentText(item.share))",
-                    bold: index == 0, upper: index >= listed || hideProjects)
-            }
-            pen(data.note(for: .projects, hideProjects: hideProjects))
-            if let tokens = w.project_tokens { coverage(tokens) }
-            rule
-            row(L("项目数"), "\(data.projectCount)")
-            if w.max_projs_day > 0 { row(L("单日最多项目"), "\(w.max_projs_day)") }
-        }
-    }
-
-    private var achievements: some View {
-        let unlocked = w.achievements
-        let compact = unlocked.count > 10
-        return VStack(alignment: .leading, spacing: 0) {
-            label(L("积分卡"))
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(w.achievements.count)").font(ReceiptStyle.mono(compact ? 54 : 92, .heavy)).tracking(-2)
-                Text("/ \(WrappedStoryData.achievementCategories)").font(ReceiptStyle.mono(20, .heavy))
-                Text(L("已解锁成就").uppercased()).font(ReceiptStyle.mono(12.5, .bold))
-                    .lineLimit(2).minimumScaleFactor(0.7)
-            }
-            .padding(.top, 6)
-            rule.padding(.top, 4)
-            ForEach(unlocked) { item in
-                // Descriptions run long in some languages: drop the leader and shrink them
-                // before letting the badge name be cut.
-                ViewThatFits(in: .horizontal) {
-                    row("[X] " + L10n.data(item.title), item.displayDesc, bold: true, rigidLabel: true)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(("[X] " + L10n.data(item.title)).uppercased()).fixedSize()
-                        Spacer(minLength: 0)
-                        Text(item.displayDesc.uppercased()).lineLimit(1).minimumScaleFactor(0.5)
-                    }
-                    .font(ReceiptStyle.mono(12.5, .bold))
-                    .frame(height: 19)
-                }
-            }
-            pen(data.note(for: .achievements))
-            if w.achievements.count >= 5 && !compact { stamp(L("VIP 会员")) }
-        }
-    }
-
-    private var summary: some View {
+    /// Label, one prominent figure, the sentence that explains it, then the supporting numbers.
+    @ViewBuilder
+    private func content(_ page: WrappedReceiptPage, level: Int) -> some View {
+        let m = metrics
+        let listed = Array(page.rows.prefix(m.rows(page, level: level)))
+        let folded = page.rows.count - listed.count
+        let extra = Array(page.extra.prefix(m.extra(page, level: level)))
+        // A long list of badges leaves less room for the figure above it.
+        let crowded = page.slide == .achievements && page.rows.count > (m.compact ? 4 : 10)
         VStack(alignment: .leading, spacing: 0) {
-            Text(L("我的 %@ 年度回顾", String(data.year)).uppercased())
-                .font(ReceiptStyle.mono(32, .heavy)).tracking(-1)
-                .lineLimit(1).minimumScaleFactor(0.5)
-            rule
-            row(L("token 总量"), Fmt.human(w.total_tokens), bold: true)
-            row(L("活跃天数"), "\(w.active_days)", bold: true)
-            row(L("最长连续"), WrappedStoryData.dayCount(w.streak_max), bold: true)
-            if let peak = data.peakHour { row(L("高峰时段"), WrappedStoryData.hourText(peak), bold: true) }
-            if let top = data.tools.first { row(L("年度最常用工具"), top.name.uppercased(), bold: true) }
-            if data.modelTokens >= w.total_tokens, let model = data.models.first?.name {
-                row(L("本命模型"), L10n.data(model), bold: true, upperValue: false, squeezeValue: true)
+            Text(page.label.uppercased()).font(ReceiptStyle.mono(12.5, .bold))
+                .lineLimit(1).minimumScaleFactor(0.7)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(page.heroKeepCase ? page.hero : page.hero.uppercased())
+                    .font(ReceiptStyle.mono(page.heroSize * m.heroScale * (crowded ? 0.6 : 1), .heavy)).tracking(-2)
+                    .lineLimit(1).minimumScaleFactor(0.3)
+                if let suffix = page.heroSuffix {
+                    Text(suffix).font(ReceiptStyle.mono(20 * max(m.heroScale, 0.8), .heavy)).fixedSize()
+                }
             }
-            if !w.achievements.isEmpty {
-                row(L("成就"), "\(w.achievements.count) / \(WrappedStoryData.achievementCategories)", bold: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, m.compact ? 2 : 6)
+            if let caption = page.caption {
+                Text(caption).font(ReceiptStyle.mono(m.compact ? 11 : 11.5, .bold))
+                    .lineLimit(2).minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, m.compact ? 2 : 4)
             }
-            if w.total_cost > 0 || (w.cost_cny ?? 0) > 0 {
+            if let chart = page.chart {
+                self.chart(chart, height: m.chartHeight(page)).padding(.top, m.compact ? 8 : 14)
+            }
+            rule.padding(.top, m.compact ? 0 : 4)
+            VStack(alignment: .leading, spacing: listed.contains { $0.bar != nil } ? (m.compact ? 3 : 7) : 0) {
+                ForEach(Array(listed.enumerated()), id: \.offset) { _, item in row(item) }
+            }
+            if folded > 0, page.slide == .achievements {
+                Text(L("另外 %@ 个", folded).uppercased()).font(ReceiptStyle.mono(11, .bold))
+                    .frame(height: m.rowHeight)
+            }
+            if let note = page.note {
+                Text(note).font(ReceiptStyle.pen(m.penSize)).foregroundColor(ReceiptStyle.pen)
+                    .lineLimit(2).minimumScaleFactor(0.7).lineSpacing(-2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Tilted about its middle: a full-width line then rises and dips by the same
+                    // few points at its ends, which the padding around it absorbs.
+                    .rotationEffect(.degrees(-2), anchor: .center)
+                    .padding(.top, m.compact ? 9 : 11).padding(.bottom, m.compact ? 6 : 8)
+            }
+            if !extra.isEmpty {
                 rule
-                estimate
+                ForEach(Array(extra.enumerated()), id: \.offset) { _, item in row(item) }
             }
-            rule
-            pen(data.note(for: .summary))
-            stamp(L("以 token 付讫"))
+            ForEach(Array(page.caveats.prefix(m.caveats(page, level: level)).enumerated()), id: \.offset) { _, line in
+                Text(line.uppercased()).font(ReceiptStyle.mono(10)).lineLimit(1).minimumScaleFactor(0.65)
+                    .padding(.top, 2)
+            }
+            if let stamp = page.stamp, m.stamp(page, level: level) {
+                Text(stamp.uppercased()).font(ReceiptStyle.mono(m.compact ? 11.5 : 13, .heavy)).tracking(2)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .foregroundColor(ReceiptStyle.stamp)
+                    .padding(.horizontal, 11).padding(.vertical, m.compact ? 3 : 5)
+                    .overlay(Rectangle().stroke(ReceiptStyle.stamp, lineWidth: 2))
+                    .rotationEffect(.degrees(-8))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.top, m.compact ? 4 : 8).padding(.trailing, 4)
+            }
         }
     }
 }

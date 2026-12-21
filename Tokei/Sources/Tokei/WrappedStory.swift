@@ -296,8 +296,13 @@ struct WrappedDayRatio: Equatable {
     var date: String
     var tokens: Int
     /// Median tokens across the days that had any usage.
-    var usual: Int
+    var usual: Double
     var ratio: Double
+
+    func usualText(_ text: WrappedStoryText) -> String {
+        if usual < 1000 && usual.rounded() != usual { return String(format: "%.1f", usual) }
+        return text.tokens(Int(usual.rounded()))
+    }
 }
 
 struct WrappedBusiestMonth: Equatable {
@@ -326,9 +331,6 @@ struct WrappedYearChange: Equatable {
     var toDate: Bool
     /// The last day of the baseline stretch, when `toDate`.
     var through: String
-    /// True when last year's records start after January, so the baseline may be incomplete.
-    var partialBaseline: Bool
-    var baselineStart: String
 }
 
 /// An earned label for how the year's usage is shaped. See `WrappedStoryData.personality`.
@@ -402,7 +404,10 @@ struct WrappedReceiptPage: Equatable {
         /// 0...1 per bar.
         var bars: [Double]
         var marked: Int?
-        var ticks: [String]
+        /// Bar index to label. January and midnight are both bar zero.
+        var ticks: [Int: String]
+
+        var tickLabels: [String] { bars.indices.compactMap { ticks[$0] } }
     }
 
     var slide: WrappedStorySlide
@@ -430,7 +435,7 @@ struct WrappedReceiptPage: Equatable {
 
     var allText: [String] {
         [label, hero, heroSuffix, caption, note, stamp, footer].compactMap { $0 }
-            + (rows + extra).flatMap { [$0.name, $0.value] } + caveats + (chart?.ticks ?? [])
+            + (rows + extra).flatMap { [$0.name, $0.value] } + caveats + (chart?.tickLabels ?? [])
     }
 }
 
@@ -606,9 +611,11 @@ struct WrappedStoryData {
     }
 
     var peakHour: Int? {
-        guard let most = wrapped.hours.max(), most > 0 else { return nil }
+        guard wrapped.hours.count == 24, let most = wrapped.hours.max(), most > 0 else { return nil }
         return wrapped.hours.firstIndex(of: most)
     }
+
+    var timedTokens: Int { wrapped.hours.reduce(0, +) }
 
     /// 0 is Monday, matching the collector's weekday buckets.
     var busiestWeekday: Int? {
@@ -638,7 +645,7 @@ struct WrappedStoryData {
         return total > 0 ? Self.percent(wrapped.hours[5...8].reduce(0, +), of: total) : nil
     }
 
-    var words: Double { Double(wrapped.total_tokens) * Self.wordsPerToken }
+    var words: Double { Double(outputTokens) * Self.wordsPerToken }
     var copiesOfWarAndPeace: Int { Int((words / Self.wordsInWarAndPeace).rounded()) }
 
     /// How many projects get a row of their own: four, or all five when there are exactly five,
@@ -668,6 +675,12 @@ struct WrappedStoryData {
 
     var projectCount: Int { max(wrapped.project_count ?? 0, wrapped.projects.count) }
 
+    /// Old snapshots can contain only the first eight projects. Without a
+    /// denominator or proof the list is complete, show absolute counts only.
+    var hasProjectTotal: Bool {
+        (wrapped.project_tokens ?? 0) > 0 || wrapped.project_count == wrapped.projects.count
+    }
+
     /// Slides that have something to show, in story order.
     var slides: [WrappedStorySlide] {
         guard wrapped.total_tokens > 0 else { return [] }
@@ -676,10 +689,10 @@ struct WrappedStoryData {
             case .cover, .tokens, .summary: return true
             case .tools: return !tools.isEmpty
             case .models: return !models.isEmpty
-            case .rhythm: return peakHour != nil
-            case .days: return !(wrapped.peak_days ?? []).isEmpty || dayRatio != nil
+            case .rhythm: return peakHour != nil || personality.kind != .steady
+            case .days: return !(wrapped.peak_days ?? []).isEmpty || !days.isEmpty
             case .months: return busiestMonth != nil
-            case .projects: return !wrapped.projects.isEmpty
+            case .projects: return !wrapped.projects.isEmpty && projectTokens > 0
             case .achievements: return !wrapped.achievements.isEmpty
             }
         }
@@ -693,11 +706,11 @@ struct WrappedStoryData {
         guard days.count >= Self.minimumDaysForUsualDay else { return nil }
         let sorted = days.compactMap(\.tokens).sorted()
         let middle = sorted.count / 2
-        let usual = sorted.count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+        let usual = (Double(sorted[(sorted.count - 1) / 2]) + Double(sorted[middle])) / 2
         // Ties go to the earliest day.
         guard usual > 0, let peak = days.max(by: { ($0.tokens ?? 0, $1.date) < ($1.tokens ?? 0, $0.date) }),
               let tokens = peak.tokens else { return nil }
-        return WrappedDayRatio(date: peak.date, tokens: tokens, usual: usual, ratio: Double(tokens) / Double(usual))
+        return WrappedDayRatio(date: peak.date, tokens: tokens, usual: usual, ratio: Double(tokens) / usual)
     }
 
     /// The month with the most tokens. Ties go to the earlier month.
@@ -735,7 +748,8 @@ struct WrappedStoryData {
             return .switched(month: last.month, from: last.from, to: last.to, changes: changes.count)
         }
         let distinct = Set(leaders.values)
-        if leaders.count >= 2, distinct.count == 1, let tool = distinct.first {
+        if leaders.count >= 2, distinct.count == 1, let tool = distinct.first,
+           let start = leaders.keys.min(), let end = leaders.keys.max(), end - start + 1 == leaders.count {
             return .steady(tool: tool, months: leaders.count)
         }
         return nil
@@ -750,9 +764,10 @@ struct WrappedStoryData {
     /// The top two projects' share of all project-attributed tokens.
     var projectFocus: (share: Double, projects: Int)? {
         let total = projectTokens
-        guard total > 0, !wrapped.projects.isEmpty else { return nil }
+        guard hasProjectTotal, total > 0, !wrapped.projects.isEmpty else { return nil }
         let top = wrapped.projects.prefix(2).reduce(0) { $0 + $1.tokens }
-        return (min(100, Self.percent(top, of: total)), projectCount)
+        guard wrapped.projects.count > 1 || top == total else { return nil }
+        return (min(100, Self.percent(top, of: total)), wrapped.projects.count == 1 ? 1 : projectCount)
     }
 
     /// This year against last year. A finished year is compared with the whole of the one
@@ -763,13 +778,18 @@ struct WrappedStoryData {
         let toDate = !isClosed
         let baseTokens = toDate ? previous.tokens_to_date : previous.tokens
         let baseDays = toDate ? previous.active_days_to_date : previous.active_days
-        guard baseTokens > 0 else { return nil }
+        guard baseTokens > 0, baseDays > 0, wrapped.active_days > 0,
+              previous.first_day.hasPrefix("\(previous.year)-01-") else { return nil }
+        if toDate {
+            guard let today, today.hasPrefix("\(year)-"), today.count == 10 else { return nil }
+            let suffix = today.suffix(5)
+            let end = suffix == "02-29" ? "02-28" : String(suffix)
+            guard previous.through == "\(previous.year)-\(end)", previous.first_day <= previous.through else { return nil }
+        }
         let change = (Double(wrapped.total_tokens) - Double(baseTokens)) / Double(baseTokens) * 100
         return WrappedYearChange(
             previousYear: previous.year, tokens: change, activeDays: wrapped.active_days - baseDays,
-            toDate: toDate, through: previous.through,
-            partialBaseline: previous.first_day > String(format: "%04d-01-31", previous.year),
-            baselineStart: previous.first_day)
+            toDate: toDate, through: previous.through)
     }
 
     /// An earned label. Each candidate has a threshold; the one furthest past its threshold
@@ -784,8 +804,8 @@ struct WrappedStoryData {
     var personality: (kind: WrappedPersonality, stat: Double) {
         let fullTools = toolTokens >= wrapped.total_tokens
         let candidates: [(WrappedPersonality, Double, Double)] = [
-            (.nightOwl, lateShare ?? 0, 30),
-            (.earlyBird, earlyShare ?? 0, 12),
+            (.nightOwl, timedTokens == wrapped.total_tokens ? lateShare ?? 0 : 0, 30),
+            (.earlyBird, timedTokens == wrapped.total_tokens ? earlyShare ?? 0 : 0, 12),
             (.weekendWarrior, weekendShare ?? 0, 30),
             (.modelExplorer, Double(models.count), 8),
             (.toolLoyalist, fullTools ? (tools.first?.share ?? 0) : 0, 80),
@@ -856,8 +876,8 @@ struct WrappedStoryData {
 
     /// "+212%" or "−18%".
     static func changeText(_ percent: Double) -> String {
-        let rounded = Int(percent.rounded())
-        return (rounded >= 0 ? "+" : "−") + grouped(abs(rounded)) + "%"
+        if percent == 0 { return "0%" }
+        return (percent > 0 ? "+" : "−") + percentText(abs(percent))
     }
 
     static func grouped(_ value: Int) -> String {

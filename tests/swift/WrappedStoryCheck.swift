@@ -33,7 +33,7 @@ func L(_ key: String, _ args: Any...) -> String {
         "total_tokens": 1000, "total_cost": 400, "active_days": 292, "streak_max": 46, "streak_cur": 2,
         "busiest": ["date": "2026-07-21", "tokens": 300], "peak_days": [["date": "2026-07-21", "tokens": 300]],
         "top_model": ["name": "Opus", "tokens": 700],
-        "hours": Array(repeating: 0, count: 22) + [9, 1], "weekday": [10, 40, 10, 10, 10, 10, 10],
+        "hours": Array(repeating: 0, count: 22) + [900, 100], "weekday": [10, 40, 10, 10, 10, 10, 10],
         "projects": [["name": "alpha", "tokens": 600, "cost": 1], ["name": "beta", "tokens": 100, "cost": 1]],
         "max_projs_day": 2, "project_count": 12, "project_tokens": 1000, "night_share": 0, "first_day": "2026-01-01",
         "achievements": [["icon": "a", "title": "铁人", "desc": "连续 46 天", "tint": "coral"]], "period": "2026",
@@ -161,6 +161,9 @@ func L(_ key: String, _ args: Any...) -> String {
         // An even count takes the mean of the two middle days; equal peaks go to the earlier day.
         let even = story(top: ["daily": days([4, 8, 50, 50] + Array(repeating: 6, count: 10))])
         precondition(even.dayRatio?.usual == 6 && even.dayRatio?.date == "2026-03-03")
+        let half = story(top: ["daily": days(Array(repeating: 1, count: 7) + Array(repeating: 2, count: 6) + [3])])
+        precondition(half.dayRatio?.usual == 1.5 && half.dayRatio?.ratio == 2 && half.lead != .dayRatio)
+        precondition(half.page(for: .days, options: hidden).rows.last?.value == "1.5")
 
         // MARK: Busiest month
         let monthly = days([5, 5], from: "2026-02-01") + days([30], from: "2026-06-10") + days([30], from: "2026-11-02")
@@ -172,6 +175,7 @@ func L(_ key: String, _ args: Any...) -> String {
                                   "story": ["today": "2026-11-20"]])
         precondition(running.busiestMonth?.month == 11 && running.busiestMonth?.toDate == true)
         precondition(running.page(for: .months, options: hidden).caption?.hasSuffix("（本月至今）") == true)
+        precondition(running.highlight(.busiestMonth, options: hidden)?.sentence.contains("本月至今") == true)
         let finished = story(top: ["daily": days([30], from: "2026-11-02"), "story": ["today": "2027-01-03"]], closed: true)
         precondition(finished.busiestMonth?.toDate == false && finished.slides.contains(.months))
         // A month only opens the story once three months have usage: a year's only month is no discovery.
@@ -189,6 +193,9 @@ func L(_ key: String, _ args: Any...) -> String {
         // A gap between the months, a tied month and a month with too little usage establish nothing.
         let gap = story(top: ["tool_months": ["claude": months([3: 90, 6: 10]), "codex": months([3: 10, 6: 90])]])
         precondition(gap.toolEvolution == nil)
+        precondition(story(top: ["tool_months": ["claude": months([1: 50, 3: 50])]]).toolEvolution == nil)
+        precondition(story(top: ["tool_months": ["claude": months([1: 50, 2: 10, 3: 50]),
+                                                  "codex": months([2: 10])]]).toolEvolution == nil)
         let tied = story(top: ["tool_months": ["claude": months([3: 90, 4: 50]), "codex": months([3: 10, 4: 50])]])
         precondition(tied.toolEvolution == nil)
         let thin = story(top: ["tool_months": ["claude": months([3: 900, 4: 1]), "codex": months([3: 100, 4: 9])]])
@@ -204,14 +211,14 @@ func L(_ key: String, _ args: Any...) -> String {
         let growing = story(top: previous(["tokens": 4000, "active_days": 300, "tokens_to_date": 400,
                                            "active_days_to_date": 250, "through": "2025-06-30", "first_day": "2025-01-02"]))
         let change = growing.yearChange!
-        precondition(change.toDate && change.tokens == 150 && change.activeDays == 42 && !change.partialBaseline)
+        precondition(change.toDate && change.tokens == 150 && change.activeDays == 42)
         precondition(growing.lead == .yearChange && WrappedStoryData.changeText(change.tokens) == "+150%")
         precondition(growing.highlight(.yearChange, options: hidden)?.sentence == "我的 token 用量比 2025 年同期多了 150%。")
         // A finished year is compared with the whole of the one before.
         let closed = story(top: previous(["tokens": 4000, "active_days": 300, "tokens_to_date": 400,
-                                          "first_day": "2025-03-04"]), closed: true)
+                                          "first_day": "2025-01-04"]), closed: true)
         precondition(closed.yearChange?.toDate == false && closed.yearChange?.tokens == -75)
-        precondition(closed.yearChange?.partialBaseline == true && WrappedStoryData.changeText(-75) == "−75%")
+        precondition(WrappedStoryData.changeText(-75) == "−75%")
         precondition(closed.highlight(.yearChange, options: hidden)?.sentence == "我的 token 用量比 2025 年少了 75%。")
         // No baseline is no comparison. It is never reported as zero growth, and never leads.
         let noHistory = story(top: previous([:]).merging(["daily": days([30], from: "2026-11-02")]) { _, new in new })
@@ -219,6 +226,16 @@ func L(_ key: String, _ args: Any...) -> String {
         precondition(noHistory.page(for: .months, options: hidden).caveats == ["没有 2025 年的记录，不作比较"])
         precondition(!everything(noHistory, open).contains("+0%") && !everything(noHistory, open).contains("−0%"))
         precondition(story(top: previous(["tokens": 500, "tokens_to_date": 0])).yearChange == nil)
+        let late = story(top: previous(["tokens": 12, "active_days": 1, "first_day": "2025-09-04"]), closed: true)
+        precondition(late.yearChange == nil && late.lead != .yearChange)
+        precondition(late.page(for: .months, options: hidden).caveats == ["2025 年的记录从 2025-09-04 开始"])
+        precondition(!late.caption(selection: nil, options: hidden).contains("2025"))
+        let missingDays = story(top: previous(["tokens": 5, "first_day": "2025-01-15"]), closed: true)
+        precondition(missingDays.yearChange == nil)
+        let leap: [String: Any] = ["story": ["today": "2028-02-29", "previous_year": [
+            "year": 2027, "through": "2027-02-28", "first_day": "2027-01-14",
+            "tokens_to_date": 250, "active_days_to_date": 12]]]
+        precondition(story(top: leap, year: 2028).yearChange?.tokens == 300)
         precondition(story(year: 2024).daysInYear == 366 && base.daysInYear == 365)
 
         // MARK: Coding personality
@@ -235,9 +252,13 @@ func L(_ key: String, _ args: Any...) -> String {
                             models: quietModels)
         precondition(weekend.personality.kind == .weekendWarrior && weekend.personality.stat == 50)
         // Early share 12% is exactly on its threshold, like a 30-day streak: the earlier rule wins the tie.
-        let tieBreak = story(["hours": hours([6: 12, 12: 88]), "weekday": [2, 2, 2, 2, 2, 0, 0], "streak_max": 30],
+        let tieBreak = story(["hours": hours([6: 120, 12: 880]), "weekday": [2, 2, 2, 2, 2, 0, 0], "streak_max": 30],
                              models: quietModels)
         precondition(tieBreak.personality.kind == .earlyBird)
+        let partialHours = story(["hours": hours([23: 5]), "streak_max": 1], models: quietModels)
+        precondition(partialHours.personality.kind == .steady)
+        precondition(partialHours.highlight(.peakHour, options: open) == nil)
+        precondition(partialHours.page(for: .rhythm, options: open).caveats == ["有时段记录的 token 占 1%"])
         let loyal = story(["hours": hours([12: 9]), "weekday": [2, 2, 2, 2, 2, 0, 0], "streak_max": 3],
                           models: [["name": "Opus", "tool": "claude", "in": 900, "out": 100, "tokens": 1000]])
         precondition(loyal.personality.kind == .toolLoyalist && loyal.personalityStat() == "100% 的 token 都交给了 Claude Code")
@@ -255,6 +276,9 @@ func L(_ key: String, _ args: Any...) -> String {
         let unattributed = story(["projects": [[String: Any]](), "project_count": 0, "project_tokens": 0])
         precondition(unattributed.projectFocus == nil && !unattributed.slides.contains(.projects))
         precondition(unattributed.highlight(.projectFocus, options: open) == nil)
+        let truncated = story(["project_tokens": NSNull()])
+        precondition(truncated.projectFocus == nil && truncated.lead != .projectFocus)
+        precondition(!truncated.page(for: .projects, options: open).allText.joined().contains("%"))
 
         // MARK: Money is US dollars only
         precondition(WrappedStoryData.usd(1234.56) == "US$1,234.56" && WrappedStoryData.usd(0.001) == "<US$0.01")
@@ -335,7 +359,7 @@ func L(_ key: String, _ args: Any...) -> String {
         precondition(automatic.headline == .dayRatio && automatic.stats == [.tokens, .activeDays, .personality]
                      && automatic.badge == "铁人")
         let summary = busy.page(for: .summary, options: hidden)
-        precondition(summary.label == "我的 2026 年度回顾" && summary.hero == "17.3×" && summary.caption == "最猛的一天")
+        precondition(summary.label == "我的 2026 年度回顾" && summary.hero == "17.3×" && summary.caption == cover.caption)
         var edits = automatic
         edits.setStat(.topTool, at: 0)
         precondition(edits.stats == [.topTool, .activeDays, .personality])
@@ -394,6 +418,12 @@ func L(_ key: String, _ args: Any...) -> String {
         let covered = story(["total_tokens": 2000])
         precondition(covered.page(for: .models, options: open).caveats.contains("明细覆盖 50% 的 token"))
         precondition(covered.page(for: .models, options: open).note == nil && covered.highlight(.topModel, options: open) == nil)
+        let tiny = story(models: [["tool": "pi", "in": 1, "cr": 8, "out": 1, "cost": 1]])
+        precondition(tiny.lead == .tokens && tiny.costliestModel == nil)
+        for id in [WrappedHighlight.output, .cacheReuse, .topTool, .topModel] {
+            precondition(tiny.highlight(id, options: open) == nil)
+        }
+        precondition(tiny.page(for: .tokens, options: open).caveats.contains("明细覆盖 1% 的 token"))
         // Copilot reports output only; the receipt keeps saying so.
         let copilot = story(models: [["name": "GPT (GitHub Copilot)", "tool": "copilot", "out": 900, "reason": 100]])
         precondition(copilot.includesCopilot && copilot.outputTokens == 1000 && copilot.page(for: .tokens, options: open).rows.count == 1)

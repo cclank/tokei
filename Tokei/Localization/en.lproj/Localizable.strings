@@ -957,8 +957,6 @@
 "模型探索家" = "Model Explorer";
 "马拉松选手" = "Marathoner";
 "稳健派" = "Steady Builder";
-"一天都没落下。" = "Not a single day missed.";
-"不赶不慢，稳稳地用了一整年。" = "No rush, no drama. A steady year.";
 "去年的你，大概想不到。" = "Last year's you would not have guessed.";
 "少而精，也是一种进步。" = "Less, but better. That counts as progress.";
 "周末也没让终端闲着。" = "The terminal got no weekends off.";
@@ -1020,3 +1018,8 @@
 "重置" = "Reset";
 "把一年的用量打成一叠可以分享的小票" = "A year of usage, printed as receipts you can share";
 "突破 %@" = "%@ Club";
+"%@（本月至今）" = "%@ (month to date)";
+"已列出的项目 token" = "Tokens in listed projects";
+"连续用量，耐力惊人。" = "Now that’s a streak.";
+"按自己的节奏来。" = "At your own pace.";
+"有时段记录的 token 占 %@" = "Time known for %@ of tokens";

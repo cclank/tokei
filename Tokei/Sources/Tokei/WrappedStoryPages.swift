@@ -61,8 +61,8 @@ extension WrappedStoryData {
         case .weekendWarrior: return L("周末也没让终端闲着。")
         case .modelExplorer: return L("货比三家，才知道谁最合手。")
         case .toolLoyalist: return L("认准了就不换。")
-        case .marathoner: return L("一天都没落下。")
-        case .steady: return L("不赶不慢，稳稳地用了一整年。")
+        case .marathoner: return L("连续用量，耐力惊人。")
+        case .steady: return L("按自己的节奏来。")
         }
     }
 
@@ -82,15 +82,15 @@ extension WrappedStoryData {
             return value(L("活跃天数"), "\(wrapped.active_days)",
                          L("这一年我有 %@ 天在用 AI 写代码。", wrapped.active_days))
         case .personality:
-            guard peakHour != nil || !models.isEmpty else { return nil }
+            guard wrapped.total_tokens > 0, peakHour != nil || personality.kind != .steady else { return nil }
             let name = personalityName(personality.kind)
             return value(L("编程人格"), name, L("我的编程人格是「%@」。", name))
         case .topTool:
-            guard let top = tools.first, toolCount > 0 else { return nil }
+            guard let top = tools.first, toolTokens == wrapped.total_tokens else { return nil }
             return value(L("年度最常用工具"), top.name, L("我最常用的工具是 %@。", top.name))
         case .busiestMonth:
             guard let month = busiestMonth else { return nil }
-            let name = text.month(month.month)
+            let name = month.toDate ? L("%@（本月至今）", text.month(month.month)) : text.month(month.month)
             return value(L("最忙的月份"), name,
                          L("%@ 是我最忙的月份，占全年的 %@。", name, Self.percentText(month.share)))
         case .dayRatio:
@@ -99,7 +99,7 @@ extension WrappedStoryData {
             return value(L("最猛的一天"), times,
                          L("%@ 那天，我的 token 用量是平日的 %@。", text.day(ratio.date), times))
         case .cacheReuse:
-            guard let share = cacheReuse else { return nil }
+            guard splitTokens == wrapped.total_tokens, let share = cacheReuse else { return nil }
             return value(L("缓存复用"), Self.percentText(share),
                          L("我的 token 有 %@ 是缓存复用。", Self.percentText(share)))
         case .streak:
@@ -107,7 +107,7 @@ extension WrappedStoryData {
             let days = Self.dayCount(wrapped.streak_max)
             return value(L("最长连续"), days, L("我最长连续用了 %@。", days))
         case .yearChange:
-            guard let change = yearChange else { return nil }
+            guard let change = yearChange, change.tokens != 0 else { return nil }
             let previous = String(change.previousYear)
             let amount = Self.percentText(abs(change.tokens))
             let sentence: String
@@ -131,11 +131,11 @@ extension WrappedStoryData {
                 ? value(L("项目专注度"), share, L("我的项目 token 全在一个项目里。"))
                 : value(L("前两个项目占比"), share, L("我的前两个项目占了全部项目 token 的 %@。", share))
         case .output:
-            guard outputTokens > 0 else { return nil }
+            guard splitTokens == wrapped.total_tokens, outputTokens > 0 else { return nil }
             let tokens = text.tokens(outputTokens)
             return value(L("输出 token"), tokens, L("AI 为我生成了 %@ 输出 token。", tokens))
         case .peakHour:
-            guard let hour = peakHour else { return nil }
+            guard timedTokens == wrapped.total_tokens, let hour = peakHour else { return nil }
             return value(L("高峰时段"), Self.hourText(hour), L("我的用量高峰在 %@。", Self.hourText(hour)))
         case .cost:
             guard !options.hideCosts, let usd else { return nil }
@@ -160,7 +160,7 @@ extension WrappedStoryData {
         if let change = yearChange, abs(change.tokens) >= 25 { return .yearChange }
         if let ratio = dayRatio, ratio.ratio >= 3 { return .dayRatio }
         if let month = busiestMonth, month.share >= 25, months.filter({ $0 > 0 }).count >= 3 { return .busiestMonth }
-        if let reuse = cacheReuse, reuse >= 60 { return .cacheReuse }
+        if splitTokens == wrapped.total_tokens, let reuse = cacheReuse, reuse >= 60 { return .cacheReuse }
         if let focus = projectFocus, focus.projects >= 2, focus.share >= 75 { return .projectFocus }
         return .tokens
     }
@@ -171,7 +171,7 @@ extension WrappedStoryData {
         case .yearChange:
             return (yearChange?.tokens ?? 0) >= 0 ? L("去年的你，大概想不到。") : L("少而精，也是一种进步。")
         case .dayRatio:
-            return dayRatio.map { L("平日一天大约 %@ token，那天显然不平常。", text.tokens($0.usual)) }
+            return dayRatio.map { L("平日一天大约 %@ token，那天显然不平常。", $0.usualText(text)) }
         case .busiestMonth: return L("那个月到底在赶什么？")
         case .cacheReuse: return L("能复用的，绝不重算。")
         case .projectFocus: return L("心思都花在了刀刃上。")
@@ -268,6 +268,10 @@ extension WrappedStoryData {
 
     private func shareValue(_ item: WrappedStoryShare, _ text: WrappedStoryText) -> String {
         "\(text.tokens(item.tokens)) \(Self.percentText(item.share))"
+    }
+
+    private func nameInNote(_ name: String) -> String {
+        name.count > 22 ? name.prefix(14) + "…" + name.suffix(6) : name
     }
 
     /// One receipt as text, for these settings. `selection` only matters for the summary.
@@ -369,7 +373,7 @@ extension WrappedStoryData {
         case .models:
             let rows = modelRows { L("另外 %@ 个", $0) }
             let largest = max(rows.map(\.share).max() ?? 100, 1)
-            page.label = L("本命模型")
+            page.label = modelTokens < w.total_tokens ? L("模型") : L("本命模型")
             page.hero = text.model(models.first?.name ?? "-")
             page.heroSize = 56
             page.heroKeepCase = true
@@ -383,11 +387,11 @@ extension WrappedStoryData {
             } else if let top = models.first {
                 if models.count == 1 { page.note = L("全年只用一个模型，够专一。") }
                 else if ranksCosts, let costliest = costliestModel, costliest.name != top.name {
-                    page.note = L("%@ 用得不算最多，账单却最高。品味不便宜。", text.model(costliest.name))
+                    page.note = L("%@ 用得不算最多，账单却最高。品味不便宜。", nameInNote(text.model(costliest.name)))
                 } else if top.share >= 70 {
-                    page.note = L("%@ 包办了 %@，其他模型都在坐冷板凳。", text.model(top.name), Self.percentText(top.share))
+                    page.note = L("%@ 包办了 %@，其他模型都在坐冷板凳。", nameInNote(text.model(top.name)), Self.percentText(top.share))
                 } else if models.count >= 8 { page.note = L("换过 %@ 个模型，还在找对的那个？", models.count) }
-                else { page.note = L("%@ 领跑，但你没把鸡蛋放在一个篮子里。", text.model(top.name)) }
+                else { page.note = L("%@ 领跑，但你没把鸡蛋放在一个篮子里。", nameInNote(text.model(top.name))) }
             }
             if ranksCosts, let costliest = costliestModel {
                 page.extra.append(Row(name: text.model(costliest.name), value: Self.usd(costliest.cost),
@@ -402,10 +406,15 @@ extension WrappedStoryData {
             page.heroSize = 56
             page.caption = personalityStat()
             page.note = personalityRemark()
-            let most = Double(max(w.hours.max() ?? 1, 1))
-            page.chart = .init(bars: (0..<24).map { $0 < w.hours.count ? Double(w.hours[$0]) / most : 0 },
-                               marked: peakHour, ticks: ["00", "06", "12", "18", "23"])
-            if let hour = peakHour { page.rows.append(Row(name: L("高峰时段"), value: Self.hourText(hour), bold: true)) }
+            if let hour = peakHour {
+                let most = Double(w.hours[hour])
+                page.chart = .init(bars: w.hours.map { Double($0) / most },
+                                   marked: hour, ticks: [0: "00", 6: "06", 12: "12", 18: "18", 23: "23"])
+                page.rows.append(Row(name: L("高峰时段"), value: Self.hourText(hour), bold: true))
+                if timedTokens < w.total_tokens {
+                    page.caveats.append(L("有时段记录的 token 占 %@", Self.percentText(Self.percent(timedTokens, of: w.total_tokens))))
+                }
+            }
             if let weekday = busiestWeekday { page.rows.append(Row(name: L("最忙的星期"), value: weekdayName(weekday))) }
             if let weekend = weekendShare { page.rows.append(Row(name: L("周末占比"), value: Self.percentText(weekend))) }
             if let late = lateShare { page.rows.append(Row(name: L("深夜占比"), value: Self.percentText(late))) }
@@ -428,7 +437,7 @@ extension WrappedStoryData {
             page.rows = peaks.enumerated().map { index, day in
                 Row(name: "\(index + 1). \(text.day(day.date))", value: text.tokens(day.tokens ?? 0), bold: index == 0)
             }
-            if let ratio = dayRatio { page.rows.append(Row(name: L("平日的一天"), value: text.tokens(ratio.usual))) }
+            if let ratio = dayRatio { page.rows.append(Row(name: L("平日的一天"), value: ratio.usualText(text))) }
             if let first = peaks.first { page.note = L("不管 %@ 那天上线了什么，希望它没出事。", text.day(first.date)) }
             page.extra.append(Row(name: L("最长连续"), value: Self.dayCount(w.streak_max), circled: w.streak_max >= 7))
             if !isClosed, w.streak_cur > 0 {
@@ -445,7 +454,7 @@ extension WrappedStoryData {
                                             : L("%@ token，占全年的 %@", tokens, share)
                 let most = Double(max(months.max() ?? 1, 1))
                 page.chart = .init(bars: months.map { Double($0) / most }, marked: month.month - 1,
-                                   ticks: ["1", "3", "6", "9", "12"])
+                                   ticks: [0: "1", 2: "3", 5: "6", 8: "9", 11: "12"])
             }
             page.note = L("那个月到底在赶什么？")
             if let change = yearChange {
@@ -457,12 +466,12 @@ extension WrappedStoryData {
                 if change.toDate, !change.through.isEmpty {
                     page.caveats.append(L("与去年同期比较，截至 %@", text.day(change.through)))
                 }
-                if change.partialBaseline {
-                    page.caveats.append(L("%@ 年的记录从 %@ 开始", previous, text.day(change.baselineStart)))
+            } else if let previous = previousYear, previous.year == year - 1 {
+                if !previous.first_day.isEmpty && !previous.first_day.hasPrefix("\(previous.year)-01-") {
+                    page.caveats.append(L("%@ 年的记录从 %@ 开始", String(previous.year), text.day(previous.first_day)))
+                } else if previous.tokens <= 0 && previous.tokens_to_date <= 0 {
+                    page.caveats.append(L("没有 %@ 年的记录，不作比较", String(previous.year)))
                 }
-            } else if let previous = previousYear {
-                // No baseline means no comparison. It is said plainly, never shown as 0%.
-                page.caveats.append(L("没有 %@ 年的记录，不作比较", String(previous.year)))
             }
 
         case .projects:
@@ -476,18 +485,20 @@ extension WrappedStoryData {
                 page.hero = Self.percentText(focus.share)
                 page.caption = focus.projects <= 1 ? L("项目 token 全在一个项目里") : L("前两个项目占全部项目 token")
             } else {
-                page.hero = "-"
+                page.hero = text.tokens(projectTokens)
+                page.caption = L("已列出的项目 token")
             }
             page.rows = rows.indices.map { index in
-                Row(name: name(index), value: shareValue(rows[index], text), bold: index == 0,
+                Row(name: name(index), value: hasProjectTotal ? shareValue(rows[index], text) : text.tokens(rows[index].tokens),
+                    bold: index == 0,
                     keepNameCase: index < listed && !options.hideProjects)
             }
             if options.hideProjects {
                 page.note = L("项目名已隐藏，你自己心里有数。")
             } else if let top = rows.first {
-                if top.share >= 50 { page.note = L("%@ 占了 %@，绝对主角。", top.name, Self.percentText(top.share)) }
+                if hasProjectTotal, top.share >= 50 { page.note = L("%@ 占了 %@，绝对主角。", nameInNote(top.name), Self.percentText(top.share)) }
                 else if projectCount >= 10 { page.note = L("碰过 %@ 个项目，都写完了吗？", projectCount) }
-                else { page.note = L("%@ 是今年的心头好。", top.name) }
+                else { page.note = L("%@ 是今年的心头好。", nameInNote(top.name)) }
             }
             page.extra.append(Row(name: L("项目数"), value: "\(projectCount)"))
             if w.max_projs_day > 0 { page.extra.append(Row(name: L("单日最多项目"), value: "\(w.max_projs_day)")) }
@@ -521,7 +532,7 @@ extension WrappedStoryData {
             page.hero = headline?.value ?? text.tokens(w.total_tokens)
             page.heroSize = 80
             page.heroKeepCase = [.topModel, .topTool].contains(chosen.headline)
-            page.caption = headline?.label
+            page.caption = page.heroKeepCase ? headline?.label : headline?.sentence
             page.rows = chosen.stats.compactMap { highlight($0, options: options, text: text) }.map {
                 Row(name: $0.label, value: $0.value, bold: true, keepValueCase: $0.id == .topModel)
             }

@@ -798,8 +798,6 @@
 "模型探索家" = "Explorateur de modèles";
 "马拉松选手" = "Marathonien";
 "稳健派" = "Bâtisseur régulier";
-"一天都没落下。" = "Pas un seul jour manqué.";
-"不赶不慢，稳稳地用了一整年。" = "Ni précipitation ni drame. Une année régulière.";
 "去年的你，大概想不到。" = "Vous de l'an dernier ne l'aurait pas deviné.";
 "少而精，也是一种进步。" = "Moins, mais mieux. C'est aussi un progrès.";
 "周末也没让终端闲着。" = "Le terminal n'a pas eu de week-end.";
@@ -861,6 +859,11 @@
 "重置" = "Réinitialiser";
 "把一年的用量打成一叠可以分享的小票" = "Une année d'utilisation, imprimée en tickets à partager";
 "突破 %@" = "Club des %@";
+"%@（本月至今）" = "%@ (mois en cours)";
+"已列出的项目 token" = "Tokens des projets affichés";
+"连续用量，耐力惊人。" = "Belle série !";
+"按自己的节奏来。" = "À votre rythme.";
+"有时段记录的 token 占 %@" = "Heure connue pour %@ des tokens";
 "%@ 个项目" = "%@ projets";
 "%@ 天活跃" = "%@ jours actifs";
 "%@%% 在凌晨" = "%@%% la nuit";

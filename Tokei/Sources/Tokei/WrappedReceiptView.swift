@@ -263,7 +263,7 @@ struct WrappedReceiptSlideView: View {
     private var strip: some View {
         let page = self.page
         return VStack(alignment: .leading, spacing: 0) {
-            // Text runs longer in some languages than in others. The receipt is tried at five
+            // Text runs longer in some languages than in others. Try successively shorter
             // levels of detail and the fullest one that fits above the footer is printed, so
             // supporting lines are left out before anything is squeezed, cut or overlapped.
             ViewThatFits(in: .vertical) {
@@ -405,23 +405,20 @@ struct WrappedReceiptSlideView: View {
     }
 
     private func chart(_ chart: WrappedReceiptPage.Chart, height: CGFloat) -> some View {
-        VStack(spacing: 4) {
-            HStack(alignment: .bottom, spacing: 3) {
-                ForEach(Array(chart.bars.enumerated()), id: \.offset) { index, value in
-                    Rectangle().fill(index == chart.marked ? ReceiptStyle.stamp : ReceiptStyle.ink)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: max(2, height * CGFloat(min(max(value, 0), 1))))
-                }
+        HStack(alignment: .bottom, spacing: 3) {
+            ForEach(Array(chart.bars.enumerated()), id: \.offset) { index, value in
+                Rectangle().fill(index == chart.marked ? ReceiptStyle.stamp : ReceiptStyle.ink)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: max(2, height * CGFloat(min(max(value, 0), 1))))
+                    .overlay(alignment: .bottom) {
+                        if let tick = chart.ticks[index] {
+                            Text(tick).font(ReceiptStyle.mono(10)).fixedSize().offset(y: 16)
+                        }
+                    }
             }
-            .frame(height: height, alignment: .bottom)
-            HStack {
-                ForEach(Array(chart.ticks.enumerated()), id: \.offset) { index, tick in
-                    Text(tick)
-                    if index < chart.ticks.count - 1 { Spacer() }
-                }
-            }
-            .font(ReceiptStyle.mono(10))
         }
+        .frame(height: height, alignment: .bottom)
+        .padding(.bottom, 16)
         .accessibilityHidden(true)
     }
 
@@ -441,8 +438,10 @@ struct WrappedReceiptSlideView: View {
                 .lineLimit(1).minimumScaleFactor(0.7)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(page.heroKeepCase ? page.hero : page.hero.uppercased())
-                    .font(ReceiptStyle.mono(page.heroSize * m.heroScale * (crowded ? 0.6 : 1), .heavy)).tracking(-2)
-                    .lineLimit(1).minimumScaleFactor(0.3)
+                    .font(ReceiptStyle.mono(page.heroSize * m.heroScale * (crowded ? 0.6 : 1), .heavy))
+                    .tracking(page.hero.count > 12 ? 0 : -2)
+                    .lineLimit(1).minimumScaleFactor(page.heroKeepCase ? 0.5 : 0.3)
+                    .truncationMode(.middle)
                 if let suffix = page.heroSuffix {
                     Text(suffix).font(ReceiptStyle.mono(20 * max(m.heroScale, 0.8), .heavy)).fixedSize()
                 }

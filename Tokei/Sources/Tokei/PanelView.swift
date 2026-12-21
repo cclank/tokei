@@ -198,7 +198,11 @@ struct PanelView: View {
     static var expandModelsForShot = false
     @State private var mode: PanelMode
     @StateObject private var projectTrail = ProjectTrailStore()
-    enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
+    enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings, wrappedStory }
+    @StateObject private var wrappedStory = WrappedStoryModel(year: WrappedStory.year())
+    @State private var storyOrigin: PanelMode = .cards
+    /// The year whose receipt banner was dismissed from the main page.
+    @AppStorage(WrappedStoryBanner.dismissedYearKey) private var storyBannerDismissedYear = 0
 
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
          measuring range: RangeKey? = nil, mode: PanelMode? = nil,
@@ -370,7 +374,13 @@ struct PanelView: View {
         case .settings, .quotaHistory: return settingsPanelWidth
         case .cards: return panelWidth
         case .dashboard, .projects: return max(panelWidth, 420)
+        case .wrappedStory: return max(panelWidth, WrappedStoryView.pageWidth)
         }
+    }
+
+    private func openWrappedStory() {
+        storyOrigin = mode
+        withAnimation(.easeInOut(duration: 0.35)) { mode = .wrappedStory }
     }
 
     var body: some View {
@@ -454,28 +464,44 @@ struct PanelView: View {
 
     private var panelContent: some View {
         VStack(alignment: .leading, spacing: 13) {
-            header
+            // The story has its own Back, local scope label and sharing controls.
+            if mode != .wrappedStory { header }
             if customDates, let usage = store.usage {
                 DateRangeUsageView(labels: ledgerLabels(for: usage), updated: store.lastUpdated) { customDates = false }
             } else if mode == .quotaHistory {
                 QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail,
                                  measuring: measuring, antigravity: store.usage?.antigravity)
             } else if mode == .dashboard {
-                DashboardView(store: store, measuring: measuring)
+                DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
+            } else if mode == .wrappedStory {
+                WrappedStoryView(model: wrappedStory, measuring: measuring, visible: store.popoverVisible) {
+                    withAnimation(.easeInOut(duration: 0.35)) { mode = storyOrigin }
+                }
+                .fittingPanel(height: scrollable ? maxPanelHeight : nil)
             } else if mode == .projects {
                 ProjectTrailView(store: projectTrail, measuring: measuring)
             } else if mode == .settings {
                 settingsContent
             } else {
+                // The year-end receipt is announced on the main page. Once dismissed it is still
+                // offered from the stats page.
+                if WrappedStory.isInSeason(), storyBannerDismissedYear != WrappedStory.year() {
+                    WrappedStoryBanner(year: WrappedStory.year(), onDismiss: {
+                        withAnimation(.easeInOut(duration: 0.25)) { storyBannerDismissedYear = WrappedStory.year() }
+                    }, action: openWrappedStory)
+                }
                 AntigravityRefreshView(state: store.antigravityUpdates) { quota in
                     usageCards(preview: quota)
                 }
             }
             // 内容比面板短时由上面撑满画布，空出来的高度都给这个 Spacer，页脚贴到底边；
             // 内容长时它高度为 0，页脚照旧跟在内容末尾。量尺寸时不撑，不影响自然高度。
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                footer
+            if mode != .wrappedStory {
+                // The regular Copy action shares the selected usage range, not the receipt.
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    footer
+                }
             }
         }
         .padding(Theme.outerPad)

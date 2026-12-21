@@ -944,11 +944,19 @@ if let idx = CommandLine.arguments.firstIndex(of: "--lang"),
     L10n.forcedLanguage = AppLanguage(rawValue: CommandLine.arguments[idx + 1])
 }
 
+if let idx = CommandLine.arguments.firstIndex(of: "--wrapped-story-shot") {
+    guard CommandLine.arguments.count > idx + 2 else {
+        fputs("Tokei --wrapped-story-shot <payload.json> <folder> [--year N] [--hide-projects] [--closed]\n", stderr)
+        exit(64)
+    }
+    WrappedStoryShot.run(payloadPath: CommandLine.arguments[idx + 1], folder: CommandLine.arguments[idx + 2])
+}
+
 if let idx = CommandLine.arguments.firstIndex(of: "--mode"),
    CommandLine.arguments.count > idx + 1 {
     let modes: [String: PanelView.PanelMode] = [
         "cards": .cards, "settings": .settings, "dashboard": .dashboard,
-        "quota": .quotaHistory, "projects": .projects,
+        "quota": .quotaHistory, "projects": .projects, "story": .wrappedStory,
     ]
     PanelView.initialMode = modes[CommandLine.arguments[idx + 1]] ?? .cards
 }

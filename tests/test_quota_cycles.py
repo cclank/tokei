@@ -434,41 +434,6 @@ usage._record_local_quota_readings({'codex': {'pw': 100, 'rw': int(sys.argv[3])}
 
 
 class HistoryQuotaPeakTests(unittest.TestCase):
-    def test_week_peak_survives_early_reset_replay_and_cache_eviction(self):
-        start = int(time.time()) - 86400
-        reset = start + WEEK
-        rows = [_anchor(reset, 4, start), _anchor(reset + 90, 3, start + 90)]
-        peaks = {}
-        for offset, used in [(100, 100), (20, 7), (10, 5), (30, 6), (40, 7)]:
-            USAGE._codex_record_week_peak(peaks, {"primary": {
-                "window_minutes": 10080, "used_percent": used, "resets_at": reset}}, start + offset)
-        self.assertEqual(peaks[str(reset)], [[start + 10, 5], [start + 20, 7], [start + 100, 100]])
-        cache = {"codex": {"sample": {"canonical": True, "week_peak_history": peaks}}}
-        with tempfile.TemporaryDirectory() as tmp, \
-             mock.patch.object(USAGE, "_QUOTA_ANCHOR_FILE", str(Path(tmp, "cycles.json"))), \
-             mock.patch.object(USAGE, "_load_quota_history_points", return_value=[]), \
-             mock.patch.object(USAGE, "_quota_device_ledgers", return_value=([], [])), \
-             mock.patch.object(USAGE, "_quota_detail_inputs", return_value=({}, cache)):
-            USAGE._save_quota_anchors({"codex": rows})
-            for _ in range(2):
-                current, old = USAGE.build_quota_detail()["cycles"]
-                self.assertEqual((old["used_pct"], old["end"], current["start"]), (7, start + 90, start + 90))
-                self.assertEqual([r["max_used"] for r in USAGE._load_quota_anchors()["codex"]], [7, 3])
-                cache.clear()
-
-    def test_week_peak_cache_skips_bad_entries_and_reads_legacy(self):
-        reset = 6 * WEEK
-        ts = reset - 100
-        legacy = {"canonical": True, "week_peaks": {str(reset): [ts, 7]}}
-        bad = {"canonical": True, "week_peak_history": {
-            "invalid": [ts, 99], str(reset): [None, [], [ts, True], [ts, 101],
-            [ts, float("nan")], [reset, 8], ["bad", 1], [ts, 9]]}}
-        cache = {"codex": {"old": legacy, "broken": bad, "missing": {"canonical": True, "week_peaks": 42}}}
-        self.assertEqual(USAGE._codex_log_peaks(cache), [(ts, 7, reset), (ts, 9, reset)])
-        upgraded = USAGE._codex_peak_history(legacy)
-        self.assertEqual(upgraded, {str(reset): [[ts, 7]]})
-
-
     def test_existing_minute_history_repairs_the_completed_cycle_and_survives_pruning(self):
         old_reset, new_reset = 6 * WEEK, 6 * WEEK + 2 * 86400
         boundary = new_reset - WEEK
@@ -571,6 +536,43 @@ class DeviceLedgerAnchorTests(unittest.TestCase):
         # 自己那份快照是本地锚点的副本,再并一遍就是自己跟自己对账。
         self.assertEqual(len(peer_anchors), 1)
         self.assertEqual([r["reset"] for r in peer_anchors[0]["codex"]], [5 * WEEK])
+
+
+class CodexPeakCacheTests(unittest.TestCase):
+    def test_week_peak_survives_early_reset_replay_and_cache_eviction(self):
+        start = int(time.time()) - 86400
+        reset = start + WEEK
+        rows = [_anchor(reset, 4, start), _anchor(reset + 90, 3, start + 90)]
+        peaks = {}
+        for offset, used in [(100, 100), (20, 7), (10, 5), (30, 6), (40, 7)]:
+            USAGE._codex_record_week_peak(peaks, {"primary": {
+                "window_minutes": 10080, "used_percent": used, "resets_at": reset}}, start + offset)
+        self.assertEqual(peaks[str(reset)], [[start + 10, 5], [start + 20, 7], [start + 100, 100]])
+        cache = {"codex": {"sample": {"canonical": True, "week_peak_history": peaks}}}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(USAGE, "_QUOTA_ANCHOR_FILE", str(Path(tmp, "cycles.json"))), \
+             mock.patch.object(USAGE, "_load_quota_history_points", return_value=[]), \
+             mock.patch.object(USAGE, "_quota_device_ledgers", return_value=([], [])), \
+             mock.patch.object(USAGE, "_quota_detail_inputs", return_value=({}, cache)):
+            USAGE._save_quota_anchors({"codex": rows})
+            for _ in range(2):
+                current, old = USAGE.build_quota_detail()["cycles"]
+                self.assertEqual((old["used_pct"], old["end"], current["start"]), (7, start + 90, start + 90))
+                self.assertEqual([r["max_used"] for r in USAGE._load_quota_anchors()["codex"]], [7, 3])
+                cache.clear()
+
+    def test_week_peak_cache_skips_bad_entries_and_reads_legacy(self):
+        reset = 6 * WEEK
+        ts = reset - 100
+        legacy = {"canonical": True, "week_peaks": {str(reset): [ts, 7]}}
+        bad = {"canonical": True, "week_peak_history": {
+            "invalid": [ts, 99], str(reset): [None, [], [ts, True], [ts, 101],
+            [ts, float("nan")], [reset, 8], ["bad", 1], [ts, 9]]}}
+        cache = {"codex": {"old": legacy, "broken": bad, "missing": {"canonical": True, "week_peaks": 42}}}
+        self.assertEqual(USAGE._codex_log_peaks(cache), [(ts, 7, reset), (ts, 9, reset)])
+        upgraded = USAGE._codex_peak_history(legacy)
+        self.assertEqual(upgraded, {str(reset): [[ts, 7]]})
+
 
 
 class QuotaDetailWindowTests(unittest.TestCase):

@@ -864,6 +864,9 @@
 "按 API 价格估算" = "Estimated at API prices";
 "≈ %@ 字，约 %@ 部《战争与和平》" = "≈ %@ words = War and Peace ×%@";
 "Cursor 按账号统计，跨设备只计一次" = "Cursor usage counts once across devices.";
+"这台设备" = "This device";
+"没有可比较的 %@ 年用量" = "No comparable usage for %@";
+"文案在本地生成，不会自动发布。" = "The caption stays on this device until you share it.";
 "年度最常用工具" = "No. 1 tool";
 "高峰时段" = "Peak hour";
 "最忙的星期" = "Busiest weekday";

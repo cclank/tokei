@@ -27,7 +27,9 @@ const GITHUB_URL = "https://github.com/cclank/tokei";
 /** AppLanguage.allCases 与各自的选项名：各语言用自己的写法，切到任何语言都认得出来。 */
 const LANGUAGE_OPTIONS: { value: LangSetting; label: () => string }[] = [
   { value: "system", label: () => L("跟随系统") },
-  { value: "zh", label: () => "中文" }, // l10n-ignore
+  { value: "zh", label: () => "简体中文" }, // l10n-ignore
+  { value: "zh-Hant", label: () => "繁體中文" }, // l10n-ignore
+  { value: "zh-Hant-HK", label: () => "繁體中文（香港）" }, // l10n-ignore
   { value: "en", label: () => "English" },
   { value: "fr", label: () => "Français" },
   { value: "ja", label: () => "日本語" }, // l10n-ignore

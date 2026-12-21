@@ -28,6 +28,8 @@ enum ReceiptStyle {
         let candidates: [(name: String, scale: CGFloat)]
         switch AppLanguage.current {
         case .zh: candidates = [("HannotateSC-W7", 0.82), ("HannotateSC-W5", 0.82), ("HanziPenSC-W5", 0.82), ("STKaitiSC-Bold", 0.86)]
+        case .zhHant, .zhHK: candidates = [("HannotateTC-W7", 0.82), ("HannotateTC-W5", 0.82),
+                                           ("HanziPenTC-W5", 0.82), ("STKaitiTC-Bold", 0.86)]
         case .ja: candidates = [("Klee-Demibold", 0.8), ("Klee-Medium", 0.8), ("HannotateSC-W5", 0.82)]
         case .ko: candidates = [("NanumPen", 1.15)]
         default: candidates = []
@@ -59,6 +61,8 @@ enum ReceiptStyle {
         let formatter = DateFormatter()
         switch AppLanguage.current {
         case .zh: formatter.locale = Locale(identifier: "zh_CN")
+        case .zhHant: formatter.locale = Locale(identifier: "zh_Hant")
+        case .zhHK: formatter.locale = Locale(identifier: "zh_HK")
         case .fr: formatter.locale = Locale(identifier: "fr_FR")
         case .ja: formatter.locale = Locale(identifier: "ja_JP")
         case .ko: formatter.locale = Locale(identifier: "ko_KR")

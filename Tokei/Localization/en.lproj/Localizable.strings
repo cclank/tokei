@@ -924,7 +924,11 @@
 "账单最高" = "Biggest bill";
 "金额" = "Amount";
 "%@ 用得不算最多，账单却最高。品味不便宜。" = "%@ wasn't your most used, but it billed the most. Expensive taste.";
+"亿" = "100M";
 "明细覆盖 %@ 的 token" = "Breakdown covers %@ of tokens";
 "图片没能复制" = "The image could not be copied";
+"套餐" = "plan";
+"模型" = "model";
+"国际区" = "Global";
 "全部成就解锁，集齐了！" = "Full set. Every achievement unlocked!";
 "1 天" = "1 day";

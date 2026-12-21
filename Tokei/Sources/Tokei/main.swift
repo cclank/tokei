@@ -941,7 +941,8 @@ if let idx = CommandLine.arguments.firstIndex(of: "--make-icon") {
 if let idx = CommandLine.arguments.firstIndex(of: "--lang"),
    CommandLine.arguments.count > idx + 1 {
     // 离屏截图检查各语言排版用：Tokei --lang en --shot /tmp/en.png
-    L10n.forcedLanguage = AppLanguage(rawValue: CommandLine.arguments[idx + 1])
+    let language = CommandLine.arguments[idx + 1]
+    L10n.forcedLanguage = AppLanguage(rawValue: language) ?? AppLanguage.matching(language)
 }
 
 if let idx = CommandLine.arguments.firstIndex(of: "--wrapped-story-shot") {

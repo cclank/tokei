@@ -113,7 +113,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
     <key>CFBundleLocalizations</key>
-    <array><string>zh-Hans</string><string>en</string><string>fr</string><string>ja</string><string>ko</string></array>
+    <array><string>zh-Hans</string><string>zh-Hant</string><string>zh-Hant-HK</string><string>en</string><string>fr</string><string>ja</string><string>ko</string></array>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>

@@ -1058,7 +1058,7 @@ struct PanelView: View {
             }
             if let plan = x.subscription?.label ?? x.plan {
                 HStack {
-                    Text("plan").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+                    Text(L("套餐")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
                     Spacer()
                     Text(plan)
                         .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -1121,7 +1121,7 @@ struct PanelView: View {
             }
             if let plan = x.plan, !plan.isEmpty {
                 HStack {
-                    Text("plan").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+                    Text(L("套餐")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
                     Spacer()
                     Text(plan.replacingOccurrences(of: "LEVEL_", with: ""))
                         .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -2015,7 +2015,7 @@ struct PanelView: View {
                 }
                 if let plan = g.plan, !plan.isEmpty {
                     HStack {
-                        Text("plan").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+                        Text(L("套餐")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
                         Spacer()
                         Text(plan)
                             .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -2746,7 +2746,7 @@ struct PanelView: View {
 
     func modelBadge(_ model: String, tint: Color) -> some View {
         HStack {
-            Text("model").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+            Text(L("模型")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
             Spacer()
             Text(model)
                 .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -2868,7 +2868,7 @@ struct PanelView: View {
                     MetricCell(icon: metric.icon, label: metric.label,
                                value: metric.value, tint: tint, help: metric.help)
                 case .cacheHit(let value):
-                    RingMetricCell(value: value, label: "Cache Hit", tint: tint)
+                    RingMetricCell(value: value, label: L("缓存命中"), tint: tint)
                 }
             }
         }
@@ -3970,7 +3970,7 @@ struct PanelView: View {
                     .foregroundStyle(Theme.tTertiary)
                     .frame(width: 52, alignment: .leading)
                 Picker(L("z.ai 区域"), selection: $zaiRegion) {
-                    Text("Global").tag("global")
+                    Text(L("国际区")).tag("global")
                     Text("BigModel CN").tag("bigmodel-cn")
                 }
                 .labelsHidden()

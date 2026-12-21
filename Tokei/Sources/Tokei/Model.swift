@@ -1796,7 +1796,7 @@ enum Fmt {
         let v = Double(n)
         // 中文按「亿」进位；其他语言用国际通行的 B（十亿）。
         if L10n.isChinese {
-            if v >= 100_000_000 { return String(format: "%.1f亿", v / 100_000_000) } // l10n-ignore
+            if v >= 100_000_000 { return String(format: "%.1f", v / 100_000_000) + L("亿") }
         } else if v >= 1_000_000_000 {
             return String(format: "%.1fB", v / 1_000_000_000)
         }

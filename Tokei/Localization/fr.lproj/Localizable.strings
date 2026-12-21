@@ -765,7 +765,11 @@
 "账单最高" = "Plus grosse facture";
 "金额" = "Montant";
 "%@ 用得不算最多，账单却最高。品味不便宜。" = "%@ n'est pas le plus utilisé, mais c'est la plus grosse facture. Des goûts de luxe.";
+"亿" = "100 M";
 "明细覆盖 %@ 的 token" = "Détail disponible pour %@ des tokens";
 "图片没能复制" = "Impossible de copier l’image";
+"套餐" = "forfait";
+"模型" = "modèle";
+"国际区" = "International";
 "全部成就解锁，集齐了！" = "Collection complète !";
 "1 天" = "1 jour";

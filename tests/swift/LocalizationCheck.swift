@@ -16,6 +16,37 @@ struct LocalizationCheck {
         expect(L("已用 %@%%", "38") == "已用 38%", "Chinese formats arguments: \(L("已用 %@%%", "38"))")
         expect(L10n.data("连续 12 天") == "连续 12 天", "Chinese leaves collector text alone")
 
+        // Match script and region without changing the user's defaults.
+        let locales: [(String, AppLanguage)] = [
+            ("zh", .zh), ("zh-CN", .zh), ("zh-Hans-HK", .zh), ("zh-SG", .zh),
+            ("zh-Hant", .zhHant), ("zh-Hant-TW", .zhHant), ("zh_TW", .zhHant), ("zh-MO", .zhHant),
+            ("zh-HK", .zhHK), ("zh-Hant-HK", .zhHK), ("zh_Hant_HK", .zhHK), ("yue-Hant-HK", .zhHK),
+            ("en-HK", .en), ("zh-Hant-TW-u-rg-hkzzzz", .zhHant), ("fr-CA", .fr),
+            ("ja-JP", .ja), ("ko-KR", .ko), ("de-DE", .en)
+        ]
+        for (tag, language) in locales {
+            expect(AppLanguage.matching(tag) == language, "locale matching: \(tag)")
+        }
+        expect(AppLanguage.initialSelection(preferred: ["en-HK", "zh-Hant-HK", "zh-CN"]) == .zhHK,
+               "First Chinese preference keeps its region")
+        expect(AppLanguage.initialSelection(preferred: ["en-HK", "fr"]) == .system, "No Chinese preference")
+        expect(AppLanguage(rawValue: "zh") == .zh, "existing Simplified preference survives")
+        for lang in [AppLanguage.zhHant, .zhHK] {
+            L10n.forcedLanguage = lang
+            expect(L10n.isChinese && Fmt.human(1_500_000_000) == "15.0億", "Traditional units")
+            expect(Fmt.weekdayLabels.first == "一", "Traditional weekday")
+            expect(L("设置") == "設定", "Traditional and Hong Kong share settings")
+            expect(L10n.data("连续 12 天") == "連續 12 天", "collector template")
+            expect(L10n.data("单日 10 亿 token") == "單日 10 億 token", "collector token unit")
+            expect(L10n.syncOutput("多设备同步完成") == "多裝置同步完成", "sync output")
+            expect(L("已用 %@%%", 32) == "已用 32%", "percent formatting")
+            expect(L10n.data("主项目占 65%") == (lang == .zhHK ? "主項目佔 65%" : "主專案佔 65%"),
+                   "localized project term in a collector template")
+            expect(L("隐私与额度") == (lang == .zhHK ? "私隱與額度" : "隱私權與額度"), "privacy settings")
+            expect(L("你的 %@ 年度小票已出", 2026) == (lang == .zhHK ? "你張 2026 年度收據出咗喇" : "你的 2026 年度收據已備妥"),
+                   "story banner uses the selected locale")
+        }
+
         // 英文
         L10n.forcedLanguage = .en
         expect(L("防休眠") == "Caffeine", "English lookup: \(L("防休眠"))")

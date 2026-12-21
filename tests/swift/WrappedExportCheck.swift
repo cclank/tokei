@@ -53,7 +53,7 @@ struct WrappedExportCheck {
         let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let clipboard = NSPasteboard.withUniqueName()
         defer { clipboard.releaseGlobally() }
-        for lang in [AppLanguage.en] {
+        for lang in [AppLanguage.en, .zhHant, .zhHK] {
             L10n.forcedLanguage = lang
             let first = story("private-a")
             let second = story("completely different name")

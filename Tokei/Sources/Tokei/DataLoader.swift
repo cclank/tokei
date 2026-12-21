@@ -773,9 +773,11 @@ final class DataLoader {
         }
         var environment = ProcessInfo.processInfo.environment
         let projectsOnly = args.first == "--projects"
-        let ledgerOnly = args.contains("--date-range")
+        let yearReview = args.first == "--dashboard" && args.count == 3 && args[1] == "--period"
+            && args[2].count == 4 && args[2].allSatisfy(\.isNumber)
+        let ledgerOnly = args.contains("--date-range") || yearReview
         if ledgerOnly {
-            // A date picker only reads the ledger. Never launch credential helpers or quota queries here.
+            // The date picker and year review only read local history. No credential helpers or quota queries.
             environment = environment.filter { ["HOME", "PATH", "LANG", "LC_ALL", "TMPDIR"].contains($0.key) }
             environment["TOKEI_AUTO_PRICING"] = "0"
         } else {

@@ -21798,9 +21798,40 @@ def _arg_period(default="all"):
     return period
 
 
+class _DayWindow(str):
+    """Period lower bound that also knows the last day of the period.
+
+    Every period filter in this file is written as `day < cutoff` (skip the day)
+    or `day >= cutoff` (keep it), where both sides are ISO date strings. A fixed
+    calendar year needs an upper bound as well. Rather than touching each of
+    those filters, this str subclass answers the two comparisons for the whole
+    window: Python asks the right-hand operand first when it is a subclass of
+    the left-hand one, so `day < window` is true for days on either side of the
+    window and `day >= window` is true only inside it. Everywhere else the value
+    behaves as its first day, e.g. when it is written out as `first_day`.
+    """
+
+    def __new__(cls, first_day, last_day):
+        window = super().__new__(cls, first_day)
+        window.last_day = last_day
+        return window
+
+    def __gt__(self, day):  # reflected form of `day < window`
+        return str.__lt__(day, self) or str.__gt__(day, self.last_day)
+
+    def __le__(self, day):  # reflected form of `day >= window`
+        return str.__ge__(day, self) and str.__le__(day, self.last_day)
+
+    __hash__ = str.__hash__
+
+
 def _period_cutoff(period):
     cutoff = None
     today = date.today()
+    if isinstance(period, str) and re.fullmatch(r"\d{4}", period):
+        # A fixed calendar year, e.g. "2026". Unlike "365d" it does not roll
+        # over on 1 January, so last year's review stays reachable.
+        return _DayWindow(f"{period}-01-01", f"{period}-12-31")
     if period == "1d":
         cutoff = today.isoformat()
     elif period == "7d":
@@ -21974,7 +22005,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
             d["pa_in"] += day.get("in", 0); d["pa_out"] += day.get("out", 0)
             d["pa_cr"] += day.get("cr", 0); d["pa_cw"] += day.get("cw", 0)
             d["pa_reason"] += day.get("reason", 0)
-            d["tokens"] += token_total(day)
+            _add_day_tokens(d, dk, "prime_agent", token_total(day))
             for model_name, usage in day.get("models", {}).items():
                 name = f"{nice_model(model_name)} (Prime Agent)"
                 model = models.setdefault(name, {"cost": 0.0, "in": 0, "out": 0,
@@ -22250,7 +22281,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
         "claude", "codex", "codex_reserve", "gemini", "grok", "hermes", "openclaw", "zcode",
         "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
         "deepseek_harness",
-        "opencode", "qwencode", "musecode", "cmdcode", "copilot"))
+        "opencode", "qwencode", "musecode", "cmdcode", "copilot", "prime_agent"))
     for tool, tool_days in _load_ledger().get("tools", {}).items():
         if not isinstance(tool_days, dict):
             continue
@@ -22261,6 +22292,15 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
             if cutoff and dk < cutoff:
                 continue
             ledger_tok = _ledger_token_sum(day, tool)
+            if tool == "copilot" and isinstance(cutoff, _DayWindow):
+                # Canonical Copilot ledger rows contain non-reasoning output
+                # and reasoning separately. Inputs and API prices are unknown.
+                for model_name, usage in (day.get("models") or {}).items():
+                    name = f"{nice_model(model_name)} (GitHub Copilot)"
+                    model = models.setdefault(name, {"tool": tool, "cost": 0.0, "in": 0,
+                                                     "out": 0, "reason": 0})
+                    for field in ("out", "reason"):
+                        model[field] += usage.get(field, 0)
             cost = day.get("cost")
             ledger_cost = (float(cost) if isinstance(cost, (int, float))
                            and not isinstance(cost, bool) else 0.0)
@@ -22272,7 +22312,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
             d = days.setdefault(dk, _empty())
             live_tok = live_tool_tokens.get(dk, {}).get(tool, 0)
             if ledger_tok > live_tok:
-                d["tokens"] += ledger_tok - live_tok
+                _add_day_tokens(d, dk, tool, ledger_tok - live_tok)
             if column and ledger_cost > d[column]:
                 d[column] = ledger_cost
             if tool == "codebuddy" and ledger_credits > d["cb_credits"]:
@@ -22282,7 +22322,9 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     codex_in = sum(d["x_in"] for d in days.values())
     codex_out = sum(d["x_out"] for d in days.values())
     codex_reason = sum(d["x_reason"] for d in days.values())
-    if codex_total > 0 and not any(v.get("tool") == "codex" for v in models.values()):
+    # Never label unattributed history as a particular GPT model in a shared year review.
+    if (not isinstance(cutoff, _DayWindow) and codex_total > 0
+            and not any(v.get("tool") == "codex" for v in models.values())):
         models["GPT-5.5 (Codex)"] = {"cost": round(codex_total, 2), "in": codex_in, "out": codex_out,
                                       "reason": codex_reason, "tool": "codex"}
     reserve_total = sum(d["codex_reserve"] for d in days.values())
@@ -22420,7 +22462,20 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None)
     for model in model_list:
         base_name = model["name"].rsplit(" (", 1)[0]
         model["cost_cny"] = cny_models.get((model["tool"], base_name), 0.0)
-    return {"daily": daily, "models": model_list, "provider_models": provider_model_list}
+    result = {"daily": daily, "models": model_list, "provider_models": provider_model_list}
+    if isinstance(cutoff, _DayWindow):
+        # The ledger can retain tool totals after individual model rows disappear.
+        totals = {}
+        for per_tool in live_tool_tokens.values():
+            for tool, tokens in per_tool.items():
+                if tokens > 0:
+                    totals[tool] = totals.get(tool, 0) + tokens
+        result["tool_tokens"] = totals
+        # Keep sub-cent charges until the end of the year. Summing rounded
+        # daily amounts can lose a small user's entire annual estimate.
+        result["year_cost"] = round(sum(sum(day[key] for key in _LEDGER_COST_COLUMNS)
+                                        for day in days.values()), 2)
+    return result
 
 
 def daily_costs():
@@ -22450,7 +22505,8 @@ def _streak_info(dates):
     return max_run, cur
 
 
-def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _project_days=None):
+def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _project_days=None,
+                  _year_usage=None):
     """Tokei 回顾数据。汇总全部工具,不联网。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -22819,7 +22875,13 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     # 让 total/active/streak/busiest/peak 与 peak_days 同口径,避免同页口径分裂。
     # 每日项目与项目足迹同源：谁出现在项目足迹，谁就出现在回顾页，不会一边有
     # 一边没有。账本归档的项目名在下面并入，负责日志被清理后的历史天。
-    project_days = _project_days if _project_days is not None else _project_day_names(cache)
+    if isinstance(cutoff, _DayWindow):
+        # Use the same project sources as the project trail, including Codex, Pi
+        # and multi-project databases. Only basenames belong in the receipt.
+        project_days, proj_tok, proj_cny = _year_projects(cache, cutoff)
+        day_projs = {}
+    else:
+        project_days = _project_days if _project_days is not None else _project_day_names(cache)
     for day_key, names in project_days.items():
         if cutoff and day_key < cutoff:
             continue
@@ -22844,15 +22906,28 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
                 ledger_day_cost[dk] = ledger_day_cost.get(dk, 0.0) + float(cost)
             projects = day.get("projects")
             if isinstance(projects, list):  # 账本存档的项目名:日志被清后"那天在干什么"的记忆
-                names = {p for p in projects if isinstance(p, str) and p}
+                names = {os.path.basename(p.rstrip("/")) for p in projects
+                         if isinstance(p, str) and p.strip("/") and p != "?"}
                 if names:
                     day_projs.setdefault(dk, set()).update(names)
     for dk, tok in ledger_day_tokens.items():
         day_tokens[dk] = max(day_tokens.get(dk, 0), tok)
     for dk, cost in ledger_day_cost.items():
         day_cost[dk] = max(day_cost.get(dk, 0.0), cost)
+    if isinstance(cutoff, _DayWindow):
+        # The dashboard reconciles retained usage per tool per day. Applying max
+        # to whole days loses history when a different tool is still live.
+        if _year_usage is None:
+            _year_usage = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=pools)
+        day_tokens = {row["date"]: row["tokens"] for row in _year_usage["daily"] if row["tokens"] > 0}
+        weekday = [0] * 7
+        for dk, tokens in day_tokens.items():
+            weekday[date.fromisoformat(dk).weekday()] += tokens
+        for names in day_projs.values():
+            for name in names:
+                proj_tok.setdefault(name, [0, 0.0])
     total_tokens = sum(day_tokens.values())
-    total_cost = sum(day_cost.values())
+    total_cost = _year_usage["year_cost"] if isinstance(cutoff, _DayWindow) else sum(day_cost.values())
 
     active = sorted(day_tokens.keys())
     streak_max, streak_cur = _streak_info(active)
@@ -22871,8 +22946,9 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     top_model_name, top_model_tok = (max(model_tok.items(), key=lambda kv: kv[1])
                                      if model_tok else ("-", 0))
     projects = sorted(
-        ({"name": p, "tokens": v[0], "cost": round(v[1], 2), "cost_cny": proj_cny.get(p, 0)} for p, v in proj_tok.items()),
-        key=lambda x: -x["tokens"])[:8]
+        ({"name": p, "tokens": v[0], "cost": round(v[1], 2), "cost_cny": proj_cny.get(p, 0)}
+         for p, v in proj_tok.items() if v[0] > 0),
+        key=lambda x: (-x["tokens"], x["name"]))[:8]
     max_projs_day = max((len(s) for s in day_projs.values()), default=0)
     hours_total = sum(hours)
     night = sum(hours[0:6])
@@ -23004,14 +23080,17 @@ def wrapped():
     print(json.dumps(build_wrapped(_arg_period(), refresh=False, _cache=cache), ensure_ascii=False))
 
 
-def _load_dashboard_cache():
+def _load_dashboard_cache(*, local_only=False):
     """复用主刷新生成的扫描缓存；首次运行或缓存损坏时才补一次扫描。"""
     view = _read_scan_view(day_summaries=True)
     if view is not None:
         return view
     cache = _load_scan_cache()
     if cache.get("_dirty"):
-        compute()
+        if local_only:
+            compute(local_only=True)
+        else:
+            compute()
         cache = _load_scan_cache()
     return cache
 
@@ -24066,10 +24145,12 @@ def quota_detail():
 
 
 def build_dashboard(period="all"):
-    cache = _load_dashboard_cache()
-    codex_days = _codex_accounted_day_pools(cache, _period_cutoff(period))
+    cutoff = _period_cutoff(period)
+    cache = _load_dashboard_cache(local_only=isinstance(cutoff, _DayWindow))
+    codex_days = _codex_accounted_day_pools(cache, cutoff)
     result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days)
-    result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days)
+    result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days,
+                                      _year_usage=result)
     return result
 
 
@@ -24089,12 +24170,12 @@ def dashboard():
 # session 取值：
 #   "entry" —— 一个缓存条目就是一次会话，按条目计数；
 #   "sid"   —— 条目上的 sid 才是会话标识，跨条目去重（一次会话写多个文件）。
-# tokens 用哪个函数数：多数工具用 token_total，Muse Code 的推理并进输出，
+# tokens 用哪个函数数：多数工具用 token_total，Codex 和 Muse Code 的推理并进输出，
 # 口径不同，所以按工具指定，避免统一成一个"差不多"的算法。
 _PROJECT_SOURCES = (
     # tool_key,      显示名,            记成本, session, token 计数
     ("claude",       "Claude",          True,  "entry", "token_total"),
-    ("codex",        "Codex",           True,  "entry", "token_total"),
+    ("codex",        "Codex",           True,  "entry", "_codex_project_tokens"),
     ("pi",           "Pi",              True,  "entry", "token_total"),
     ("prime_agent",  "Prime Agent",     True,  "entry", "token_total"),
     # Kimi 的 wire 不持久化真实成本，卡片也刻意不显示，这里同样不记。
@@ -24124,6 +24205,11 @@ _PROJECT_RECORD_SOURCES = (
     ("codebuddy",        "CodeBuddy",        "_iter_workbuddy_records",        None),
     ("deepseek_harness", "DeepSeek Harness", "_iter_deepseek_harness_records", "deepseek-v4-pro"),
 )
+
+
+def _codex_project_tokens(usage):
+    # Whole days store cached input in "in", model rows split it into "cr".
+    return usage.get("in", 0) + usage.get("cr", 0) + usage.get("out", 0)
 
 
 def _project_contribution(tool, label, path, day, tokens, cost, models, session,
@@ -24246,6 +24332,22 @@ def _project_contributions(cache, *, locations_only=False):
                     "grok", "Grok Build", proj_path, day_key,
                     usage.get("tokens", 0), usage.get("cost", 0), models,
                     sessions[0] if len(sessions) == 1 else tuple(sessions))
+
+
+def _year_projects(cache, cutoff):
+    """Count only known per-project usage. Never infer tokens from a ledger name."""
+    names, totals, cny = {}, {}, {}
+    for hit in _project_contributions(cache):
+        day = hit["day"]
+        name = os.path.basename(hit["path"].rstrip("/"))
+        if not day or day < cutoff or not name or name == "?":
+            continue
+        names.setdefault(day, set()).add(name)
+        project = totals.setdefault(name, [0, 0.0])
+        project[0] += hit["tokens"]
+        project[1] += hit["cost"]
+        cny[name] = cny.get(name, 0.0) + hit["cost_cny"]
+    return names, totals, cny
 
 
 def _project_day_names(cache):

@@ -25,6 +25,12 @@ def isolate_ledger(testcase):
         return_value={"v": USAGE._LEDGER_VERSION, "tools": {}})
     patcher.start()
     testcase.addCleanup(patcher.stop)
+    tmp = tempfile.TemporaryDirectory()
+    testcase.addCleanup(tmp.cleanup)
+    usage_patcher = mock.patch.object(
+        USAGE, "_ANTIGRAVITY_QUOTA_USAGE_FILE", str(Path(tmp.name) / "antigravity_quota_usage.json"))
+    usage_patcher.start()
+    testcase.addCleanup(usage_patcher.stop)
 
 
 def gemini_message(message_id, input_tokens, timestamp, model="gemini-3.5-flash"):
@@ -890,6 +896,193 @@ class AntigravityRobustnessTests(unittest.TestCase):
         signature = cache["gemini"][os.path.realpath(path)]["sig"]
         # 新数据可能整段落在 -wal 里,签名不含它就等于「文件永远没变」→ 用量冻住。
         self.assertIn("-wal", signature)
+
+    def _step_with_response(self, ts_sec, *, inp=100, out=10, cached=900, thoughts=5,
+                            model="gemini-4-hydrogen", response_id=None, timing_ns=None):
+        f = self._field
+        tokens = (f(2, 0, inp) + f(3, 0, out + thoughts)
+                  + f(5, 0, cached) + f(9, 0, thoughts) + f(10, 0, out))
+        if response_id is not None:
+            tokens += f(7, 2, response_id)
+        record = (f(19, 2, model) + f(4, 2, tokens)
+                  + f(9, 2, f(4, 2, f(1, 0, ts_sec))))
+        if timing_ns is not None:
+            def duration(nanoseconds):
+                seconds, nanos = divmod(nanoseconds, 1_000_000_000)
+                return f(1, 0, seconds) + f(2, 0, nanos)
+            record += f(11, 2, duration(timing_ns[0])) + f(12, 2, duration(timing_ns[1]))
+        return f(1, 2, record)
+
+    def test_forked_antigravity_dbs_deduplicate_by_response_id_across_deletes_and_profiles(self):
+        import hashlib
+        isolate_ledger(self)
+        now = datetime.now().astimezone().replace(microsecond=0)
+        stamp = int(now.timestamp())
+        timing = (1_000_000_000, 1_000_000_000)
+        shared0 = self._step_with_response(stamp, inp=100, cached=0, out=100, thoughts=0,
+                                           response_id="resp-shared-0", timing_ns=timing)
+        shared1 = self._step_with_response(stamp + 1, inp=200, cached=100, out=100, thoughts=0,
+                                           response_id="resp-shared-1", timing_ns=timing)
+        parent_tail = self._step_with_response(stamp + 2, inp=50, cached=0, out=100, thoughts=0,
+                                               response_id="resp-parent-2", timing_ns=timing)
+        child1_tail = self._step_with_response(stamp + 3, inp=70, cached=0, out=100, thoughts=0,
+                                               response_id="resp-child1-2", timing_ns=timing)
+        child2_tail = self._step_with_response(stamp + 4, inp=80, cached=0, out=100, thoughts=0,
+                                               response_id="resp-child2-2", timing_ns=timing)
+        child3_tail = self._step_with_response(stamp + 5, inp=90, cached=0, out=100, thoughts=0,
+                                               response_id="resp-child3-2", timing_ns=timing)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            profile_a = home / "profile-a"
+            profile_b = home / "profile-b"
+            parent_db = self._write_db([shared0, shared1, parent_tail],
+                                       path=profile_a / "parent.db", cascade_id="parent")
+            self._write_db([shared0, shared1, child1_tail],
+                           path=profile_b / "child1.db", cascade_id="child-1")
+            self._write_db([shared0, shared1, child2_tail],
+                           path=profile_b / "child2.db", cascade_id="child-2")
+            config = {"gemini_usage_profiles": {"a": str(profile_a), "b": str(profile_b)}}
+            with mock.patch.object(USAGE, "_LEDGER_FILE", str(home / "ledger.json")), \
+                    mock.patch.object(USAGE, "_LEDGER_TODAY_FLUSH_INTERVAL", 0), \
+                    mock.patch.object(USAGE, "_ANTIGRAVITY_QUOTA_USAGE_FILE", str(home / "ag.json")), \
+                    mock.patch.object(USAGE, "_tokei_config", return_value=config), \
+                    mock.patch.object(USAGE, "GEMINI_DIR", str(home)), \
+                    mock.patch.object(USAGE, "GEMINI_DIRS", [str(profile_a), str(profile_b)]), \
+                    mock.patch.object(USAGE, "_gemini_app_databases", return_value=[]):
+                cache = {"v": USAGE._SCAN_CACHE_VERSION}
+                bounds = USAGE.range_bounds()
+                first = USAGE.scan_gemini(bounds, cache)
+                today = first["ranges"]["today"]
+                # Input includes cached: 100 + 300 + 50 + 70 + 80 = 600; 5 unique outputs of 100 = 500
+                self.assertEqual((today["in"], today["cached"], today["out"], today["thoughts"]),
+                                 (600, 100, 500, 0))
+                self.assertEqual(USAGE._perf_summary(today["perf"])["n"], 5)
+                profile_tokens = {row["label"]: row["tokens"]["today"] for row in first["profiles"]}
+                # Shared events appear in both profiles so they stay unassigned (200 + 400 = 600).
+                self.assertEqual(profile_tokens, {"a": 150, "b": 350, None: 600})
+                USAGE.ledger_flush()
+
+                # Warm refresh must not reparse DBs or reread antigravity_quota_usage.json.
+                with mock.patch.object(USAGE, "_load_antigravity_db", side_effect=AssertionError("reparsed DB")), \
+                        mock.patch.object(USAGE.json, "load", side_effect=AssertionError("reread retained store")):
+                    warm = USAGE.scan_gemini(bounds, cache)
+                self.assertEqual(warm["ranges"]["today"]["in"], 600)
+                self.assertEqual(USAGE._perf_summary(warm["ranges"]["today"]["perf"])["n"], 5)
+
+                # Deleting parent DB and adding another fork must neither double count nor lose parent_tail.
+                Path(parent_db).unlink()
+                self._write_db([shared0, shared1, child3_tail],
+                               path=profile_b / "child3.db", cascade_id="child-3")
+                USAGE._LEDGER_CACHE["data"] = None
+                after = USAGE.scan_gemini(bounds, {})
+                today_after = after["ranges"]["today"]
+                self.assertEqual((today_after["in"], today_after["cached"], today_after["out"]),
+                                 (690, 100, 600))
+                # Only the reserved Antigravity source should exist, never per-cascade sources.
+                ledger_day = USAGE._load_ledger()["tools"]["gemini"][now.date().isoformat()]
+                self.assertEqual(set(ledger_day["_sources"]), {USAGE._ANTIGRAVITY_LEDGER_SOURCE_ID})
+                self.assertNotIn(hashlib.sha256(b"child-1").hexdigest(), ledger_day["_sources"])
+
+    def test_upgrade_migrates_v1_quota_store_and_strips_old_per_sid_ledger_sources(self):
+        import hashlib
+        isolate_ledger(self)
+        now = datetime.now().astimezone().replace(microsecond=0)
+        stamp = int(now.timestamp())
+        dk = now.date().isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            db_dir = home / "db"
+            cli_dir = home / "cli"
+            cli_dir.mkdir()
+            shared = self._step_with_response(stamp, inp=100, cached=0, out=10, thoughts=0,
+                                              response_id="resp-shared")
+            child_new = self._step_with_response(stamp + 1, inp=50, cached=0, out=5, thoughts=0,
+                                                 response_id="resp-child")
+            self._write_db([shared], path=db_dir / "parent.db", cascade_id="parent")
+            self._write_db([shared, child_new], path=db_dir / "child.db", cascade_id="child")
+            (cli_dir / "session-cli.json").write_text(json.dumps({
+                "sessionId": "cli-1",
+                "messages": [gemini_message("m1", 25, now.isoformat())],
+            }))
+
+            def sid_hash(sid):
+                return hashlib.sha256(sid.encode()).hexdigest()
+
+            v1_store = {
+                "version": 1,
+                "sources": {
+                    sid_hash("parent")[:32]: {"sig": "p", "updated": "", "mtime": 1},
+                    sid_hash("child")[:32]: {"sig": "c", "updated": "", "mtime": 2},
+                    sid_hash("child-deleted")[:32]: {"sig": "cd", "updated": "", "mtime": 3},
+                    sid_hash("deleted-only")[:32]: {"sig": "do", "updated": "", "mtime": 4},
+                },
+                "events": {
+                    "e1": [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
+                    "e2": [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
+                    "e3": [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
+                    "e4": [stamp + 1, "gemini-4-hydrogen", 50, 5, 0, 0],
+                    "e5": [stamp + 2, "gemini-4-hydrogen", 300, 20, 0, 0],
+                    "e6": [stamp + 2, "gemini-4-hydrogen", 300, 20, 0, 0],
+                },
+            }
+            store_path = home / "antigravity_quota_usage.json"
+            store_path.write_text(json.dumps(v1_store))
+
+            old_db_day = {"in": 100, "out": 10, "cached": 0, "thoughts": 0, "cost": 1.0,
+                          "_ledger_version": 3, "_role_pricing_version": 2}
+            cli_day = {"in": 25, "out": 10, "cached": 5, "thoughts": 2, "cost": 0.01,
+                       "_ledger_version": 3, "_role_pricing_version": 2}
+            zero_legacy = {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 1e-12,
+                           "_ledger_version": 3, "_role_pricing_version": 2}
+            ledger_path = home / "ledger.json"
+            initial_ledger = {
+                "v": USAGE._LEDGER_VERSION,
+                "tools": {
+                    "gemini": {
+                        dk: {
+                            "in": 325, "out": 40, "cached": 5, "thoughts": 2, "cost": 3.01,
+                            "_ledger_version": 3, "_role_pricing_version": 2,
+                            "_sources": {
+                                sid_hash("parent"): dict(old_db_day),
+                                sid_hash("child"): dict(old_db_day),
+                                sid_hash("child-deleted"): dict(old_db_day),
+                                sid_hash("cli-1"): dict(cli_day),
+                                "legacy": zero_legacy,
+                            },
+                        }
+                    }
+                },
+            }
+            ledger_path.write_text(json.dumps(initial_ledger))
+            USAGE._LEDGER_CACHE.update({"data": None, "dirty": False})
+
+            with mock.patch.object(USAGE, "_LEDGER_FILE", str(ledger_path)), \
+                    mock.patch.object(USAGE, "_LEDGER_TODAY_FLUSH_INTERVAL", 0), \
+                    mock.patch.object(USAGE, "_load_ledger_from_disk", wraps=USAGE._load_ledger_from_disk), \
+                    mock.patch.object(USAGE, "_ANTIGRAVITY_QUOTA_USAGE_FILE", str(store_path)), \
+                    mock.patch.object(USAGE, "GEMINI_DIR", str(home)), \
+                    mock.patch.object(USAGE, "GEMINI_DIRS", [str(db_dir), str(cli_dir)]), \
+                    mock.patch.object(USAGE, "_gemini_app_databases", return_value=[]):
+                # Read from real temp ledger.json instead of isolate_ledger's stub.
+                with mock.patch.object(USAGE, "_load_ledger_from_disk",
+                                       side_effect=lambda: json.loads(ledger_path.read_text())):
+                    result = USAGE.scan_gemini(USAGE.range_bounds(), {"v": USAGE._SCAN_CACHE_VERSION})
+                    USAGE.ledger_flush()
+
+            saved_store = json.loads(store_path.read_text())
+            self.assertEqual(saved_store["version"], USAGE._ANTIGRAVITY_QUOTA_USAGE_VERSION)
+            # Only 3 unique DB events survive: shared (100), child_new (50), deleted-only (300).
+            self.assertEqual(sorted(row[2] for row in saved_store["events"].values()), [50, 100, 300])
+            # Total today = 450 DB + 25 CLI = 475 input, 35 DB + 10 CLI = 45 output.
+            today = result["ranges"]["today"]
+            self.assertEqual((today["in"], today["out"], today["cached"], today["thoughts"]),
+                             (475, 45, 5, 2))
+            flushed_ledger = json.loads(ledger_path.read_text())
+            self.assertEqual(flushed_ledger["gemini_antigravity_dedup_schema"],
+                             USAGE._ANTIGRAVITY_DEDUP_LEDGER_SCHEMA)
+            sources = flushed_ledger["tools"]["gemini"][dk]["_sources"]
+            self.assertEqual(set(sources), {USAGE._ANTIGRAVITY_LEDGER_SOURCE_ID, sid_hash("cli-1")})
+            self.assertEqual(flushed_ledger["tools"]["gemini"][dk]["in"], 475)
 
 
 if __name__ == "__main__":

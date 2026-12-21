@@ -293,6 +293,30 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(next(iter(rows.values()))[2], 100)
 
+    def test_forked_sessions_with_same_response_id_count_once_in_cycles(self):
+        shared_parent = dict(self.event("parent.db:0:0", 200), response_id="resp-shared")
+        shared_child = dict(self.event("child.db:0:0", 200), response_id="resp-shared")
+        child_only = dict(self.event("child.db:1:0", 300), response_id="resp-child")
+        no_id_parent = self.event("parent.db:2:0", 50)
+        no_id_child = self.event("child.db:2:0", 60)
+        cache = {
+            "gemini": {
+                "/synthetic/conversations/parent.db": {
+                    "sid": "parent", "rank": 3, "v": USAGE._GEMINI_PARSE_VERSION,
+                    "sig": "p", "updated": "2027-01-15", "mtime": 1,
+                    "events": [shared_parent, no_id_parent],
+                },
+                "/synthetic/conversations/child.db": {
+                    "sid": "child", "rank": 3, "v": USAGE._GEMINI_PARSE_VERSION,
+                    "sig": "c", "updated": "2027-01-15", "mtime": 2,
+                    "events": [shared_child, child_only, no_id_child],
+                },
+            }
+        }
+        cycle = self.cycles(self.payload(), cache)["antigravity-gemini-weekly"]
+        # Input: 200 (shared once) + 300 + 50 + 60 = 610; Output+Thoughts: 4 * 25 = 100 -> 710.
+        self.assertEqual(cycle["tokens"], 710)
+
 
 if __name__ == "__main__":
     unittest.main()

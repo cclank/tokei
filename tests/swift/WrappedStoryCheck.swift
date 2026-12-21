@@ -87,8 +87,20 @@ func L(_ key: String, _ args: Any...) -> String {
         precondition(!WrappedStory.isClosed(year: 2026, on: date(2026, 12, 31), calendar: calendar))
         precondition(WrappedStory.isClosed(year: 2026, on: date(2027, 1, 1), calendar: calendar))
         precondition(WrappedStory.selectableYears([2024, 2026, 2024, 0], defaultYear: 2027) == [2027, 2026, 2024])
+        let january = WrappedStory.year(on: date(2027, 1, 15), calendar: calendar)
+        precondition(WrappedStory.selectedYear(nil, years: [2027, 2026], defaultYear: january) == 2026)
+        precondition(WrappedStory.selectedYear(2027, years: [2027, 2026], defaultYear: january) == 2027)
+        precondition(WrappedStory.selectedYear(2024, years: [2027, 2026], defaultYear: january) == 2026)
         // Both switches start on, so a new visit never opens with names or costs showing.
         precondition(hidden.hideProjects && hidden.hideCosts && hidden.format == .story)
+        var share = WrappedSharingState(options: open, revealed: true, captionDraft: "Private name and price")
+        share.changePrivacy(\.hideProjects)
+        precondition(!share.revealed && share.captionDraft == nil && share.shown.hideProjects && !share.shown.hideCosts)
+        share.options.format = .feed
+        share.revealed = true
+        share.captionDraft = "Sensitive draft"
+        share.resetPrivacy()
+        precondition(share.shown == WrappedStoryOptions(format: .feed) && share.captionDraft == nil && !share.revealed)
         // An answer for a year the person has moved away from is recognised as stale.
         var requests = WrappedStoryRequests()
         let first = requests.begin(), second = requests.begin()
@@ -99,6 +111,13 @@ func L(_ key: String, _ args: Any...) -> String {
         playback.advance(count: 10)
         precondition(playback.finished && !playback.playing)
         playback.jump(to: 2, count: 10)
+        precondition(playback.index == 2 && !playback.finished)
+        playback.reconcile(from: [.cover, .achievements, .summary], to: [.cover, .summary])
+        precondition(playback.index == 1)
+        playback.reconcile(from: [.cover, .summary], to: [.cover, .achievements, .summary])
+        precondition(playback.index == 2)
+        playback.toggle()
+        playback.toggle()
         precondition(playback.index == 2 && !playback.finished)
 
         // MARK: Tools, models and the token breakdown
@@ -314,6 +333,15 @@ func L(_ key: String, _ args: Any...) -> String {
                      && automatic.badge == "铁人")
         let summary = busy.page(for: .summary, options: hidden)
         precondition(summary.label == "我的 2026 年度回顾" && summary.hero == "17.3×" && summary.caption == "最猛的一天")
+        var edits = automatic
+        edits.setStat(.topTool, at: 0)
+        precondition(edits.stats == [.topTool, .activeDays, .personality])
+        edits.setStat(.personality, at: 1)
+        precondition(edits.stats == [.topTool, .personality, .activeDays])
+        edits.setHeadline(.topTool)
+        precondition(edits.headline == .topTool && edits.stats == [.dayRatio, .personality, .activeDays])
+        edits.setStat(nil, at: 1)
+        precondition(edits.stats == [.dayRatio, .activeDays])
         precondition(summary.rows.map(\.name) == ["token 总量", "活跃天数", "编程人格"] && summary.stamp == "铁人")
         // The person's picks win, repeats are dropped, and "no badge" is respected.
         let picked = WrappedSummarySelection(headline: .topTool, stats: [.streak, .streak, .topTool, .peakHour], badge: "")

@@ -33,6 +33,12 @@ enum WrappedStory {
     static func selectableYears(_ known: [Int], defaultYear: Int) -> [Int] {
         Array(Set(known.filter { $0 > 2000 } + [defaultYear])).sorted(by: >)
     }
+
+    /// In January the newest data may already be for the new year.
+    static func selectedYear(_ picked: Int?, years: [Int], defaultYear: Int = year()) -> Int {
+        if let picked, years.contains(picked) { return picked }
+        return years.contains(defaultYear) ? defaultYear : (years.first ?? defaultYear)
+    }
 }
 
 /// One model row of the dashboard payload, reduced to what the story needs.
@@ -131,6 +137,28 @@ struct WrappedStoryOptions: Hashable {
     var format: WrappedReceiptFormat = .story
 }
 
+/// Display format can carry over. A private look, export permissions and
+/// free-form text belong to one visit and one year only.
+struct WrappedSharingState {
+    var options = WrappedStoryOptions()
+    var revealed = false
+    var captionDraft: String?
+
+    var shown: WrappedStoryOptions {
+        revealed ? WrappedStoryOptions(hideProjects: false, hideCosts: false, format: options.format) : options
+    }
+
+    mutating func resetPrivacy() {
+        self = WrappedSharingState(options: WrappedStoryOptions(format: options.format))
+    }
+
+    mutating func changePrivacy(_ key: WritableKeyPath<WrappedStoryOptions, Bool>) {
+        revealed = false
+        captionDraft = nil
+        options[keyPath: key].toggle()
+    }
+}
+
 /// Pausing the last slide and finishing the story are different states.
 struct WrappedStoryPlayback {
     private(set) var index = 0
@@ -149,6 +177,18 @@ struct WrappedStoryPlayback {
         guard count > 0 else { return }
         index = min(max(target, 0), count - 1)
         finished = false
+    }
+
+    /// A cost-only badge page disappears when the person masks prices.
+    /// Preserve the page they were looking at rather than its old number.
+    mutating func reconcile(from old: [WrappedStorySlide], to new: [WrappedStorySlide]) {
+        guard !new.isEmpty else { return }
+        if old.indices.contains(index), let position = new.firstIndex(of: old[index]) {
+            index = position
+            if position != new.count - 1 { finished = false }
+        } else {
+            jump(to: index, count: new.count)
+        }
     }
 
     mutating func advance(count: Int) {
@@ -318,6 +358,29 @@ struct WrappedSummarySelection: Codable, Hashable {
     var headline: WrappedHighlight
     var stats: [WrappedHighlight]
     var badge: String
+
+    /// Replacing one picker should preserve the other stats. Swap two existing
+    /// choices rather than inserting and dropping the last choice.
+    mutating func setStat(_ value: WrappedHighlight?, at index: Int) {
+        guard (0..<3).contains(index) else { return }
+        guard let value else {
+            if stats.indices.contains(index) { stats.remove(at: index) }
+            return
+        }
+        guard value != headline else { return }
+        if let other = stats.firstIndex(of: value) {
+            if stats.indices.contains(index) { stats.swapAt(index, other) }
+        } else if stats.indices.contains(index) {
+            stats[index] = value
+        } else {
+            stats.append(value)
+        }
+    }
+
+    mutating func setHeadline(_ value: WrappedHighlight) {
+        if let other = stats.firstIndex(of: value) { stats[other] = headline }
+        headline = value
+    }
 }
 
 /// One receipt, as text. The view lays this out for either picture format; nothing else is

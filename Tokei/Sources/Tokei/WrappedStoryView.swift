@@ -11,6 +11,7 @@ final class WrappedStoryModel: ObservableObject {
     @Published private(set) var phase: Phase = .loading
     /// Years the selector offers, newest first.
     @Published private(set) var years: [Int]
+    private(set) var revision = 0
     private var requests = WrappedStoryRequests()
 
     init(year: Int) {
@@ -51,6 +52,7 @@ final class WrappedStoryModel: ObservableObject {
                 let data = WrappedStoryData(payload: payload, year: year,
                                             isClosed: WrappedStory.isClosed(year: year),
                                             othersName: L("其他"))
+                self.revision = request
                 self.data = data
                 self.years = WrappedStory.selectableYears(data.knownYears + [year],
                                                           defaultYear: WrappedStory.year())
@@ -103,7 +105,8 @@ enum WrappedStoryExport {
     static func fileName(_ slide: WrappedStorySlide, data: WrappedStoryData, options: WrappedStoryOptions) -> String {
         let number = (data.slides(options).firstIndex(of: slide) ?? 0) + 1
         let shape = options.format == .story ? "9x16" : "4x5"
-        return "Tokei-Wrapped-\(data.year)-\(number)-\(slide.rawValue)-\(shape).png"
+        let position = String(format: "%02d", number)
+        return "Tokei-Wrapped-\(data.year)-\(position)-\(slide.rawValue)-\(shape).png"
     }
 
     static func copy(_ slide: WrappedStorySlide, data: WrappedStoryData, options: WrappedStoryOptions,
@@ -270,16 +273,19 @@ struct WrappedStoryView: View {
     var onClose: () -> Void
 
     /// What goes into pictures and captions. Both switches start on for every visit.
-    @State private var options: WrappedStoryOptions
-    /// A private look at the hidden names and costs. It never changes what is shared: while it
-    /// is on, the sharing buttons are replaced by one that goes back to the outgoing picture.
-    @State private var revealed = false
+    @State private var sharing: WrappedSharingState
+    private var options: WrappedStoryOptions { sharing.options }
+    private var revealed: Bool { sharing.revealed }
     /// The person's own choices for the final receipt. Nil follows the automatic selection.
     @State private var selection: WrappedSummarySelection?
     /// The caption as edited. Nil follows the generated one.
-    @State private var captionDraft: String?
+    private var captionDraft: String? {
+        get { sharing.captionDraft }
+        nonmutating set { sharing.captionDraft = newValue }
+    }
     @State private var editing: Editor?
     @State private var thumbnails: [WrappedStorySlide: NSImage] = [:]
+    @State private var renderedKey: ThumbnailKey?
     private var scale = Self.slipScale
     /// The story plays by itself from the moment it opens, like a social app's stories.
     @State private var playback = WrappedStoryPlayback()
@@ -298,7 +304,7 @@ struct WrappedStoryView: View {
         self.visible = visible
         self.offscreen = offscreen
         self.onClose = onClose
-        _options = State(initialValue: initialOptions)
+        _sharing = State(initialValue: WrappedSharingState(options: initialOptions))
     }
 
     /// Room for a slip in either format: the 4:5 picture is centred in the 9:16 space, so the
@@ -308,9 +314,7 @@ struct WrappedStoryView: View {
     }
 
     /// What is drawn on screen: the outgoing picture, or the private look.
-    private var shown: WrappedStoryOptions {
-        revealed ? WrappedStoryOptions(hideProjects: false, hideCosts: false, format: options.format) : options
-    }
+    private var shown: WrappedStoryOptions { sharing.shown }
 
     /// Keep every control in reach on a laptop: the slip shrinks until the page fits the panel.
     /// Export resolution is independent of this.
@@ -349,8 +353,14 @@ struct WrappedStoryView: View {
         }
         .onChange(of: reduceMotion) { if $0 { playback.playing = false } }
         .onChange(of: visible) { isOpen in
-            // Reopening the panel refreshes the year being looked at.
-            if isOpen, !measuring { model.load(year: model.year) }
+            guard !measuring, !offscreen else { return }
+            if isOpen {
+                model.load(year: model.year)
+            } else {
+                // The popover is retained across visits. Never reopen it into
+                // the unmasked preview, a private draft or stale thumbnails.
+                resetPrivacy()
+            }
         }
         .onChange(of: model.year) { year in
             selection = WrappedSummaryStore.load(year: year)
@@ -358,8 +368,8 @@ struct WrappedStoryView: View {
             status = nil
             saved = nil
         }
-        .onChange(of: model.data?.slides) { slides in
-            playback.move(0, count: slides?.count ?? 0)
+        .onChange(of: model.data?.slides(shown) ?? []) { [previous = model.data?.slides(shown) ?? []] slides in
+            playback.reconcile(from: previous, to: slides)
         }
     }
 
@@ -386,7 +396,7 @@ struct WrappedStoryView: View {
                 let play = iconButton(playback.playing ? "pause.fill" : (playback.finished ? "arrow.counterclockwise" : "play.fill"),
                                       playback.playing ? L("暂停") : L("播放"), action: togglePlaying)
                 // While text is being edited, the space bar belongs to the text.
-                if editing == nil { play.keyboardShortcut(.space, modifiers: []) } else { play }
+                if editing == nil { play.keyboardShortcut(.space, modifiers: []) } else { play.disabled(true) }
             }
         }
         .frame(height: Self.barHeight)
@@ -514,7 +524,7 @@ struct WrappedStoryView: View {
         var language: String
         var options: WrappedStoryOptions
         var selection: WrappedSummarySelection?
-        var tokens: Int
+        var revision: Int
         var slides: [WrappedStorySlide]
     }
 
@@ -523,6 +533,8 @@ struct WrappedStoryView: View {
         let size = ReceiptStyle.size(options.format)
         let height = Self.thumbnailHeight
         let width = height * size.width / size.height
+        let key = ThumbnailKey(year: data.year, language: AppLanguage.current.rawValue, options: shown,
+                               selection: selection, revision: model.revision, slides: slides)
         return HStack(spacing: 4) {
             ForEach(Array(slides.enumerated()), id: \.element) { index, slide in
                 Button {
@@ -536,7 +548,7 @@ struct WrappedStoryView: View {
                                                     options: shown, selection: selection)
                                 .scaleEffect(height / size.height, anchor: .topLeading)
                                 .frame(width: width, height: height, alignment: .topLeading)
-                        } else if let image = thumbnails[slide] {
+                        } else if key == renderedKey, let image = thumbnails[slide] {
                             Image(nsImage: image).resizable().interpolation(.high)
                         } else {
                             ReceiptStyle.paper
@@ -555,36 +567,37 @@ struct WrappedStoryView: View {
             }
         }
         .frame(height: height)
-        .task(id: ThumbnailKey(year: data.year, language: AppLanguage.current.rawValue, options: shown,
-                               selection: selection, tokens: data.wrapped.total_tokens, slides: slides)) {
-            guard !measuring, !offscreen else { return }
-            await renderThumbnails(data, slides: slides)
+        .task(id: visible ? key : nil) {
+            guard visible, !measuring, !offscreen, key != renderedKey else { return }
+            await renderThumbnails(data, key: key)
         }
     }
 
     /// Draws the small pictures from the same options as the slip on show, one at a time so the
     /// page stays responsive, and gives up as soon as those options change.
     @MainActor
-    private func renderThumbnails(_ data: WrappedStoryData, slides: [WrappedStorySlide]) async {
-        let options = shown, selection = selection
+    private func renderThumbnails(_ data: WrappedStoryData, key: ThumbnailKey) async {
         var pictures: [WrappedStorySlide: NSImage] = [:]
-        for slide in slides {
+        for slide in key.slides {
             if Task.isCancelled { return }
-            pictures[slide] = WrappedStoryExport.image(slide, data: data, options: options, selection: selection, scale: 0.3)
+            pictures[slide] = WrappedStoryExport.image(slide, data: data, options: key.options,
+                                                       selection: key.selection, scale: 0.3)
             await Task.yield()
         }
-        if !Task.isCancelled { thumbnails = pictures }
+        guard !Task.isCancelled else { return }
+        thumbnails = pictures
+        renderedKey = key
     }
 
     // MARK: - Privacy and format
 
     private func switches(_ data: WrappedStoryData) -> some View {
         HStack(spacing: 10) {
-            check(L("隐藏项目名"), on: options.hideProjects) { options.hideProjects.toggle() }
-            check(L("隐藏费用"), on: options.hideCosts) { options.hideCosts.toggle() }
+            check(L("隐藏项目名"), key: \.hideProjects)
+            check(L("隐藏费用"), key: \.hideCosts)
             Button {
                 stopForAction()
-                revealed.toggle()
+                sharing.revealed.toggle()
             } label: {
                 Image(systemName: revealed ? "eye.fill" : "eye").font(.system(size: 12, weight: .medium))
                     .foregroundStyle(revealed ? Theme.claude : Color.white.opacity(0.62))
@@ -599,7 +612,7 @@ struct WrappedStoryView: View {
                 ForEach(WrappedReceiptFormat.allCases) { format in
                     Button {
                         stopForAction()
-                        options.format = format
+                        sharing.options.format = format
                     } label: {
                         Text(format == .story ? "9:16" : "4:5")
                             .font(.system(size: 11, weight: options.format == format ? .bold : .medium)).monospacedDigit()
@@ -620,12 +633,11 @@ struct WrappedStoryView: View {
     }
 
     /// Drawn by hand, since the system checkbox does not survive offscreen rendering.
-    private func check(_ title: String, on: Bool, toggle: @escaping () -> Void) -> some View {
-        Button {
+    private func check(_ title: String, key: WritableKeyPath<WrappedStoryOptions, Bool>) -> some View {
+        let on = options[keyPath: key]
+        return Button {
             stopForAction()
-            // A privacy change may make the edited caption unsafe, so it starts over.
-            captionDraft = nil
-            toggle()
+            sharing.changePrivacy(key)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: on ? "checkmark.square.fill" : "square")
@@ -649,7 +661,7 @@ struct WrappedStoryView: View {
             // The private look is never what gets shared. Going back shows the exact picture
             // that will be copied or saved, before any of the sharing buttons can be pressed.
             actionButton(L("查看将要分享的图片"), primary: true) {
-                revealed = false
+                sharing.revealed = false
                 status = nil
             }
         } else {
@@ -720,21 +732,13 @@ struct WrappedStoryView: View {
         }
         func stat(_ index: Int) -> Binding<WrappedHighlight?> {
             Binding(get: { index < chosen.stats.count ? chosen.stats[index] : nil }, set: { value in
-                pick { next in
-                    if let value {
-                        next.stats.removeAll { $0 == value }
-                        next.stats.insert(value, at: min(index, next.stats.count))
-                        next.stats = Array(next.stats.prefix(3))
-                    } else if index < next.stats.count {
-                        next.stats.remove(at: index)
-                    }
-                }
+                pick { $0.setStat(value, at: index) }
             })
         }
         return VStack(alignment: .leading, spacing: 9) {
             Text(L("自定义总结小票")).font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.tPrimary)
             editorRow(L("主打数字")) {
-                Picker("", selection: Binding(get: { chosen.headline }, set: { value in pick { $0.headline = value } })) {
+                Picker("", selection: Binding(get: { chosen.headline }, set: { value in pick { $0.setHeadline(value) } })) {
                     ForEach(facts) { Text("\($0.label) · \($0.value)").tag($0.id) }
                 }
             }
@@ -794,14 +798,23 @@ struct WrappedStoryView: View {
 
     private func open(_ editor: Editor) {
         stopForAction()
-        revealed = false
+        sharing.revealed = false
         editing = editor
+    }
+
+    private func resetPrivacy() {
+        sharing.resetPrivacy()
+        editing = nil
+        status = nil
+        saved = nil
+        thumbnails = [:]
+        renderedKey = nil
     }
 
     private func choose(_ year: Int) {
         guard year != model.year else { return }
-        stopForAction()
-        editing = nil
+        resetPrivacy()
+        playback = WrappedStoryPlayback(playing: false)
         model.load(year: year)
     }
 
@@ -877,7 +890,7 @@ struct WrappedStoryEntry: View {
     var action: (Int) -> Void
     @State private var picked: Int?
 
-    private var year: Int { picked ?? years.first ?? WrappedStory.year() }
+    private var year: Int { WrappedStory.selectedYear(picked, years: years) }
 
     var body: some View {
         HStack(spacing: 10) {

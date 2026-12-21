@@ -539,6 +539,35 @@ class DeviceLedgerAnchorTests(unittest.TestCase):
 
 
 class QuotaDetailWindowTests(unittest.TestCase):
+    def test_codex_idle_deadlines_need_continuity_and_no_draw(self):
+        start = int(time.time()) - 86400
+        reset = start + WEEK
+        rows = [_anchor(reset + i, 0, start + i) for i in (0, 600, 1200, 1800)]
+        rows[0]["confirmed_reset"] = True
+        rows[-1]["max_used"] = 18
+        peaks = {}
+        cache = {"codex": {"sample": {"canonical": True, "week_peaks": peaks}}}
+
+        def cycles(tokens=0):
+            with mock.patch.object(USAGE, "_quota_detail_inputs", return_value=({}, cache)), \
+                 mock.patch.object(USAGE, "_quota_device_ledgers", return_value=([], [])), \
+                 mock.patch.object(USAGE, "_quota_cycle_specs", return_value=(["codex"], [], {"codex": rows})), \
+                 mock.patch.object(USAGE, "_quota_window_tokens", return_value=(tokens, {}, False, 0)):
+                return USAGE.build_quota_detail()["cycles"]
+        self.assertEqual([c["start"] for c in cycles()], [start])
+        self.assertEqual(len(cycles(1)), 2)
+        rows[1]["max_used"] = 1
+        self.assertEqual(len(cycles()), 2)
+        rows[1]["max_used"] = 0
+        for offset in (20, 30):
+            USAGE._codex_record_week_peak(peaks, {"secondary": {
+                "window_minutes": 10080, "used_percent": 7, "resets_at": reset}}, start + offset)
+        self.assertEqual(peaks[str(reset)], [start + 20, 7])
+        self.assertEqual(cycles()[1]["used_pct"], 7)
+        peaks[str(reset)] = [start + 1900, 100]
+        self.assertEqual(len(cycles()), 1)
+        self.assertFalse(USAGE._codex_idle_drift([rows[0], rows[-1]], start, start + 1800))
+
     def test_current_cycle_uses_live_reading_even_with_an_inflated_saved_peak(self):
         now = int(time.time())
         reset, previous = now + 6 * 86400, now + 3 * 86400

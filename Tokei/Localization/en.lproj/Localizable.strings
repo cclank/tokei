@@ -820,3 +820,6 @@
 
 "未归属" = "Unassigned";
 "Antigravity 周额度按账号记录。本周期的本机 Token 无法区分账号，暂不预测。" = "Antigravity weekly quotas are tracked per account. Local tokens cannot be attributed to a single account this cycle, so no forecast is shown.";
+
+"隐藏无消耗的短周期" = "Hide short cycles with no usage";
+"显示 %@ 个无消耗的短周期" = "Show %@ short cycles with no usage";

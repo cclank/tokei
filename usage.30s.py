@@ -4657,6 +4657,35 @@ def _codex_read_rows(handle, start, limit):
         yield event
 
 
+def _codex_peak_slot(limits):
+    for name in ("primary", "secondary"):
+        slot = (limits or {}).get(name)
+        if not isinstance(slot, dict):
+            continue
+        minutes = slot.get("window_minutes")
+        if minutes == 10080 or (minutes is None and name == "secondary"):
+            used, reset = slot.get("used_percent"), slot.get("resets_at")
+            if (type(used) in (int, float) and 0 <= used <= 100
+                    and type(reset) in (int, float) and math.isfinite(reset) and reset > 0):
+                return name, slot
+    return None, None
+
+
+def _codex_record_week_peak(peaks, limits, timestamp):
+    # Keep the earliest high reading for each deadline, not the time of a later replay.
+    _, slot = _codex_peak_slot(limits)
+    if not slot or not slot["used_percent"]:
+        return
+    reset = int(slot["resets_at"])
+    if not reset - 7 * 86400 <= timestamp < reset:
+        return
+    key = str(reset)
+    used = slot["used_percent"]
+    previous = peaks.get(key)
+    if not previous or used > previous[1] or (used == previous[1] and timestamp < previous[0]):
+        peaks[key] = [timestamp, used]
+
+
 def _codex_quota_rows(path, entry, days):
     drop = max(0, int(entry.get("drop_count", 0) or 0))
     index = entry.get("quota_index")
@@ -6130,6 +6159,7 @@ def scan_codex(bounds, cache, local_only=False):
                 perf_trigger, perf_first = (list(entry.get("perf_state") or []) + [None, None])[:2]
                 parse_start = append_from
 
+            week_peaks = dict(entry.get("week_peaks", {})) if append_from is not None else {}
             try:
                 for record_kind, record in _iter_codex_usage_records(
                         f, start_offset=parse_start, end_offset=complete_offset):
@@ -6247,6 +6277,8 @@ def scan_codex(bounds, cache, local_only=False):
                                     dedupe_paths.add(f)
                     rl = (o.get("payload") or {}).get("rate_limits")
                     if ts and rl:
+                        if rl.get("limit_id") == "codex":
+                            _codex_record_week_peak(week_peaks, rl, int(ts.timestamp()))
                         ts_iso = ts.isoformat()
                         if file_g_ts is None or ts_iso > file_g_ts:
                             file_g_ts = ts_iso
@@ -6337,6 +6369,7 @@ def scan_codex(bounds, cache, local_only=False):
                 "sig": sig, "days": entry.get("days", {}) if isinstance(entry, dict) else {},
                 "deduped_days": deduped_days,
                 "session_id": session_id, "forked_from_id": forked_from_id,
+                "week_peaks": week_peaks,
                 "limits": file_limits, "limits_ts": file_limits_ts, "plan": file_plan,
                 "g_limits": file_g_limits, "g_ts": file_g_ts, "g_plan": file_g_plan,
                 "reserve_limits": file_r_limits, "reserve_limits_ts": file_r_ts,
@@ -23812,6 +23845,25 @@ def _antigravity_cycle_rows(rows, active_reset, now):
     return result
 
 
+def _codex_idle_drift(rows, start, stop):
+    """满额空闲时，Codex 的七天倒计时会随每次查询一起后移。"""
+    week = _QUOTA_WEEK_HOURS * 3600
+    trail = sorted((r for r in rows if r.get("window", "week") == "week"
+                    and start + week <= r["reset"] <= stop + week), key=lambda r: r["reset"])
+    # Never join two isolated resets. Only the first and final anchors may
+    # be confirmed, and each intermediate deadline must track wall time.
+    if (len(trail) < 4 or trail[0]["reset"] != start + week or trail[-1]["reset"] != stop + week
+            or any(r.get("max_used") != 0 or r.get("confirmed_reset") for r in trail[1:-1])
+            or any(abs(r.get("first_seen", 0) + week - r["reset"]) > _QUOTA_ANCHOR_JITTER
+                   for r in trail[:-1])):
+        return False
+    gap = max(b["reset"] - a["reset"] for a, b in zip(trail, trail[1:]))
+    last_delay = trail[-1].get("first_seen", 0) - stop
+    if trail[0].get("max_used") == 0 and gap <= 20 * 60:
+        return abs(last_delay) <= _QUOTA_ANCHOR_JITTER
+    return False
+
+
 def _quota_anchor_cycles(anchors, tool, limit, now, *, active_reset=None):
     """→ [(start, end, max_used, 是否进行中, window)]，最新的排最前。
 
@@ -24010,6 +24062,9 @@ def build_quota_detail():
             if tool == "codex":
                 codex_spans.append((start, end))
 
+    log_peaks = [(ts, value, int(deadline)) for entry in (cache.get("codex") or {}).values()
+                 if entry.get("canonical")
+                 for deadline, (ts, value) in entry.get("week_peaks", {}).items()]
     events_by_tool = {}
     for tool, needed in boundary_days.items():
         if not needed or tool == "grok":
@@ -24029,6 +24084,21 @@ def build_quota_detail():
             devices, tool, keys[tool], start, end, by_day, window_days=days)
         if current:
             used = _quota_current_used(payload, devices, tool, end, window, now)
+        elif tool == "codex" and window == "week":
+            reset = start + _QUOTA_WEEK_HOURS * 3600
+            for ts, value, deadline in log_peaks:
+                if (start <= ts < end and abs(deadline - reset) <= _QUOTA_ANCHOR_JITTER
+                        and not any(abs(row["reset"] - deadline) < abs(reset - deadline)
+                                    for row in anchors[tool])):
+                    used = max(used, value)
+            # Join only after checking all device totals. A real short draw
+            # remains visible even if usage rounded down to zero percent.
+            if (used == 0 and tokens == 0 and cycles and cycles[-1]["tool"] == tool
+                    and cycles[-1]["start"] == end and cycles[-1]["window"] == window
+                    and not any(start <= ts < end for ts, _, _ in log_peaks)
+                    and _codex_idle_drift(anchors[tool], start, end)):
+                cycles[-1]["start"] = start
+                continue
         cycles.append({
             "tool": tool,
             "window": window,

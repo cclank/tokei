@@ -661,3 +661,6 @@
 
 "未归属" = "Non attribué";
 "Antigravity 周额度按账号记录。本周期的本机 Token 无法区分账号，暂不预测。" = "Les quotas hebdomadaires Antigravity sont suivis par compte. Prévision suspendue pour ce cycle car les jetons locaux ne peuvent pas être attribués à un seul compte.";
+
+"隐藏无消耗的短周期" = "Masquer les cycles courts sans utilisation";
+"显示 %@ 个无消耗的短周期" = "Afficher %@ cycles courts sans utilisation";

@@ -19,7 +19,7 @@ func L(_ key: String, _ args: Any...) -> String {
 
     // A year of 1,000 tokens across seven model rows. Grok Bot is account-level and ignored.
     static let models: [[String: Any]] = [
-        ["name": "Opus", "cost": 12.5, "tool": "claude", "in": 100, "out": 10, "cr": 480, "cw": 10, "reason": 0, "tokens": 600],
+        ["name": "Opus", "cost": 395.5, "tool": "claude", "in": 100, "out": 10, "cr": 480, "cw": 10, "reason": 0, "tokens": 600],
         ["name": "GPT (Codex)", "cost": 3, "tool": "codex", "in": 50, "out": 20, "cr": 30, "reason": 20, "tokens": 100],
         ["name": "GPT (Codex Reserve)", "tool": "codex_reserve", "in": 40, "out": 10, "cr": 50, "tokens": 100],
         ["name": "Flash (Gemini)", "tool": "gemini", "in": 90, "out": 10, "tokens": 100],
@@ -131,7 +131,7 @@ func L(_ key: String, _ args: Any...) -> String {
         // The tool suffix is dropped, so one model reached through two tools is counted once.
         precondition(base.models.map(\.name) == ["Opus", "GPT", "Flash", "Sonnet", "ZCode"])
         precondition(base.models.map(\.tokens) == [630, 200, 100, 50, 20])
-        precondition(base.costliestModel?.name == "Opus" && base.costliestModel?.cost == 14)
+        precondition(base.costliestModel?.name == "Opus" && base.costliestModel?.cost == 397)
         precondition(WrappedStoryData.modelName("GPT-5 (Codex Reserve)") == "GPT-5")
         precondition(WrappedStoryData.modelName("Opus 4 (1M)") == "Opus 4 (1M)")
         precondition(WrappedStoryData.modelName("合成 (Codex)") == "合成 (Codex)")
@@ -270,6 +270,9 @@ func L(_ key: String, _ args: Any...) -> String {
         precondition(mixed.usd?.partial == true && !mixed.comparesCosts(open))
         precondition(partial.contains("API 估算小计（部分）") && partial.contains("部分费用没有美元记录，未计入"))
         precondition(!partial.contains("咖啡") && !partial.contains("账单最高") && !partial.contains("品味不便宜"))
+        let rowOnly = story(models: [["tool":"opencode", "tokens":1000, "cost":400, "cost_cny":100]])
+        precondition(rowOnly.usd?.partial == true && rowOnly.costliestModel == nil)
+        precondition(story(["total_cost": 950]).costliestModel == nil)
         // No dollar figure at all: say so. A zero would be false.
         let yuanOnly = story(["total_cost": 0, "cost_cny": 47.2],
                              models: [["name": "DeepSeek", "tool": "opencode", "cost_cny": 47.2, "in": 600, "out": 400, "tokens": 1000]])
@@ -308,7 +311,7 @@ func L(_ key: String, _ args: Any...) -> String {
                 let card = secret.page(for: .achievements, options: options)
                 precondition(card.hero == (hideCosts ? "12" : "13") && card.heroSuffix == (hideCosts ? "/ 12" : "/ 13"))
                 precondition(card.rows.count == (hideCosts ? 12 : 13) && card.note == "全部成就解锁，集齐了！")
-                precondition(card.rows.contains { $0.value == "≈US$1,234" } == !hideCosts)
+                precondition(card.rows.contains { $0.value == "≈US$1,234.50" } == !hideCosts)
                 // A hidden pick is replaced by a safe one, and the rest of the selection is kept.
                 let chosen = secret.resolved(costly, options: options)
                 precondition((chosen.headline == .cost) == !hideCosts && (chosen.badge == "破千刀") == !hideCosts)

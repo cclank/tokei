@@ -907,7 +907,6 @@
 "模型偶有幻觉，恕不负责" = "Models may hallucinate. No liability accepted.";
 "模型数" = "Models used";
 "账单最高" = "Biggest bill";
-"金额" = "Amount";
 "%@ 用得不算最多，账单却最高。品味不便宜。" = "%@ wasn't your most used, but it billed the most. Expensive taste.";
 "亿" = "100M";
 "明细覆盖 %@ 的 token" = "Breakdown covers %@ of tokens";
@@ -1020,3 +1019,4 @@
 "文案只在本机生成，不会自动发布到任何平台。" = "The caption is written on this Mac. Nothing is posted anywhere.";
 "重置" = "Reset";
 "把一年的用量打成一叠可以分享的小票" = "A year of usage, printed as receipts you can share";
+"突破 %@" = "%@ Club";

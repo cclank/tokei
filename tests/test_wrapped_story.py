@@ -42,7 +42,7 @@ class WrappedStoryTests(unittest.TestCase):
                 self.assertNotIn(network, text, f"{source}.swift")
 
     def test_every_amount_in_wrapped_is_us_dollars(self):
-        for source in ("WrappedStory", "WrappedStoryPages", "WrappedReceiptView", "WrappedStoryView"):
+        for source in ("WrappedStory", "WrappedStoryPages", "WrappedReceiptView", "WrappedStoryView", "WrappedView"):
             text = (SOURCE / f"{source}.swift").read_text()
             for other in ("CN¥", "¥", "nativeMoney", "cny: true", ".currency"):
                 self.assertNotIn(other, text, f"{source}.swift formats a non-dollar amount")

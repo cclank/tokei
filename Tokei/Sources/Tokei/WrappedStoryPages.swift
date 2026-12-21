@@ -389,12 +389,12 @@ extension WrappedStoryData {
                 } else if models.count >= 8 { page.note = L("换过 %@ 个模型，还在找对的那个？", models.count) }
                 else { page.note = L("%@ 领跑，但你没把鸡蛋放在一个篮子里。", text.model(top.name)) }
             }
-            page.extra.append(Row(name: L("模型数"), value: "\(models.count)"))
             if ranksCosts, let costliest = costliestModel {
-                page.extra.append(Row(name: L("账单最高"), value: text.model(costliest.name), bold: true, keepValueCase: true))
-                page.extra.append(Row(name: L("金额"), value: Self.usd(costliest.cost), circled: true))
-                page.caveats.append(L("按 API 价格估算"))
+                page.extra.append(Row(name: text.model(costliest.name), value: Self.usd(costliest.cost),
+                                      bold: true, circled: true, keepNameCase: true))
+                page.caveats.append(L("账单最高") + " · " + L("按 API 价格估算"))
             }
+            page.extra.append(Row(name: L("模型数"), value: "\(models.count)"))
 
         case .rhythm:
             page.label = L("编程人格")
@@ -502,9 +502,12 @@ extension WrappedStoryData {
             page.caption = L("已解锁成就")
             page.rows = earned.map { badge in
                 // Money badges print the dollar total in Wrapped's own form.
-                let detail = Self.costBadges.contains(badge.title)
-                    ? "≈US$" + Self.grouped(Int(w.total_cost)) : text.badgeDetail(badge)
+                let detail = Self.costBadges[badge.title] != nil
+                    ? "≈" + Self.usd(w.total_cost) : text.badgeDetail(badge)
                 return Row(name: "[X] " + text.badgeTitle(badge.title), value: detail, bold: true)
+            }
+            if earned.contains(where: { Self.costBadges[$0.title] != nil }) {
+                page.caveats.append(L("按 API 价格估算"))
             }
             if earned.count == categories { page.note = L("全部成就解锁，集齐了！") }
             else if earned.count >= 5 { page.note = L("解锁 %@ 个，快成收藏家了。", earned.count) }
@@ -524,7 +527,9 @@ extension WrappedStoryData {
             }
             page.note = isClosed ? L("好年。%@ 再来一张？", String(year + 1)) : L("这一年还没结束，小票还会变长。")
             page.stamp = chosen.badge.isEmpty ? L("以 token 付讫") : text.badgeTitle(chosen.badge)
-            if ([chosen.headline] + chosen.stats).contains(.cost) { page.caveats.append(L("按 API 价格估算")) }
+            if ([chosen.headline] + chosen.stats).contains(.cost) || Self.costBadges[chosen.badge] != nil {
+                page.caveats.append(L("按 API 价格估算"))
+            }
         }
         return page
     }

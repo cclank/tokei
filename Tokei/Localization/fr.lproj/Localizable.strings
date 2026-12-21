@@ -748,7 +748,6 @@
 "模型偶有幻觉，恕不负责" = "Les modèles peuvent halluciner. Aucune responsabilité.";
 "模型数" = "Modèles utilisés";
 "账单最高" = "Plus grosse facture";
-"金额" = "Montant";
 "%@ 用得不算最多，账单却最高。品味不便宜。" = "%@ n'est pas le plus utilisé, mais c'est la plus grosse facture. Des goûts de luxe.";
 "亿" = "100 M";
 "明细覆盖 %@ 的 token" = "Détail disponible pour %@ des tokens";
@@ -861,3 +860,4 @@
 "文案只在本机生成，不会自动发布到任何平台。" = "La légende est rédigée sur ce Mac. Rien n'est publié nulle part.";
 "重置" = "Réinitialiser";
 "把一年的用量打成一叠可以分享的小票" = "Une année d'utilisation, imprimée en tickets à partager";
+"突破 %@" = "Club des %@";

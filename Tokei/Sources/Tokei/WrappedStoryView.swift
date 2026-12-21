@@ -755,7 +755,7 @@ struct WrappedStoryView: View {
             editorRow(L("徽章")) {
                 Picker("", selection: Binding(get: { chosen.badge }, set: { value in pick { $0.badge = value } })) {
                     Text(L("不显示")).tag("")
-                    ForEach(badges) { Text(L10n.data($0.title)).tag($0.title) }
+                    ForEach(badges) { Text(WrappedAchievement.displayTitle($0.title)).tag($0.title) }
                 }
             }
             Text(L("被隐藏的内容不会出现在这里，已选的会自动换成可分享的数据。"))

@@ -74,6 +74,11 @@ struct WrappedExportCheck {
             precondition(ReceiptStyle.money(25.5) == "US$25.50" && ReceiptStyle.money(1234.5) == "US$1,234.50", "\(language)")
             let text = WrappedStoryCheckText.everything(story("private-a"), WrappedStoryOptions(hideProjects: false, hideCosts: false))
             precondition(text.contains("US$25.50"), "\(language)")
+            precondition(!text.replacingOccurrences(of: "US$", with: "").contains("$"),
+                         "Unqualified dollar amount in \(language)")
+            for (badge, threshold) in WrappedStoryData.costBadges {
+                precondition(ReceiptStyle.text.badgeTitle(badge).contains(threshold))
+            }
             for other in ["¥", "CN¥", "HK$", "€", "25,50"] { precondition(!text.contains(other), "\(language): \(other)") }
         }
 

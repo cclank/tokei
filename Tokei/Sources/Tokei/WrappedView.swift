@@ -1,6 +1,11 @@
 import SwiftUI
 
 extension WrappedAchievement {
+    static func displayTitle(_ title: String) -> String {
+        if let threshold = WrappedStoryData.costBadges[title] { return L("突破 %@", threshold) }
+        return L10n.data(title)
+    }
+
     var displayDesc: String {
         if !L10n.isChinese, let tokens, let template = tokens_template {
             return L(template, Fmt.human(tokens))
@@ -25,6 +30,11 @@ enum WrappedPeriod: String, CaseIterable {
 // Tokei 回顾 —— 作息 / 项目 / 连续 / 成就(Claude 数据)。
 struct WrappedView: View {
     let data: WrappedData
+    /// A cost milestone needs an unambiguous dollar total, just like the story.
+    private var badges: [WrappedAchievement] {
+        guard (data.cost_cny ?? 0) > 0 || data.total_cost <= 0 else { return data.achievements }
+        return data.achievements.filter { WrappedStoryData.costBadges[$0.title] == nil }
+    }
     @Binding var period: WrappedPeriod
     var onPeriodChange: (WrappedPeriod) -> Void = { _ in }
     @State private var achievementsExpanded = false
@@ -37,7 +47,7 @@ struct WrappedView: View {
             hero(data)
             statChips(data)
             if let peaks = data.peak_days, !peaks.isEmpty { peakDaysSection(peaks) }
-            if !data.achievements.isEmpty { achievementsSection(data) }
+            if !badges.isEmpty { achievementsSection(badges) }
             Divider().opacity(0.15)
             rhythmSection(data)
         }
@@ -50,7 +60,7 @@ struct WrappedView: View {
                 showConfetti = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { showConfetti = false }
             }
-            let titles = data.achievements.map { $0.title }
+            let titles = badges.map { $0.title }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { Self.markSeen(titles) }
         }
     }
@@ -101,7 +111,7 @@ struct WrappedView: View {
                     .contentTransition(.numericText())
                 Text("tokens").font(.system(size: Theme.fontSize(10.5))).foregroundStyle(Theme.tTertiary)
             }
-            if d.total_cost > 0 {
+            if d.total_cost > 0 && (d.cost_cny ?? 0) <= 0 {
                 Text("💡 " + funFactText(d))
                     .font(.system(size: Theme.fontSize(9.5)))
                     .foregroundStyle(.white.opacity(0.7))
@@ -133,24 +143,17 @@ struct WrappedView: View {
     }
 
     func moneyChip(_ label: String, usd: Double, cny: Double?, tint: Color) -> some View {
-        let hasUSD = usd > 0 || (cny ?? 0) <= 0
-        let value = hasUSD ? nativeMoney(usd) : nativeMoney(0, cny)
-        let secondary = usd > 0 && (cny ?? 0) > 0 ? "CNY " + nativeMoney(0, cny) : nil
-        return chip(label, value, tint, currency: hasUSD ? "USD" : "CNY", secondary: secondary)
+        let value = usd > 0 ? WrappedStoryData.usd(usd) : "—"
+        let disclosure = usd <= 0 ? L("暂无美元数据") :
+            ((cny ?? 0) > 0 ? L("API 估算小计（部分）") : L("按 API 价格估算"))
+        return chip(label, value, tint, secondary: disclosure)
     }
 
     func chip(_ label: String, _ value: String, _ tint: Color, icon: String? = nil,
-              currency: String? = nil, secondary: String? = nil) -> some View {
+              secondary: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 3) {
-                Text(label).font(.system(size: Theme.fontSize(9), weight: .medium))
-                    .foregroundStyle(tint.opacity(0.9)).lineLimit(1).minimumScaleFactor(0.8)
-                if let currency {
-                    Spacer(minLength: 0)
-                    Text(currency).font(.system(size: Theme.fontSize(7.5), design: .monospaced))
-                        .foregroundStyle(Theme.tTertiary)
-                }
-            }
+            Text(label).font(.system(size: Theme.fontSize(9), weight: .medium))
+                .foregroundStyle(tint.opacity(0.9)).lineLimit(1).minimumScaleFactor(0.8)
             HStack(spacing: 3) {
                 if let icon {
                     Image(systemName: icon).font(.system(size: Theme.fontSize(10), weight: .bold)).foregroundStyle(tint)
@@ -160,7 +163,7 @@ struct WrappedView: View {
             }
             if let secondary {
                 Text(secondary).font(.system(size: Theme.fontSize(9.5), weight: .medium, design: .rounded))
-                    .foregroundStyle(Theme.tSecondary).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(Theme.tSecondary).lineLimit(2).minimumScaleFactor(0.8)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -172,14 +175,14 @@ struct WrappedView: View {
     }
 
     // MARK: - Achievements
-    func achievementsSection(_ d: WrappedData) -> some View {
+    func achievementsSection(_ badges: [WrappedAchievement]) -> some View {
         let limit = 10
-        let hasMore = d.achievements.count > limit
-        let shown = (achievementsExpanded || !hasMore) ? d.achievements : Array(d.achievements.prefix(limit))
+        let hasMore = badges.count > limit
+        let shown = (achievementsExpanded || !hasMore) ? badges : Array(badges.prefix(limit))
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
                 Text(L("成就")).font(.system(size: Theme.fontSize(13), weight: .bold)).foregroundStyle(Theme.tPrimary)
-                Text("\(d.achievements.count)")
+                Text("\(badges.count)")
                     .font(.system(size: Theme.fontSize(9.5), weight: .bold, design: .rounded))
                     .foregroundStyle(Theme.claude)
                     .padding(.horizontal, 5).padding(.vertical, 1)
@@ -205,7 +208,7 @@ struct WrappedView: View {
                       spacing: 7) {
                 let seen = Self.seenSet()
                 ForEach(Array(shown.enumerated()), id: \.element.id) { i, a in
-                    BadgeView(a: a, isNew: !seen.contains(a.title), delay: Double(i) * 0.07)
+                    BadgeView(a: a, totalCost: data.total_cost, isNew: !seen.contains(a.title), delay: Double(i) * 0.07)
                 }
             }
         }
@@ -343,6 +346,7 @@ struct WrappedView: View {
 // 成就徽章:新解锁时金光扫过 + 轻弹入。
 struct BadgeView: View {
     let a: WrappedAchievement
+    let totalCost: Double
     let isNew: Bool
     let delay: Double
     @State private var bounce: CGFloat = 1
@@ -361,8 +365,10 @@ struct BadgeView: View {
                 .shadow(color: Theme.claude.opacity(0.4), radius: 3, y: 1)
             VStack(alignment: .leading, spacing: 1) {
                 // 成就名与描述来自采集器（中文原文），「已见」记录也按原文存，只在这里翻译。
-                Text(L10n.data(a.title)).font(.system(size: Theme.fontSize(11.5), weight: .bold)).foregroundStyle(Theme.tPrimary)
-                Text(a.displayDesc).font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary).lineLimit(1)
+                Text(WrappedAchievement.displayTitle(a.title))
+                    .font(.system(size: Theme.fontSize(11.5), weight: .bold)).foregroundStyle(Theme.tPrimary)
+                Text(WrappedStoryData.costBadges[a.title] == nil ? a.displayDesc : "≈" + WrappedStoryData.usd(totalCost))
+                    .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary).lineLimit(1)
             }
             Spacer(minLength: 0)
         }

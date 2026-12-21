@@ -90,7 +90,7 @@ enum ReceiptStyle {
     /// How the app spells the story's numbers, dates and names.
     static var text: WrappedStoryText {
         WrappedStoryText(tokens: Fmt.human, day: day, month: month, model: L10n.data,
-                         badgeTitle: L10n.data, badgeDetail: { $0.displayDesc })
+                         badgeTitle: WrappedAchievement.displayTitle, badgeDetail: { $0.displayDesc })
     }
 }
 

@@ -446,7 +446,7 @@ struct WrappedStoryData {
     /// A month counts towards tool evolution only if it holds at least this share of the year.
     static let minimumMonthShare = 2.0
     /// Badges about money. They are left out, and not counted, when costs are hidden.
-    static let costBadges: Set<String> = ["破千刀", "破万刀", "十万刀"] // l10n-ignore
+    static let costBadges = ["破千刀": "US$1K", "破万刀": "US$10K", "十万刀": "US$100K"] // l10n-ignore
 
     let year: Int
     let wrapped: WrappedData
@@ -457,6 +457,7 @@ struct WrappedStoryData {
     let models: [WrappedStoryShare]
     /// The model with the largest US dollar bill at API prices. Nil when no model has one.
     let costliestModel: (name: String, cost: Double)?
+    let hasNonUSDCost: Bool
     let includesCopilot: Bool
     let modelTokens: Int
     let splitTokens: Int
@@ -481,6 +482,8 @@ struct WrappedStoryData {
         self.year = year
         self.isClosed = isClosed
         wrapped = payload.wrapped
+        hasNonUSDCost = (payload.wrapped.cost_cny ?? 0) > 0 ||
+            payload.models.contains { $0.tool != "grok_bot" && ($0.cost_cny ?? 0) > 0 }
 
         var byTool: [String: Int] = [:]
         var byModel: [String: (tokens: Int, cost: Double)] = [:]
@@ -531,9 +534,18 @@ struct WrappedStoryData {
             .sorted { $0.value.tokens != $1.value.tokens ? $0.value.tokens > $1.value.tokens : $0.key < $1.key }
             .map { WrappedStoryShare(name: $0.key, tokens: $0.value.tokens,
                                      share: Self.percent($0.value.tokens, of: modelTotal)) }
-        costliestModel = byModel.filter { $0.value.cost > 0 }
-            .max { $0.value.cost != $1.value.cost ? $0.value.cost < $1.value.cost : $0.key > $1.key }
-            .map { ($0.key, $0.value.cost) }
+        // Archived ledger totals can outlive individual model rows. Only name
+        // a winner when both the tokens and the rounded model charges reconcile.
+        let modelCost = byModel.values.reduce(0.0) { $0 + $1.cost }
+        let roundingTolerance = 0.005 * Double(payload.models.count + 1)
+        if !hasNonUSDCost, modelTokens == payload.wrapped.total_tokens, payload.wrapped.total_cost > 0,
+           abs(modelCost - payload.wrapped.total_cost) <= roundingTolerance {
+            costliestModel = byModel.filter { $0.value.cost > 0 }
+                .max { $0.value.cost != $1.value.cost ? $0.value.cost < $1.value.cost : $0.key > $1.key }
+                .map { ($0.key, $0.value.cost) }
+        } else {
+            costliestModel = nil
+        }
 
         outputTokens = output
         splitTokens = input + output + cacheRead + cacheWrite
@@ -792,11 +804,11 @@ struct WrappedStoryData {
     /// `partial` means some usage was charged in another currency with no dollar amount recorded
     /// for it. Those charges are left out, never converted, and the dollar figure is a subtotal.
     var usd: (total: Double, partial: Bool)? {
-        wrapped.total_cost > 0 ? (wrapped.total_cost, (wrapped.cost_cny ?? 0) > 0) : nil
+        wrapped.total_cost > 0 ? (wrapped.total_cost, hasNonUSDCost) : nil
     }
 
     /// Usage was charged, but none of it has a dollar figure. A zero would be false.
-    var costUnavailable: Bool { wrapped.total_cost <= 0 && (wrapped.cost_cny ?? 0) > 0 }
+    var costUnavailable: Bool { wrapped.total_cost <= 0 && hasNonUSDCost }
 
     /// Rankings and comparisons need the whole bill in one currency.
     func comparesCosts(_ options: WrappedStoryOptions) -> Bool {
@@ -817,11 +829,11 @@ struct WrappedStoryData {
     /// Badges that may be shown. With costs hidden the money badges are gone, and so is their
     /// category, so the count gives nothing away.
     func achievements(_ options: WrappedStoryOptions) -> [WrappedAchievement] {
-        options.hideCosts ? wrapped.achievements.filter { !Self.costBadges.contains($0.title) } : wrapped.achievements
+        comparesCosts(options) ? wrapped.achievements : wrapped.achievements.filter { Self.costBadges[$0.title] == nil }
     }
 
     func achievementCategories(_ options: WrappedStoryOptions) -> Int {
-        Self.achievementCategories - (options.hideCosts ? 1 : 0)
+        Self.achievementCategories - (options.hideCosts || hasNonUSDCost ? 1 : 0)
     }
 
     // MARK: - Helpers

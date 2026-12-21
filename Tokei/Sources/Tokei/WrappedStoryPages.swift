@@ -95,9 +95,9 @@ extension WrappedStoryData {
                          L("%@ 是我最忙的月份，占全年的 %@。", name, Self.percentText(month.share)))
         case .dayRatio:
             guard let ratio = dayRatio else { return nil }
-            let times = Self.timesText(ratio.ratio)
-            return value(L("最猛的一天"), times,
-                         L("%@ 那天，我的 token 用量是平日的 %@。", text.day(ratio.date), times))
+            let multiple = Self.timesText(ratio.ratio, inSentence: true)
+            return value(L("最猛的一天"), Self.timesText(ratio.ratio),
+                         L("%@ 那天，我的 token 用量是平日的 %@。", text.day(ratio.date), multiple))
         case .cacheReuse:
             guard splitTokens == wrapped.total_tokens, let share = cacheReuse else { return nil }
             return value(L("缓存复用"), Self.percentText(share),
@@ -424,9 +424,9 @@ extension WrappedStoryData {
                 ? (w.peak_days ?? []).prefix(3).map { WrappedStoryDay(date: $0.date, tokens: $0.tokens) }
                 : Array(days.sorted { ($0.tokens ?? 0, $1.date) > ($1.tokens ?? 0, $0.date) }.prefix(3))
             page.label = L("最猛的一天")
-            if let ratio = dayRatio {
-                page.hero = Self.timesText(ratio.ratio)
-                page.caption = L("%@ 那天，我的 token 用量是平日的 %@。", text.day(ratio.date), page.hero)
+            if let peak = highlight(.dayRatio, options: options, text: text) {
+                page.hero = peak.value
+                page.caption = peak.sentence
             } else {
                 page.hero = text.day(peaks.first?.date ?? "")
                 page.heroSize = 80

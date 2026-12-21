@@ -869,9 +869,10 @@ struct WrappedStoryData {
         return "\(Int(value.rounded()))%"
     }
 
-    /// "17.3×", or "120×" once the decimal stops mattering.
-    static func timesText(_ ratio: Double) -> String {
-        ratio >= 100 ? "\(grouped(Int(ratio.rounded())))×" : String(format: "%.1f×", ratio)
+    /// Keep the compact multiplication sign in headlines. Localize the unit in sentences.
+    static func timesText(_ ratio: Double, inSentence: Bool = false) -> String {
+        let value = ratio >= 100 ? grouped(Int(ratio.rounded())) : String(format: "%.1f", ratio)
+        return inSentence ? L("%@×", value) : value + "×"
     }
 
     /// "+212%" or "−18%".

@@ -972,6 +972,7 @@
 "%@起，%@ 超过了 %@。" = "From %1$@, %2$@ overtook %3$@.";
 "%@ 连续 %@ 个月领跑。" = "%1$@ led for %2$@ months running.";
 "%@ 是我最忙的月份，占全年的 %@。" = "%1$@ was my busiest month, with %2$@ of the year.";
+"%@×" = "%@×";
 "%@ 那天，我的 token 用量是平日的 %@。" = "On %1$@, I used %2$@ my usual daily tokens.";
 "AI 为我生成了 %@ 输出 token。" = "AI generated %@ output tokens for me.";
 "我在 %@ 年用了 %@ token。" = "I used %2$@ tokens in %1$@.";

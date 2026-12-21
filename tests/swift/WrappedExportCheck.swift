@@ -70,6 +70,9 @@ struct WrappedExportCheck {
 
         for language in languages {
             L10n.forcedLanguage = language
+            precondition(WrappedStoryData.timesText(14.5) == "14.5×")
+            precondition(WrappedStoryData.timesText(14.5, inSentence: true)
+                         == (language == .zhHK ? "14.5 倍" : "14.5×"))
             // The amount is written the same way in every language, and never in another currency.
             precondition(ReceiptStyle.money(25.5) == "US$25.50" && ReceiptStyle.money(1234.5) == "US$1,234.50", "\(language)")
             let text = WrappedStoryCheckText.everything(story("private-a"), WrappedStoryOptions(hideProjects: false, hideCosts: false))

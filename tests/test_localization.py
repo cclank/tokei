@@ -294,6 +294,13 @@ plain = "普通标签"
         for key in ("隐私与额度", "项目足迹", "年度最常用工具", "你的 %@ 年度小票已出"):
             self.assertNotEqual(base[key], hk[key])
 
+    def test_hong_kong_uses_written_chinese_including_fallbacks(self):
+        # These vernacular particles belong in a separate Cantonese locale.
+        # Match the effective translations only, never user content or keys.
+        written = {**load_strings("zh-Hant"), **load_strings("zh-Hant-HK")}
+        for key, text in written.items():
+            self.assertNotRegex(text, r"[嘅喺咗啲嗰唔冇佢嚟㗎喇喎咁嘢]|睇收據|仲計緊", key)
+
     def test_every_translation_keeps_the_placeholders_of_the_original(self):
         for language in LANGUAGES:
             for key, value in load_strings(language).items():

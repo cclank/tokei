@@ -142,12 +142,24 @@ struct WrappedExportCheck {
         let feedNames = try FileManager.default.contentsOfDirectory(atPath: feed.path).sorted()
         let slides = story("secret").slides(hiddenOptions)
         precondition(names.count == slides.count && names.allSatisfy { $0.hasSuffix("-9x16.png") })
+        precondition(names.first?.contains("-01-cover-") == true && names.last?.contains("-10-summary-") == true)
         precondition(feedNames.count == slides.count && feedNames.allSatisfy { $0.hasSuffix("-4x5.png") })
         precondition(names.filter { $0.contains("-projects-") }.count == 1 && Set(names).isDisjoint(with: feedNames))
         // A single slip saved twice keeps both files.
         let once = WrappedStoryExport.save(.cover, data: data, options: hiddenOptions, into: folder)!
         let twice = WrappedStoryExport.save(.cover, data: data, options: hiddenOptions, into: folder)!
         precondition(once != twice && FileManager.default.fileExists(atPath: once.path))
+        // A failed batch must leave no partial set or temporary folder.
+        let before = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        do {
+            _ = try WrappedStoryFiles.saveSet(into: folder, year: 2026) { staged in
+                try Data([1]).write(to: staged.appendingPathComponent("unfinished.png"))
+                throw CocoaError(.fileWriteUnknown)
+            }
+            preconditionFailure("Published an incomplete batch")
+        } catch CocoaError.fileWriteUnknown {}
+        let after = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        precondition(before == after)
         // What was saved is what a different private project would also have produced.
         let changed = story("another-client", cost: 4_321)
         for slide in slides {

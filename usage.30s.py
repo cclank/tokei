@@ -2078,7 +2078,8 @@ def _ledger_schema_keys():
     """需要整体迁移的工具账本：(schema 键, 工具)。迁移后的成本可能更低，
     落盘时不能被磁盘上的旧高水位合并回去。"""
     return ([(f"{tool}_schema", tool) for tool in _QODERCLI_DIRS]
-            + [(f"{tool}_unpriced_schema", tool) for tool in _UNPRICED_COST_TOOLS])
+            + [(f"{tool}_unpriced_schema", tool) for tool in _UNPRICED_COST_TOOLS]
+            + [("gemini_antigravity_dedup_schema", "gemini")])
 
 
 def _ledger_record_version(day):
@@ -7054,12 +7055,38 @@ def _parse_proto_fields(data):
 
 # Antigravity 2.36.0 的本机 protobuf 描述符与生成记录一致：
 # 1 = 单次生成记录,其中 19=模型名,
-#     4={2:输入(不含缓存), 3:输出(含思考), 5:缓存读, 9:思考, 10:回复},本机 38/38 条满足 3 = 9 + 10,
+#     4={2:输入(不含缓存), 3:输出(含思考), 5:缓存读, 7:响应 ID, 9:思考, 10:回复},本机 38/38 条满足 3 = 9 + 10,
 #     11=首字延迟、12=首字到结束的流式时长(google.protobuf.Duration{1:秒, 2:纳秒}),
 # 9→4→1 = 生成开始时间(秒)。Google 一改编号这里就会静默解出错数,所以下面做了上界校验。
 # 速度 = (回复 + 思考) token / 完整流式时长，包含流中的思考。首个流式 token 之前的等待单列 TTFT。
 _ANTIGRAVITY_MAX_TOKENS = 100_000_000  # 单次生成的 token 上界,超了就是解析错位
 _ANTIGRAVITY_MIN_TS = 1_577_836_800    # 2020-01-01,更早的时间戳必然是错位
+_ANTIGRAVITY_MAX_RESPONSE_ID_LEN = 128
+_ANTIGRAVITY_LEDGER_SOURCE = "\0antigravity-db"
+_ANTIGRAVITY_LEDGER_SOURCE_ID = hashlib.sha256(_ANTIGRAVITY_LEDGER_SOURCE.encode()).hexdigest()
+_ANTIGRAVITY_DEDUP_LEDGER_SCHEMA = 1
+
+
+def _antigravity_response_id(raw):
+    if not isinstance(raw, bytes) or not raw:
+        return None
+    try:
+        value = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not value or len(value) > _ANTIGRAVITY_MAX_RESPONSE_ID_LEN:
+        return None
+    if not value.isprintable() or value != value.strip():
+        return None
+    return value
+
+
+def _antigravity_event_identity(sid, event):
+    response_id = event.get("response_id")
+    if isinstance(response_id, str) and response_id and len(response_id) <= _ANTIGRAVITY_MAX_RESPONSE_ID_LEN \
+            and response_id.isprintable() and response_id == response_id.strip():
+        return hashlib.sha256(("resp:" + response_id).encode()).hexdigest()[:32]
+    return hashlib.sha256((sid + ":" + str(event["id"])).encode()).hexdigest()[:32]
 
 
 def _proto_duration_seconds(data):
@@ -7073,13 +7100,14 @@ def _proto_duration_seconds(data):
 
 
 def _antigravity_gen_step(record, fallback_ts=None):
-    """解一条生成记录 → (model, input, output, cached, thoughts, ts_sec, timing);解不出返回 None。
+    """解一条生成记录 → (model, input, output, cached, thoughts, ts_sec, timing, response_id);解不出返回 None。
 
     output 只算回复部分（字段 4.3 已含思考，再加 thoughts 会算两遍）；
     timing = (首字延迟秒, 流式秒)，记录里没有就是 None。"""
     model = "unknown"
     inp = out = cached = thoughts = 0
     response = None
+    response_id = None
     ts_sec = None
     ttft = stream = None
     for sfn, swt, sval in _parse_proto_fields(record):
@@ -7096,6 +7124,9 @@ def _antigravity_gen_step(record, fallback_ts=None):
                 pass
         elif sfn == 4 and swt == 2:
             for tfn, twt, tval in _parse_proto_fields(sval):
+                if tfn == 7 and twt == 2:
+                    response_id = _antigravity_response_id(tval)
+                    continue
                 if twt != 0:
                     continue
                 if tfn == 2:
@@ -7125,7 +7156,7 @@ def _antigravity_gen_step(record, fallback_ts=None):
         model = "unknown"
     out = response if response is not None else max(out - thoughts, 0)
     timing = (ttft, stream) if ttft is not None and stream is not None else None
-    return model, inp, out, cached, thoughts, ts_sec, timing
+    return model, inp, out, cached, thoughts, ts_sec, timing, response_id
 
 
 def _decode_packed_varints(data):
@@ -7227,13 +7258,13 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
                 step = None
             if step is None:
                 continue
-            model, inp, out, cached, thoughts, ts_sec, timing = step
+            model, inp, out, cached, thoughts, ts_sec, timing, response_id = step
             iso_ts = datetime.fromtimestamp(ts_sec, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if iso_ts > max_ts:
                 max_ts = iso_ts
             if len(events) >= 100_000:
                 return None
-            events.append({
+            event = {
                 "timing": list(timing) if timing else None,
                 "id": f"{sid}.db:{idx}:{record_index}",
                 "timestamp": iso_ts,
@@ -7244,7 +7275,10 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
                     "cached": cached,
                     "thoughts": thoughts,
                 },
-            })
+            }
+            if response_id is not None:
+                event["response_id"] = response_id
+            events.append(event)
             record_index += 1
 
     if not events:
@@ -7252,6 +7286,7 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
     return {
         "sid": sid,
         "db_identity_checked": True,
+        "response_id_checked": True,
         "updated": max_ts,
         "rank": 3,
         "events": events,
@@ -7495,6 +7530,76 @@ def _gemini_cached_days(entry, path, zone, price_for, cache):
     return summary["days"]
 
 
+def _antigravity_retained_days(events, price_for):
+    days = {}
+    for row in (events or {}).values():
+        if not isinstance(row, list) or len(row) != 6:
+            continue
+        stamp, model, inp, out, cached, thoughts = row
+        if (type(stamp) is not int or not isinstance(model, str)
+                or not model.isprintable() or len(model) > 120
+                or any(type(n) is not int or not 0 <= n <= _ANTIGRAVITY_MAX_TOKENS
+                       for n in (inp, out, cached, thoughts)) or cached > inp):
+            continue
+        try:
+            dt = datetime.fromtimestamp(stamp, timezone.utc).astimezone()
+        except (OSError, OverflowError, ValueError):
+            continue
+        cost = _gemini_event_cost(price_for(model), inp, out, cached, thoughts)
+        day_key = dt.date().isoformat()
+        day = days.setdefault(
+            day_key, {"in": 0, "out": 0, "cached": 0, "thoughts": 0,
+                      "cost": 0.0, "models": {}, "hours": [0] * 24,
+                      "_ledger_version": _GEMINI_PARSE_VERSION,
+                      "_role_pricing_version": _ANTIGRAVITY_ROLE_PRICING_VERSION})
+        day["in"] += inp; day["out"] += out; day["cached"] += cached
+        day["thoughts"] += thoughts; day["cost"] += cost
+        day["hours"][dt.hour] += inp + out + thoughts
+        model_usage = day["models"].setdefault(
+            model, {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0})
+        model_usage["in"] += inp; model_usage["out"] += out
+        model_usage["cached"] += cached; model_usage["thoughts"] += thoughts
+        model_usage["cost"] += cost
+    return days
+
+
+def _antigravity_strip_legacy_ledger_sources(prefixes):
+    if not prefixes:
+        return
+    ledger = _load_ledger()
+    stored = ledger.get("tools", {}).get("gemini", {})
+    changed_days = set()
+    for dk in list(stored):
+        day = stored.get(dk)
+        sources = day.get("_sources") if isinstance(day, dict) else None
+        if not isinstance(sources, dict):
+            continue
+        if not any(key != _ANTIGRAVITY_LEDGER_SOURCE_ID and key[:32] in prefixes for key in sources):
+            continue
+        kept_sources = {key: value for key, value in sources.items()
+                        if key == _ANTIGRAVITY_LEDGER_SOURCE_ID or key[:32] not in prefixes}
+        legacy = kept_sources.get("legacy")
+        if (isinstance(legacy, dict) and not legacy.get("perf")
+                and all(not legacy.get(field) for field in ("in", "out", "cached", "thoughts"))
+                and abs(legacy.get("cost", 0.0)) < 1e-9):
+            kept_sources.pop("legacy", None)
+        if not kept_sources:
+            stored.pop(dk, None)
+        else:
+            rebuilt = {}
+            for snapshot in kept_sources.values():
+                rebuilt = _ledger_values(rebuilt, snapshot)
+            rebuilt["_sources"] = kept_sources
+            stored[dk] = rebuilt
+        changed_days.add(dk)
+    if changed_days:
+        ledger["gemini_antigravity_dedup_schema"] = max(
+            int(ledger.get("gemini_antigravity_dedup_schema", 0) or 0),
+            _ANTIGRAVITY_DEDUP_LEDGER_SCHEMA,
+        )
+        _ledger_mark_dirty(changed_days)
+
+
 def scan_gemini(bounds, cache):
     _observe_usage_zone()
     _reprice_antigravity_ledger(cache.get("_pricing_changed_models") or ())
@@ -7518,7 +7623,9 @@ def scan_gemini(bounds, cache):
         # Released caches already store the full stream. Refresh only the local
         # preview that subtracted thinking from its cached per-request durations.
         if (entry and entry.get("sig") == signature and entry.get("v") in (_GEMINI_PARSE_VERSION, _GEMINI_PACKED_VERSION)
-                and (not is_db or (entry.get("db_identity_checked") and entry.get("reply_timing_v") != 1))):
+                and (not is_db or (entry.get("db_identity_checked")
+                                   and entry.get("response_id_checked")
+                                   and entry.get("reply_timing_v") != 1))):
             continue
         parsed = _load_gemini_usage_file(path)
         if parsed is None:
@@ -7529,7 +7636,8 @@ def scan_gemini(bounds, cache):
         fc[path] = parsed
         cache["_dirty"] = True
 
-    _remember_antigravity_quota_usage(fc, scan_cache=cache)
+    ag_meta = {}
+    ag_retained_events = _remember_antigravity_quota_usage(fc, scan_cache=cache, out_meta=ag_meta)
     for path in stale:
         fc.pop(path, None)
         cache["_dirty"] = True
@@ -7551,13 +7659,106 @@ def scan_gemini(bounds, cache):
 
     source_days = {}
     live_sessions = {}
+    ag_live_events = {}
+    ag_event_owners = {}
+    ag_source_prefixes = set(ag_meta.get("legacy_sources") or ())
     price_for = lru_cache(maxsize=None)(gemini_price)
     zone = [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone]
-    for sid, (_, path, entry) in sessions.items():
+    for sid, (_, path, entry) in sorted(sessions.items()):
+        if entry.get("rank") == 3:
+            ag_source_prefixes.add(hashlib.sha256(str(sid).encode()).hexdigest()[:32])
+            owner = owners.get(sid) if profiles else None
+            seen_days = set()
+            for event in entry.get("events") or []:
+                if not isinstance(event, dict) or not event.get("id"):
+                    continue
+                ek = _antigravity_event_identity(sid, event)
+                if profiles:
+                    ag_event_owners[ek] = owner if ag_event_owners.get(ek, owner) == owner else None
+                existing = ag_live_events.get(ek)
+                if existing is None or (not existing.get("timing") and event.get("timing")):
+                    ag_live_events[ek] = event
+                dt = parse_ts(event.get("timestamp", ""))
+                if dt is not None:
+                    seen_days.add(dt.astimezone().date().isoformat())
+            for day_key in seen_days:
+                live_sessions.setdefault(day_key, set()).add(sid)
+            continue
         days = _gemini_cached_days(entry, path, zone, price_for, cache)
         source_days[sid] = days
         for day_key in days:
             live_sessions.setdefault(day_key, set()).add(sid)
+
+    if ag_source_prefixes:
+        _antigravity_strip_legacy_ledger_sources(ag_source_prefixes)
+
+    # Deduplicated Antigravity DB days come from antigravity_quota_usage.json so forked
+    # conversations never double count shared history even after parent DBs are pruned.
+    ag_days = None
+    stamp = ag_meta.get("stamp")
+    cached_summary = cache.get("_antigravity_day_summary")
+    summary_valid = (
+        isinstance(cached_summary, dict)
+        and stamp is not None
+        and cached_summary.get("stamp") == stamp
+        and cached_summary.get("zone") == zone
+        and cached_summary.get("version") == _ANTIGRAVITY_ROLE_PRICING_VERSION
+        and isinstance(cached_summary.get("days"), dict)
+        and isinstance(cached_summary.get("prices"), dict)
+        and all(price_for(model) == price for model, price in cached_summary["prices"].items())
+    )
+    if summary_valid:
+        ag_days = {dk: dict(day) for dk, day in cached_summary["days"].items()}
+    elif ag_meta.get("failed"):
+        ag_days = _gemini_session_days(ag_live_events.values(), price_for) if ag_live_events else {}
+    else:
+        if ag_meta.get("skipped_warm") and not ag_retained_events:
+            reload_meta = {}
+            ag_retained_events = _remember_antigravity_quota_usage(fc, out_meta=reload_meta)
+            stamp = reload_meta.get("stamp") or stamp
+        ag_days = _antigravity_retained_days(ag_retained_events, price_for)
+        if stamp is not None and (not ag_meta.get("skipped_warm") or ag_retained_events):
+            prices = {model: price_for(model) for day in ag_days.values() for model in day["models"]}
+            cache["_antigravity_day_summary"] = {
+                "stamp": stamp,
+                "zone": zone,
+                "version": _ANTIGRAVITY_ROLE_PRICING_VERSION,
+                "prices": prices,
+                "days": ag_days,
+            }
+            cache["_dirty"] = True
+        ag_days = {dk: dict(day) for dk, day in ag_days.items()}
+
+    ag_live_perf = {}
+    for event in ag_live_events.values():
+        timing = event.get("timing")
+        if not timing:
+            continue
+        dt = parse_ts(event.get("timestamp", ""))
+        if dt is None:
+            continue
+        tokens = event.get("tokens") or {}
+        out = int(tokens.get("output", 0) or 0)
+        thoughts = int(tokens.get("thoughts", 0) or 0)
+        _perf_add(ag_live_perf.setdefault(dt.astimezone().date().isoformat(), {}),
+                  event.get("model") or "unknown", out + thoughts, timing[1], timing[0])
+
+    stored_gemini = _load_ledger().get("tools", {}).get("gemini", {})
+    for dk in set(ag_days) | set(ag_live_perf):
+        day = ag_days.get(dk)
+        if day is None:
+            continue
+        perf = ag_live_perf.get(dk)
+        if perf:
+            day["perf"] = perf
+        else:
+            existing_day = stored_gemini.get(dk)
+            existing_ag = (existing_day.get("_sources") or {}).get(_ANTIGRAVITY_LEDGER_SOURCE_ID) \
+                if isinstance(existing_day, dict) else None
+            if isinstance(existing_ag, dict) and existing_ag.get("perf"):
+                day["perf"] = existing_ag["perf"]
+    if ag_days:
+        source_days[_ANTIGRAVITY_LEDGER_SOURCE] = ag_days
 
     B = {k: {"in": 0, "out": 0, "cached": 0, "thoughts": 0, "cost": 0.0,
              "models": {}, "sessions": set()}
@@ -7596,12 +7797,26 @@ def scan_gemini(bounds, cache):
     if profiles:
         by_profile = {label: dict.fromkeys(RANGE_KEYS, 0) for label in profiles}
         for sid, days_by_session in source_days.items():
+            if sid == _ANTIGRAVITY_LEDGER_SOURCE:
+                continue
             owner = owners[sid]
             if owner is not None:
                 for dk, day in days_by_session.items():
                     amount = _gemini_token_total(day)
                     for key in classify_date(date.fromisoformat(dk), bounds):
                         by_profile[owner][key] += amount
+        for ek, event in ag_live_events.items():
+            owner = ag_event_owners.get(ek)
+            if owner is None:
+                continue
+            dt = parse_ts(event.get("timestamp", ""))
+            if dt is None:
+                continue
+            tokens = event.get("tokens") or {}
+            amount = int(tokens.get("input", 0) or 0) + int(tokens.get("output", 0) or 0) \
+                + int(tokens.get("thoughts", 0) or 0)
+            for key in classify_date(dt.astimezone().date(), bounds):
+                by_profile[owner][key] += amount
         unassigned = {key: max(0, _gemini_token_total(B[key]) - sum(row[key] for row in by_profile.values()))
                       for key in RANGE_KEYS}
         result["profiles"] = [{"label": label, "tokens": amounts} for label, amounts in sorted(by_profile.items())]
@@ -23255,6 +23470,7 @@ _QUOTA_SELF_DEVICE = "本机"
 _QUOTA_ANCHOR_FILE = os.path.join(HOME, ".tokei", "quota_cycles.json")
 _QUOTA_HISTORY_FILE = os.path.join(HOME, ".tokei", "quota_history.json")
 _ANTIGRAVITY_QUOTA_USAGE_FILE = os.path.join(HOME, ".tokei", "antigravity_quota_usage.json")
+_ANTIGRAVITY_QUOTA_USAGE_VERSION = 2
 _ANTIGRAVITY_QUOTA_USAGE_LOCK = threading.Lock()
 # resets_in_seconds 是整秒截断的,同一个锚点读出来会有几秒抖动。
 _QUOTA_ANCHOR_JITTER = 120
@@ -23315,14 +23531,16 @@ def _antigravity_retention_stamp(path, sources):
     return f"{sources}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
-def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
+def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None, out_meta=None):
     """Retain metadata-only DB events separately from the combined Gemini ledger.
 
-    JSON/JSONL Gemini CLI sessions never enter this store. Stable session/event
-    identities deduplicate copied DBs; absent sessions are retained after cleanup.
-    Token components, rather than cached prices, allow later pricing corrections.
+    JSON/JSONL Gemini CLI sessions never enter this store. Provider response IDs
+    deduplicate forked/copied DBs across sessions (falling back to session/event
+    index when absent); absent sessions are retained after cleanup. Token
+    components, rather than cached prices, allow later pricing corrections.
     """
     now = int(datetime.now().timestamp()) if now is None else now
+    cutoff = now - (_QUOTA_CYCLE_HISTORY + 1) * 7 * 86400
     selected = {}
     for path, entry in (file_cache or {}).items():
         if (not str(path).endswith(".db") or not isinstance(entry, dict)
@@ -23333,8 +23551,10 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
         if sid not in selected or rank > selected[sid][0]:
             selected[sid] = (rank, entry)
     path = _ANTIGRAVITY_QUOTA_USAGE_FILE
-    state = {"version": 1, "events": {}, "sources": {}}
+    state = {"version": _ANTIGRAVITY_QUOTA_USAGE_VERSION, "events": {}, "sources": {}}
     if not selected and (scan_cache is not None or not os.path.isfile(path)):
+        if out_meta is not None:
+            out_meta["stamp"] = None
         return {}
     # Normal collection only retains events. A cycle-detail request needs the rows themselves.
     sources = None
@@ -23351,23 +23571,35 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                 if sources:
                     stamp = _antigravity_retention_stamp(path, sources)
                     if stamp and scan_cache.get("_antigravity_retention_stamp") == stamp:
+                        if out_meta is not None:
+                            out_meta["stamp"] = stamp
+                            out_meta["skipped_warm"] = True
                         return {}
+                legacy_v1 = None
                 try:
                     with open(path, encoding="utf-8") as handle:
                         loaded = json.load(handle)
-                    if (isinstance(loaded, dict) and loaded.get("version") == 1
-                            and isinstance(loaded.get("events"), dict)
+                    if (isinstance(loaded, dict) and isinstance(loaded.get("events"), dict)
                             and isinstance(loaded.get("sources"), dict)):
-                        state = loaded
+                        if loaded.get("version") == _ANTIGRAVITY_QUOTA_USAGE_VERSION:
+                            state = loaded
+                        elif loaded.get("version") == 1:
+                            legacy_v1 = loaded
                 except (OSError, ValueError):
                     pass
-                changed = False
-                for sid, (rank, entry) in selected.items():
+                changed = legacy_v1 is not None
+                if legacy_v1 is not None:
+                    legacy_sources = sorted(
+                        str(k) for k in legacy_v1["sources"] if isinstance(k, str) and k
+                    )
+                    if legacy_sources:
+                        state["legacy_sources"] = legacy_sources
+                for sid, (rank, entry) in sorted(selected.items()):
                     source = hashlib.sha256(sid.encode()).hexdigest()[:32]
                     signature = str(entry.get("sig") or "")
                     previous = state["sources"].get(source)
                     previous_signature = previous.get("sig") if isinstance(previous, dict) else previous
-                    if signature and previous_signature == signature:
+                    if legacy_v1 is None and signature and previous_signature == signature:
                         continue
                     previous_rank = (str(previous.get("updated") or ""), int(previous.get("mtime", 0))) \
                         if isinstance(previous, dict) else None
@@ -23389,7 +23621,7 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                         stamp = int(dt.timestamp())
                         if not _ANTIGRAVITY_MIN_TS <= stamp <= now + 300:
                             continue
-                        identity = hashlib.sha256((sid + ":" + str(event["id"])).encode()).hexdigest()[:32]
+                        identity = _antigravity_event_identity(sid, event)
                         row = [stamp, model, *values]
                         if (identity not in state["events"] or newer) and state["events"].get(identity) != row:
                             state["events"][identity] = row
@@ -23397,8 +23629,28 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                     if signature and newer:
                         state["sources"][source] = {"sig": signature, "updated": rank[0], "mtime": rank[1]}
                         changed = True
+                if legacy_v1 is not None:
+                    # Preserve genuinely unique events from already-deleted v1 DBs while collapsing
+                    # duplicated copies of forked conversations by exact (stamp, model, tokens).
+                    covered = {tuple(row) for row in state["events"].values()
+                               if isinstance(row, list) and len(row) == 6}
+                    for row in legacy_v1["events"].values():
+                        if (not isinstance(row, list) or len(row) != 6
+                                or type(row[0]) is not int or not _ANTIGRAVITY_MIN_TS <= row[0] <= now + 300
+                                or row[0] < cutoff
+                                or not isinstance(row[1], str) or not row[1].isprintable() or len(row[1]) > 120
+                                or any(type(n) is not int or not 0 <= n <= _ANTIGRAVITY_MAX_TOKENS for n in row[2:])
+                                or row[4] > row[2]):
+                            continue
+                        fingerprint = tuple(row)
+                        if fingerprint in covered:
+                            continue
+                        covered.add(fingerprint)
+                        legacy_id = hashlib.sha256(
+                            ("legacy:" + json.dumps(row, separators=(",", ":"))).encode()
+                        ).hexdigest()[:32]
+                        state["events"][legacy_id] = row
                 if changed:
-                    cutoff = now - (_QUOTA_CYCLE_HISTORY + 1) * 7 * 86400
                     state["events"] = {key: row for key, row in state["events"].items()
                                        if isinstance(row, list) and len(row) == 6
                                        and isinstance(row[0], int) and row[0] >= cutoff}
@@ -23410,17 +23662,22 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None):
                     finally:
                         if os.path.exists(temporary):
                             os.unlink(temporary)
-                if sources:
-                    stamp = _antigravity_retention_stamp(path, sources)
-                    if stamp and stamp != scan_cache.get("_antigravity_retention_stamp"):
-                        scan_cache["_antigravity_retention_stamp"] = stamp
-                        scan_cache["_dirty"] = True
+                stamp = _antigravity_retention_stamp(path, sources) if sources else None
+                if sources and stamp and stamp != scan_cache.get("_antigravity_retention_stamp"):
+                    scan_cache["_antigravity_retention_stamp"] = stamp
+                    scan_cache["_dirty"] = True
+                if out_meta is not None:
+                    out_meta["stamp"] = stamp
+                    if state.get("legacy_sources"):
+                        out_meta["legacy_sources"] = list(state["legacy_sources"])
             finally:
                 try:
                     _unlock_file(fd)
                 finally:
                     os.close(fd)
     except OSError:
+        if out_meta is not None:
+            out_meta["failed"] = True
         pass
     return state["events"]
 

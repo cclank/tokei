@@ -79,6 +79,9 @@ struct WrappedExportCheck {
 
         for language in languages {
             L10n.forcedLanguage = language
+            // Exercise the blue annotation on a fresh system without optional language fonts.
+            precondition(!render(.cover, story("private-a"), WrappedStoryOptions(), exportedPNG: true).isEmpty,
+                         "Empty receipt cover for \(language)")
             precondition(WrappedStoryData.timesText(14.5) == "14.5×")
             precondition(WrappedStoryData.timesText(14.5, inSentence: true)
                          == (language == .zhHK ? "14.5 倍" : "14.5×"))

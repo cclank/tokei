@@ -9,6 +9,12 @@ SOURCE = ROOT / "Tokei" / "Sources" / "Tokei"
 
 
 class WrappedStoryTests(unittest.TestCase):
+    def test_receipt_does_not_request_optional_fonts(self):
+        # Named optional fonts can require a modal download on a clean Mac.
+        source = (SOURCE / "WrappedReceiptView.swift").read_text()
+        self.assertNotIn("NSFont(name:", source)
+        self.assertNotIn(".custom(", source)
+
     @unittest.skipUnless(sys.platform == "darwin", "Native SwiftUI images require macOS")
     def test_native_exports_and_private_pasteboard(self):
         with tempfile.TemporaryDirectory() as tmp:

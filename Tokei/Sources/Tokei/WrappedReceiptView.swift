@@ -1,5 +1,4 @@
 import SwiftUI
-import AppKit
 
 /// Look of the year-end receipt. The slip is always light paper with black ink, whatever the
 /// app's appearance, so that the picture a user saves is the picture they saw.
@@ -27,23 +26,10 @@ enum ReceiptStyle {
         .system(size: size, weight: weight, design: .monospaced)
     }
 
-    /// A handwriting face that ships with macOS for the current language. Some are optional
-    /// downloads, so the first one installed wins and a rounded italic stands in when none is.
+    /// Looking up an optional typeface by name can block on the system's
+    /// font download dialog during both preview and offscreen export.
     static func pen(_ size: CGFloat) -> Font {
-        let candidates: [(name: String, scale: CGFloat)]
-        switch AppLanguage.current {
-        case .zh: candidates = [("HannotateSC-W7", 0.82), ("HannotateSC-W5", 0.82), ("HanziPenSC-W5", 0.82), ("STKaitiSC-Bold", 0.86)]
-        case .zhHant, .zhHK: candidates = [("HannotateTC-W7", 0.82), ("HannotateTC-W5", 0.82),
-                                           ("HanziPenTC-W5", 0.82), ("STKaitiTC-Bold", 0.86)]
-        case .ja: candidates = [("Klee-Demibold", 0.8), ("Klee-Medium", 0.8), ("HannotateSC-W5", 0.82)]
-        case .ko: candidates = [("NanumPen", 1.15)]
-        default: candidates = []
-        }
-        let latin: [(name: String, scale: CGFloat)] = [("BradleyHandITCTT-Bold", 0.9), ("Noteworthy-Bold", 0.8), ("MarkerFelt-Thin", 0.85)]
-        for candidate in candidates + latin where NSFont(name: candidate.name, size: size) != nil {
-            return .custom(candidate.name, fixedSize: size * candidate.scale)
-        }
-        return .system(size: size * 0.8, weight: .semibold, design: .rounded).italic()
+        .system(size: size * 0.8, weight: .semibold, design: .rounded).italic()
     }
 
     /// Every amount in Wrapped is in US dollars with an explicit prefix, whatever the app's

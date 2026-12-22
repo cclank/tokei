@@ -6,6 +6,8 @@ struct QuotaCapture {
     var claudeWeekRemaining: Double?
     var claudeFableWeekRemaining: Double?
     var codexWeekRemaining: Double?
+    var codexReadingAt: Int?
+    var codexWeekResetAt: Int?
     var claudeModelTotals: [String: Int]
     var codexModelTotals: [String: Int]
     var antigravityRemaining: [String: Double]
@@ -15,6 +17,8 @@ struct QuotaCapture {
         claudeWeekRemaining: Double? = nil,
         claudeFableWeekRemaining: Double? = nil,
         codexWeekRemaining: Double? = nil,
+        codexReadingAt: Int? = nil,
+        codexWeekResetAt: Int? = nil,
         claudeModelTotals: [String: Int] = [:],
         codexModelTotals: [String: Int] = [:],
         antigravityRemaining: [String: Double] = [:]
@@ -23,6 +27,8 @@ struct QuotaCapture {
         self.claudeWeekRemaining = claudeWeekRemaining
         self.claudeFableWeekRemaining = claudeFableWeekRemaining
         self.codexWeekRemaining = codexWeekRemaining
+        self.codexReadingAt = codexReadingAt
+        self.codexWeekResetAt = codexWeekResetAt
         self.claudeModelTotals = claudeModelTotals
         self.codexModelTotals = codexModelTotals
         self.antigravityRemaining = antigravityRemaining
@@ -123,6 +129,8 @@ final class QuotaHistoryStore: ObservableObject {
             claudeWeekRemaining: normalized(capture.claudeWeekRemaining),
             claudeFableWeekRemaining: normalized(capture.claudeFableWeekRemaining),
             codexWeekRemaining: normalized(capture.codexWeekRemaining),
+            codexReadingAt: capture.codexReadingAt,
+            codexWeekResetAt: capture.codexWeekResetAt,
             claudeActivity: claudeActivity,
             codexActivity: codexActivity,
             antigravityRemaining: normalizedWindows(capture.antigravityRemaining)
@@ -278,8 +286,11 @@ final class QuotaHistoryStore: ObservableObject {
             incoming.claudeWeekRemaining ?? existing.claudeWeekRemaining
         merged.claudeFableWeekRemaining =
             incoming.claudeFableWeekRemaining ?? existing.claudeFableWeekRemaining
-        merged.codexWeekRemaining =
-            incoming.codexWeekRemaining ?? existing.codexWeekRemaining
+        if let remaining = incoming.codexWeekRemaining {
+            merged.codexWeekRemaining = remaining
+            merged.codexReadingAt = incoming.codexReadingAt
+            merged.codexWeekResetAt = incoming.codexWeekResetAt
+        }
         if let windows = incoming.antigravityRemaining {
             merged.antigravityRemaining = (existing.antigravityRemaining ?? [:])
                 .merging(windows) { _, latest in latest }

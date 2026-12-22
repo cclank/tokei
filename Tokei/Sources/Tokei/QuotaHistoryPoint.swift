@@ -11,6 +11,8 @@ struct QuotaHistoryPoint: Codable, Equatable, Identifiable {
     var claudeWeekRemaining: Double?
     var claudeFableWeekRemaining: Double?
     var codexWeekRemaining: Double?
+    var codexReadingAt: Int?
+    var codexWeekResetAt: Int?
     var claudeActivity: [QuotaModelActivity] = []
     var codexActivity: [QuotaModelActivity] = []
     /// Provider window IDs stay stable across display-language changes.

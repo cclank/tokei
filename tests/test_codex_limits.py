@@ -581,6 +581,74 @@ class CodexScanFreshnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.scan(tmp, (live, "promax", self.RESET - 7200))["plan"], "pro")
 
+    def test_week_replay_needs_fresh_evidence_and_preserves_new_deadlines(self):
+        at = self.RESET - 600
+        def stamp(seconds):
+            return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+        def limits(used, reset):
+            return {"plan_type": "pro", "primary": {"window_minutes": 10080,
+                    "resets_at": reset, "used_percent": used}}
+        for used, offset, expected in [(100, -86400, 0), (0, 90, 0), (1, 90, 1), (2, 0, 2)]:
+            reset = self.RESET + 86400
+            source = limits(used, reset + offset)
+            entry = {"limits": source, "limits_ts": stamp(at), "week_since": stamp(at - 500),
+                     "plan": "pro"}
+            live = (limits(0 if offset else 25, reset), "pro", at - 20)
+            chosen, observed = USAGE._codex_resolve_week(entry, [], live, at)
+            self.assertEqual(chosen["primary"]["used_percent"], expected)
+            self.assertEqual(observed, at if expected == used else at - 20)
+            self.assertEqual(source["primary"]["used_percent"], used)
+            self.assertEqual(USAGE._codex_resolve_week(entry, [], (*live[:2], at - 400), at), (source, at))
+
+    def test_two_resumed_sessions_preserve_a_third_refill_and_new_five_hour_window(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+            def write(name, minute, used, reset):
+                limits = {"limit_id": "codex", "plan_type": "pro",
+                          "primary": {"window_minutes": 300, "used_percent": 0 if minute == 8 else 99,
+                                      "resets_at": self.RESET + minute * 60},
+                          "secondary": {"window_minutes": 10080, "used_percent": used, "resets_at": reset}}
+                with Path(tmp, "rollout-" + name + ".jsonl").open("a") as out:
+                    out.write(self.token_count(1, minute, (10, 0, 1, 0), (10, 0, 1, 0), limits) + "\n")
+            write("a", 1, 100, self.RESET)
+            write("b", 2, 100, self.RESET)
+            write("fresh", 6, 0, self.RESET + 86400)
+            write("a", 7, 100, self.RESET)
+            write("b", 8, 100, self.RESET)
+            result = USAGE.scan_codex(self.bounds(), {}, local_only=True)
+            slots = USAGE._codex_quota_values(result["limits"], now_epoch=0)
+            self.assertEqual((slots["pw"], slots["rw"]), (0, self.RESET + 86400))
+            self.assertEqual((slots["p5"], slots["r5"]), (0, self.RESET + 480))
+            write("b", 14, 100, self.RESET)
+            older = USAGE.scan_codex(self.bounds(), {}, local_only=True)
+            self.assertEqual(older["limits"]["secondary"]["used_percent"], 100)
+
+    def test_resumed_session_cannot_replay_an_older_week_or_a_stale_percentage(self):
+        def row(minute, used, reset):
+            return self.token_count(1, minute, (100, 80, 10, 4), (100, 80, 10, 4),
+                                    {"limit_id": "codex", "plan_type": "pro",
+                                     "primary": {"window_minutes": 10080, "used_percent": used,
+                                                 "resets_at": reset}})
+        reset = self.RESET + 86400
+        for old, current, old_reset, expected in [
+                (100, 0, self.RESET, 0), (76, 78, reset, 78),
+                (0, 2, reset + 86400, 0), (0, 2, reset, 0), (80, 78, reset, 80)]:
+            with self.subTest(old=old, current=current, reset=old_reset), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+                cache = {"v": USAGE._SCAN_CACHE_VERSION}
+                resumed = Path(tmp, "rollout-resumed.jsonl")
+                resumed.write_text(row(1, old, old_reset) + "\n")
+                Path(tmp, "rollout-active.jsonl").write_text(row(6, current, reset) + "\n")
+                first = USAGE.scan_codex(self.bounds(), cache, local_only=True)
+                with resumed.open("a") as handle:
+                    handle.write(row(7, old, old_reset) + "\n")
+                result = USAGE.scan_codex(self.bounds(), cache, local_only=True)
+                self.assertEqual(result["limits"]["primary"]["used_percent"], expected)
+                if expected == current:
+                    self.assertEqual(result["limits_updated"], first["limits_updated"])
+
     def test_scan_reports_reading_time_and_usage_since_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = self.scan(tmp)

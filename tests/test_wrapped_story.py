@@ -16,7 +16,8 @@ class WrappedStoryTests(unittest.TestCase):
             sources = [SOURCE / f"{name}.swift" for name in (
                 "Model", "L10n", "PanelTypography", "Design", "WrappedData", "WrappedView",
                 "WrappedStory", "WrappedStoryPages", "WrappedReceiptView", "WrappedStoryView")]
-            subprocess.run(["swiftc", "-parse-as-library", *map(str, sources),
+            # Optimize the per-channel pixel comparisons. Swift -O keeps preconditions enabled.
+            subprocess.run(["swiftc", "-O", "-parse-as-library", *map(str, sources),
                             str(ROOT / "tests/swift/WrappedExportCheck.swift"), "-o", str(binary)],
                            check=True, timeout=240)
             # This checks hundreds of full-resolution renders across languages,

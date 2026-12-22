@@ -53,19 +53,24 @@ struct WrappedExportCheck {
     }
 
     static func render(_ slide: WrappedStorySlide, _ data: WrappedStoryData, _ options: WrappedStoryOptions,
-                       selection: WrappedSummarySelection? = nil) -> Data {
+                       selection: WrappedSummarySelection? = nil, exportedPNG: Bool = false) -> Data {
         // This command-line test has no AppKit event loop to release temporary
         // full-resolution images between comparisons.
         autoreleasepool {
             MainActor.assumeIsolated {
                 let image = WrappedStoryExport.image(slide, data: data, options: options, selection: selection)!
-                return pixels(WrappedStoryExport.png(image)!, options.format)
+                // Compare the full-size bitmap that feeds the PNG encoder for the
+                // privacy matrix. Exercise the actual PNG for disk and pasteboard checks.
+                let bytes = exportedPNG ? WrappedStoryExport.png(image) : image.tiffRepresentation
+                return pixels(bytes!, options.format)
             }
         }
     }
 
     @MainActor static func main() throws {
         _ = NSApplication.shared
+        precondition(sameImage(Data([0, 255]), Data([2, 253])))
+        precondition(!sameImage(Data([0, 255]), Data([0, 252])))
         let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let clipboard = NSPasteboard.withUniqueName()
         defer { clipboard.releaseGlobally() }
@@ -122,7 +127,7 @@ struct WrappedExportCheck {
                         guard let copied = clipboard.data(forType: .png) else {
                             fatalError("Missing pasteboard PNG. Types: \(String(describing: clipboard.types))")
                         }
-                        precondition(sameImage(pixels(copied, format), render(.projects, first, options)),
+                        precondition(sameImage(pixels(copied, format), render(.projects, first, options, exportedPNG: true)),
                                      "Pasted pixels differ for \(language) \(format)")
                     }
                 }
@@ -174,7 +179,8 @@ struct WrappedExportCheck {
             try autoreleasepool {
                 let file = WrappedStoryExport.fileName(slide, data: changed, options: hiddenOptions)
                 let saved = try Data(contentsOf: again.appendingPathComponent(file))
-                precondition(sameImage(pixels(saved), render(slide, changed, hiddenOptions)), "Private data affected \(file)")
+                precondition(sameImage(pixels(saved), render(slide, changed, hiddenOptions, exportedPNG: true)),
+                             "Private data affected \(file)")
             }
         }
         print("Wrapped image, caption and private pasteboard checks passed")

@@ -15,10 +15,12 @@ import { hideQuickPanel, isQuickSurface, openMainWindow } from "./lib/surface";
 import { Icon } from "./ui/Icon";
 import { Card, CardHeadTrailing } from "./ui/kit";
 import { fill, fs, rgba, T, Theme } from "./ui/theme";
+// The seasonal entry occupies space above the cards. Include it on the
+// first paint so an asynchronous chunk cannot push the entire grid down.
+import YearEntry from "./pages/dashboard/year/Entry";
 import { season } from "./pages/dashboard/year/navigation";
 
 const DashboardPage = lazy(() => import("./pages/Dashboard"));
-const YearEntry = lazy(() => import("./pages/dashboard/year/Entry"));
 const YearWrapped = lazy(() => import("./pages/dashboard/year/YearWrapped"));
 const ProjectsPage = lazy(() => import("./pages/Projects"));
 const QuotaHistoryPage = lazy(() => import("./pages/QuotaHistory"));
@@ -359,8 +361,7 @@ function Panel({ ready }: { ready: boolean }) {
       {isQuickSurface ? <QuickHeader range={range} /> : <Header mode={mode} setMode={setMode} />}
       <main className="panel-scroll" ref={scroll}>
         <div className="panel-content">
-          {!isQuickSurface && mode === "cards" && ready && season().featured &&
-            <Suspense fallback={null}><YearEntry home open={openYear} /></Suspense>}
+          {!isQuickSurface && mode === "cards" && season().featured && <YearEntry home open={openYear} />}
           <Activity mode={isQuickSurface || mode === "cards" ? "visible" : "hidden"}>{home}</Activity>
           <Suspense fallback={<Loading />}>{content}</Suspense>
         </div>

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { testRuntime } from "./runtime.mjs";
 
@@ -22,4 +23,13 @@ test("custom summary swaps duplicates, keeps manual omissions and resets badges"
   assert.deepEqual(changeSummary(swap, 1, "").stats, ["streak", "topTool"]);
   assert.equal(changeSummary(swap, "badge", "").badge, "");
   assert.equal(initial.stats[0], "topTool");
+});
+
+test("the home banner cannot arrive after the cards while the receipt viewer stays lazy", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /import YearEntry from "\.\/pages\/dashboard\/year\/Entry"/);
+  const banner = app.slice(app.indexOf("{!isQuickSurface && mode === \"cards\""), app.indexOf("<Activity mode="));
+  assert.match(banner, /<YearEntry home/);
+  assert.doesNotMatch(banner, /ready|Suspense/);
+  assert.match(app, /const YearWrapped = lazy\(/);
 });

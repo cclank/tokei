@@ -1,0 +1,2 @@
+# Vite imports these tables verbatim. Keep desktop startup assets identical on Windows.
+Tokei/Localization/*.lproj/Localizable.strings text eol=lf

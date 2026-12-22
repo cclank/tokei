@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 import { testRuntime } from "./runtime.mjs";
+
+test("raw localization imports do not add CRLF escapes to startup bundles", () => {
+  const root = new URL("../../Tokei/Localization/", import.meta.url);
+  const tables = readdirSync(root).filter(name => name.endsWith(".lproj"));
+  assert.ok(tables.includes("en.lproj") && tables.includes("ja.lproj"));
+  for (const name of tables) {
+    const bytes = readFileSync(new URL(name + "/Localizable.strings", root));
+    assert.equal(bytes.includes("\r\n"), false, name + " must use LF on checkout");
+  }
+});
 
 test("collector labels preserve exact translations, model IDs and nested templates", async () => {
   const runtime = await testRuntime();

@@ -317,6 +317,17 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.assertTrue(meta["failed"])
         self.assertEqual(path.read_text(), original)
 
+    def test_cycle_preview_from_old_scan_does_not_prevent_response_id_upgrade(self):
+        cache = self.cache([self.event("one")])
+        files = cache["gemini"]
+        files["copy.db"] = dict(next(iter(files.values())), sid="copy")
+        earlier = USAGE._remember_antigravity_quota_usage(files, self.now, scan_cache=cache)
+        self.assertEqual(len(earlier), 2)
+        for entry in files.values():
+            entry.update(response_id_checked=True, events=[dict(self.event("one"), response_id="shared")])
+        updated = USAGE._remember_antigravity_quota_usage(files, self.now, scan_cache=cache)
+        self.assertEqual(len(updated), 1)
+
     def test_forked_sessions_with_same_response_id_count_once_in_cycles(self):
         shared_parent = dict(self.event("parent.db:0:0", 200), response_id="resp-shared")
         shared_child = dict(self.event("child.db:0:0", 200), response_id="resp-shared")

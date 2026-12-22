@@ -23559,7 +23559,8 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None, 
     # Normal collection only retains events. A cycle-detail request needs the rows themselves.
     sources = None
     if scan_cache is not None and all(entry.get("sig") for _, entry in selected.values()):
-        versions = sorted((sid, rank, entry["sig"]) for sid, (rank, entry) in selected.items())
+        versions = sorted((sid, rank, entry["sig"], bool(entry.get("response_id_checked")))
+                          for sid, (rank, entry) in selected.items())
         sources = hashlib.sha256(json.dumps(versions, separators=(",", ":")).encode()).hexdigest()
     import tempfile
     try:
@@ -23600,6 +23601,10 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None, 
                 for sid, (rank, entry) in sorted(selected.items()):
                     source = hashlib.sha256(sid.encode()).hexdigest()[:32]
                     signature = str(entry.get("sig") or "")
+                    # The cycle view can run against a legacy scan before the
+                    # first DB reparse. Let that reparse upgrade the same files.
+                    if signature and entry.get("response_id_checked"):
+                        signature = "resp:" + signature
                     previous = state["sources"].get(source)
                     previous_signature = previous.get("sig") if isinstance(previous, dict) else previous
                     if legacy_v1 is None and signature and previous_signature == signature:

@@ -178,7 +178,10 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
       {(x.p5_stale === true || x.pw_stale === true || reserveQuota?.stale === true) && (
         <StaleQuotaFootnote
           updated={x.q_updated}
-          help={L("当前展示最近一次成功结果；登录态或网络恢复后会自动刷新。")}
+          help={(x.p5_stale && x.r5 != null && x.r5 < Date.now() / 1000)
+              || (x.pw_stale && x.rw != null && x.rw < Date.now() / 1000) || reserveQuota?.stale
+            ? L("窗口重置后本机又用过 Codex，旧读数不再准确；等下一条额度记录更新。")
+            : L("当前展示最近一次成功结果；登录态或网络恢复后会自动刷新。")}
         />
       )}
       {x.reset_cards && x.reset_cards.count > 0 && <ResetCardsRow key={ctx.range} cards={x.reset_cards} />}

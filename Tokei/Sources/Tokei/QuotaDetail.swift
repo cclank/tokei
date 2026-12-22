@@ -24,6 +24,12 @@ struct QuotaCycle: Codable, Identifiable {
     var isMonthly: Bool { window == "month" }
 
     /// 重锚会把周期截短,月窗口也有长短 —— 照实标出来。
+    // Keep uncertain boundaries accessible without counting them as proven refills.
+    var isEmptyShortWeek: Bool {
+        tool == "codex" && !current && window == "week" && start < end && durationDays < 1
+            && tokens == 0 && used_pct == 0 && (cost ?? 0) == 0 && devices.values.allSatisfy { $0 == 0 }
+    }
+
     var durationDays: Double { (Double(end) - Double(start)) / 86400 }
 
     private var projectionUsage: Double? {

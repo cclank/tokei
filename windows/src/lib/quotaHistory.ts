@@ -18,6 +18,8 @@ export interface QuotaHistoryPoint {
   claudeWeekRemaining?: number;
   claudeFableWeekRemaining?: number;
   codexWeekRemaining?: number;
+  codexReadingAt?: number;
+  codexWeekResetAt?: number;
   claudeActivity: QuotaModelActivity[];
   codexActivity: QuotaModelActivity[];
   antigravityRemaining?: Record<string, number>;
@@ -28,6 +30,8 @@ export interface QuotaCapture {
   claudeWeekRemaining?: number;
   claudeFableWeekRemaining?: number;
   codexWeekRemaining?: number;
+  codexReadingAt?: number;
+  codexWeekResetAt?: number;
   claudeModelTotals: Map<string, number>;
   codexModelTotals: Map<string, number>;
   antigravityRemaining?: Record<string, number>;
@@ -113,6 +117,8 @@ function decodePoint(value: unknown): QuotaHistoryPoint | null {
     claudeWeekRemaining: finite(value.claudeWeekRemaining),
     claudeFableWeekRemaining: finite(value.claudeFableWeekRemaining),
     codexWeekRemaining: finite(value.codexWeekRemaining),
+    codexWeekResetAt: integer(value.codexWeekResetAt),
+    codexReadingAt: integer(value.codexReadingAt),
     claudeActivity: decodeActivity(value.claudeActivity),
     codexActivity: decodeActivity(value.codexActivity),
     antigravityRemaining: decodeWindows(value.antigravityRemaining),
@@ -295,6 +301,8 @@ function merge(existing: QuotaHistoryPoint, incoming: QuotaHistoryPoint): QuotaH
     claudeWeekRemaining: incoming.claudeWeekRemaining ?? existing.claudeWeekRemaining,
     claudeFableWeekRemaining: incoming.claudeFableWeekRemaining ?? existing.claudeFableWeekRemaining,
     codexWeekRemaining: incoming.codexWeekRemaining ?? existing.codexWeekRemaining,
+    codexWeekResetAt: incoming.codexWeekRemaining === undefined ? existing.codexWeekResetAt : incoming.codexWeekResetAt,
+    codexReadingAt: incoming.codexWeekRemaining === undefined ? existing.codexReadingAt : incoming.codexReadingAt,
     claudeActivity: mergeActivity(existing.claudeActivity, incoming.claudeActivity),
     codexActivity: mergeActivity(existing.codexActivity, incoming.codexActivity),
     antigravityRemaining: decodeWindows({ ...existing.antigravityRemaining, ...incoming.antigravityRemaining }),
@@ -312,6 +320,8 @@ function samePoint(a: QuotaHistoryPoint, b: QuotaHistoryPoint): boolean {
     a.claudeWeekRemaining === b.claudeWeekRemaining &&
     a.claudeFableWeekRemaining === b.claudeFableWeekRemaining &&
     a.codexWeekRemaining === b.codexWeekRemaining &&
+    a.codexWeekResetAt === b.codexWeekResetAt &&
+    a.codexReadingAt === b.codexReadingAt &&
     JSON.stringify(a.antigravityRemaining) === JSON.stringify(b.antigravityRemaining) &&
     sameActivity(a.claudeActivity, b.claudeActivity) &&
     sameActivity(a.codexActivity, b.codexActivity)
@@ -351,6 +361,8 @@ function record(current: QuotaHistoryState, capture: QuotaCapture, date: Date): 
     claudeWeekRemaining: normalized(capture.claudeWeekRemaining),
     claudeFableWeekRemaining: normalized(capture.claudeFableWeekRemaining),
     codexWeekRemaining: normalized(capture.codexWeekRemaining),
+    codexWeekResetAt: capture.codexWeekRemaining === undefined ? undefined : capture.codexWeekResetAt,
+    codexReadingAt: capture.codexWeekRemaining === undefined ? undefined : capture.codexReadingAt,
     claudeActivity,
     codexActivity,
     antigravityRemaining: decodeWindows(capture.antigravityRemaining),
@@ -469,6 +481,8 @@ export function quotaCapture(usage: Usage, now = Date.now() / 1000): QuotaCaptur
     claudeWeekRemaining: remaining(claude?.q7, claude?.q7_stale),
     claudeFableWeekRemaining: remaining(claude?.qf, claude?.qf_stale),
     codexWeekRemaining: remaining(codex?.pw, codex?.pw_stale),
+    codexWeekResetAt: integer(codex?.rw),
+    codexReadingAt: integer(codex?.q_updated),
     claudeModelTotals,
     codexModelTotals,
     antigravityRemaining: decodeWindows(antigravityRemaining),

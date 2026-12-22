@@ -191,3 +191,18 @@ test("Antigravity keeps independent weekly timelines across reordering, cache fa
   assert.equal(history.accountHistory(points, "")[0].antigravityRemaining[gemini], 40);
   assert.equal(JSON.stringify(points).includes("@example.test"), false);
 });
+
+test("Codex minute snapshots retain the reading time and matching reset only as a pair", async () => {
+  clock = (base + 900) * 1000;
+  const now = clock / 1000;
+  const record = (codex) => history.recordQuotaHistory({ codex });
+  await record({ pw: 56, q_updated: now - 3, rw: now + 900 });
+  await record({ pw: 56, q_updated: now - 2, rw: now + 950 });
+  await record({ pw: 70, q_updated: now - 1, rw: now + 1000, pw_stale: true });
+  const point = history.quotaHistoryPoints().at(-1);
+  assert.equal(point.codexWeekRemaining, 44);
+  assert.equal(point.codexReadingAt, now - 2);
+  assert.equal(point.codexWeekResetAt, now + 950);
+  await record({ pw: 6 });
+  assert.equal(history.quotaHistoryPoints().at(-1).codexWeekResetAt, undefined);
+});

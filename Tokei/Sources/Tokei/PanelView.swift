@@ -1025,7 +1025,7 @@ struct PanelView: View {
             if x.p5_stale == true || x.pw_stale == true || x.reserveQuota?.stale == true {
                 staleQuotaFootnote(
                     updated: x.q_updated,
-                    help: L("窗口重置后本机又用过 Codex，旧读数不再准确；等下一条额度记录更新。"))
+                    help: L("当前展示最近一次成功结果；登录态或网络恢复后会自动刷新。"))
             }
             if let cards = x.reset_cards, cards.count > 0 {
                 codexResetCardsRow(cards)

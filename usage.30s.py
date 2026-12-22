@@ -4743,7 +4743,9 @@ def _codex_read_rows(handle, start, limit):
         yield event
 
 
-def _codex_peak_slot(limits):
+def _codex_week_slot(limits):
+    if not isinstance(limits, dict):
+        return None, None
     for name in ("primary", "secondary"):
         slot = (limits or {}).get(name)
         if not isinstance(slot, dict):
@@ -4782,7 +4784,7 @@ def _codex_peak_history(entry):
 
 
 def _codex_record_week_peak(peaks, limits, timestamp):
-    _, slot = _codex_peak_slot(limits)
+    _, slot = _codex_week_slot(limits)
     if not slot or not slot["used_percent"]:
         return
     reset = int(slot["resets_at"])
@@ -6174,20 +6176,6 @@ def _codex_perf_backfill_targets(file_cache, paths, now=None):
     return targets
 
 
-def _codex_week_slot(limits):
-    for name in ("primary", "secondary"):
-        slot = (limits or {}).get(name)
-        if not isinstance(slot, dict):
-            continue
-        minutes = slot.get("window_minutes")
-        if minutes == 10080 or (minutes is None and name == "secondary"):
-            used, reset = slot.get("used_percent"), slot.get("resets_at")
-            if (type(used) in (int, float) and 0 <= used <= 100
-                    and type(reset) in (int, float) and math.isfinite(reset) and reset > 0):
-                return name, slot
-    return None, None
-
-
 def _codex_same_week_reading(left, right):
     _, a = _codex_week_slot(left)
     _, b = _codex_week_slot(right)
@@ -6210,7 +6198,7 @@ def _codex_resolve_week(entry, entries, live, at):
         if live:
             yield live[0], live[2]
         for other in entries:
-            if other is entry or not other.get("limits_ts"):
+            if other is entry or not other.get("limits_ts") or not other.get("limits"):
                 continue
             if other["limits_ts"] <= entry["week_since"]:
                 continue
@@ -6859,7 +6847,7 @@ def _codex_used_since(days, since_epoch):
     return total
 
 
-def _codex_quota_values(limits, now_epoch=None, consumed=None):
+def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
     """Map Codex rate-limit slots by duration; primary/secondary roles can change.
 
     consumed = {"p5": n, "pw": n}:该窗口 resets_at 之后本机又消耗了多少 token。
@@ -6882,6 +6870,11 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None):
     for pct_key, reset_key in (("p5", "r5"), ("pw", "rw")):
         reset = values[reset_key]
         if not reset or now_epoch <= reset:
+            # A live request can fail while a cached reset is still days away.
+            # Keep the last actual reading visible, but never record it as a new observation.
+            if (values[pct_key] is not None and updated is not None
+                    and not -300 <= now_epoch - updated <= _QUOTA_EXHAUSTED_RECHECK_TTL):
+                values[f"{pct_key}_stale"] = True
             continue
         # 窗口已经翻篇。此后一个 token 都没用 = 确实回满了;用过 = 这份读数已经
         # 失真,标出来让界面说"已过期"。谎报满额比承认不知道危险得多(issue #63)。
@@ -20977,7 +20970,8 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     cur = cc["cur"]
     cur_total = cur["in"] + cur["out"] + cur["cr"] + cur["cw"]
 
-    quota = _codex_quota_values(cx["limits"], consumed=cx.get("limits_consumed"))
+    quota = _codex_quota_values(cx["limits"], consumed=cx.get("limits_consumed"),
+                                updated=cx.get("limits_updated"))
     p5, pw = quota["p5"], quota["pw"]
     r5, rw = quota["r5"], quota["rw"]
     skydive = _safe_scan("skydive", lambda: scan_skydive(bounds, rw), lambda: None, errors)

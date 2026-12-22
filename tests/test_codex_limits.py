@@ -66,6 +66,19 @@ class CodexQuotaValuesTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_three_day_old_active_week_is_stale_until_a_real_reading_arrives(self):
+        now = 1_800_000_000
+        limits = {"secondary": {"used_percent": 56, "resets_at": now + 86400}}
+        old = USAGE._codex_quota_values(limits, now, updated=now - 3 * 86400)
+        self.assertEqual(old["pw"], 56)
+        self.assertTrue(old["pw_stale"])
+        self.assertFalse(old["p5_stale"])
+        self.assertFalse(USAGE._codex_quota_values(limits, now, updated=now - 3600)["pw_stale"])
+        fresh = {"secondary": {"used_percent": 6, "resets_at": now + 6 * 86400}}
+        current = USAGE._codex_quota_values(fresh, now, updated=now)
+        self.assertEqual(current["pw"], 6)
+        self.assertFalse(current["pw_stale"])
+
     def test_legacy_primary_5h_secondary_week(self):
         limits = {
             "primary": {"used_percent": 25.0, "window_minutes": 300, "resets_at": 200},

@@ -93,6 +93,17 @@ class UsageTimezoneTests(unittest.TestCase):
             self.assertEqual(set(result["days"]), {"2025-12-02"})
             self.restart()
 
+    def test_antigravity_db_uses_original_accounting_date_after_travel(self):
+        stamp = int(self.stamp.timestamp())
+        events = {"a": [stamp, "gemini-4-neon", 100, 40, 20, 4]}
+        for zone in ("Asia/Hong_Kong", "America/Los_Angeles", "Asia/Hong_Kong"):
+            self.zone(zone)
+            U._observe_usage_zone()
+            days = U._antigravity_retained_days(events, U.gemini_price)
+            self.assertEqual(list(days), ["2025-12-02"])
+            self.assertEqual(days["2025-12-02"]["hours"][9], 144)
+            self.restart()
+
     def test_codex_full_reparse_and_hour_survive_zone_change(self):
         path = self.root / "rollout-one.jsonl"
         path.write_text(_token_usage_record_line(self.stamp.isoformat(), "r", _usage(100, 40, 8)) + "\n")

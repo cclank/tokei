@@ -962,12 +962,20 @@ class AntigravityRobustnessTests(unittest.TestCase):
                 self.assertEqual(profile_tokens, {"a": 150, "b": 350, None: 600})
                 USAGE.ledger_flush()
 
-                # Warm refresh must not reparse DBs or reread antigravity_quota_usage.json.
-                with mock.patch.object(USAGE, "_load_antigravity_db", side_effect=AssertionError("reparsed DB")), \
+                self.assertNotIn("resp-shared-0", json.dumps(cache))
+                # Warm refresh must not touch individual responses or reread the retained store.
+                with mock.patch.object(USAGE, "_antigravity_live_summary", side_effect=AssertionError("rescanned events")), \
+                        mock.patch.object(USAGE, "_load_antigravity_db", side_effect=AssertionError("reparsed DB")), \
                         mock.patch.object(USAGE.json, "load", side_effect=AssertionError("reread retained store")):
                     warm = USAGE.scan_gemini(bounds, cache)
                 self.assertEqual(warm["ranges"]["today"]["in"], 600)
                 self.assertEqual(USAGE._perf_summary(warm["ranges"]["today"]["perf"])["n"], 5)
+
+                self.assertEqual(warm["profiles"], first["profiles"])
+                config["gemini_usage_profiles"] = {"alpha": str(profile_a), "beta": str(profile_b)}
+                switched = USAGE.scan_gemini(bounds, cache)
+                self.assertEqual({r["label"]: r["tokens"]["today"] for r in switched["profiles"]},
+                                 {"alpha": 150, "beta": 350, None: 600})
 
                 # Deleting parent DB and adding another fork must neither double count nor lose parent_tail.
                 Path(parent_db).unlink()
@@ -982,6 +990,34 @@ class AntigravityRobustnessTests(unittest.TestCase):
                 ledger_day = USAGE._load_ledger()["tools"]["gemini"][now.date().isoformat()]
                 self.assertEqual(set(ledger_day["_sources"]), {USAGE._ANTIGRAVITY_LEDGER_SOURCE_ID})
                 self.assertNotIn(hashlib.sha256(b"child-1").hexdigest(), ledger_day["_sources"])
+
+    def test_migration_keeps_uncovered_days_and_does_not_replace_partial_reads(self):
+        isolate_ledger(self)
+        source = "1" * 64
+        day = {"in": 173}
+        stored = USAGE._load_ledger()["tools"]["gemini"] = {
+            key: {"in": 173, "_sources": {source: day}}
+            for key in ("2026-01-04", "2026-01-05")}
+        for failed, amount in ((True, 201), (False, 99)):
+            new = {"2026-01-05": {"in": amount}}
+            USAGE._antigravity_migrate_days({source[:32]}, new, failed)
+            self.assertFalse(new)
+            self.assertEqual(stored["2026-01-05"]["in"], 173)
+        USAGE._antigravity_migrate_days({source[:32]}, {"2026-01-05": day}, False)
+        self.assertEqual(stored["2026-01-04"]["in"], 173)
+
+    def test_older_db_events_still_count_in_all_time_after_retention_cutoff(self):
+        isolate_ledger(self)
+        stamp = int(datetime.now().timestamp()) - 380 * 86400
+        with tempfile.TemporaryDirectory() as temp:
+            row = self._step_with_response(stamp, cached=0, response_id="shared")
+            for sid in ("one", "two"):
+                self._write_db([row], path=Path(temp) / (sid + ".db"), cascade_id=sid)
+            with mock.patch.object(USAGE, "_gemini_session_files",
+                                   return_value=[str(p) for p in Path(temp).glob("*.db")]):
+                result = USAGE.scan_gemini(USAGE.range_bounds(), {})
+                self.assertEqual(sum(d["in"] for d in result["days"].values()), 100)
+                self.assertFalse(USAGE._remember_antigravity_quota_usage({}))
 
     def test_upgrade_migrates_v1_quota_store_and_strips_old_per_sid_ledger_sources(self):
         import hashlib
@@ -1008,21 +1044,23 @@ class AntigravityRobustnessTests(unittest.TestCase):
             def sid_hash(sid):
                 return hashlib.sha256(sid.encode()).hexdigest()
 
+            def old_id(sid, idx):
+                # Exact key used by the released v1 event store.
+                return sid_hash(f"{sid}:{sid}.db:{idx}:0")[:32]
+
             v1_store = {
                 "version": 1,
                 "sources": {
                     sid_hash("parent")[:32]: {"sig": "p", "updated": "", "mtime": 1},
                     sid_hash("child")[:32]: {"sig": "c", "updated": "", "mtime": 2},
-                    sid_hash("child-deleted")[:32]: {"sig": "cd", "updated": "", "mtime": 3},
+                    sid_hash("other")[:32]: {"sig": "o", "updated": "", "mtime": 3},
                     sid_hash("deleted-only")[:32]: {"sig": "do", "updated": "", "mtime": 4},
                 },
                 "events": {
-                    "e1": [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
-                    "e2": [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
-                    "e3": [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
-                    "e4": [stamp + 1, "gemini-4-hydrogen", 50, 5, 0, 0],
-                    "e5": [stamp + 2, "gemini-4-hydrogen", 300, 20, 0, 0],
-                    "e6": [stamp + 2, "gemini-4-hydrogen", 300, 20, 0, 0],
+                    old_id("parent", 0): [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
+                    old_id("child", 0): [stamp, "gemini-4-hydrogen", 100, 10, 0, 0],
+                    old_id("child", 1): [stamp + 1, "gemini-4-hydrogen", 50, 5, 0, 0],
+                    old_id("deleted-only", 0): [stamp + 2, "gemini-4-hydrogen", 300, 20, 0, 0],
                 },
             }
             store_path = home / "antigravity_quota_usage.json"
@@ -1045,7 +1083,7 @@ class AntigravityRobustnessTests(unittest.TestCase):
                             "_sources": {
                                 sid_hash("parent"): dict(old_db_day),
                                 sid_hash("child"): dict(old_db_day),
-                                sid_hash("child-deleted"): dict(old_db_day),
+                                sid_hash("deleted-only"): dict(old_db_day),
                                 sid_hash("cli-1"): dict(cli_day),
                                 "legacy": zero_legacy,
                             },

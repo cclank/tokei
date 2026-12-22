@@ -54,9 +54,13 @@ struct WrappedExportCheck {
 
     static func render(_ slide: WrappedStorySlide, _ data: WrappedStoryData, _ options: WrappedStoryOptions,
                        selection: WrappedSummarySelection? = nil) -> Data {
-        MainActor.assumeIsolated {
-            pixels(WrappedStoryExport.png(WrappedStoryExport.image(slide, data: data, options: options,
-                                                                   selection: selection)!)!, options.format)
+        // This command-line test has no AppKit event loop to release temporary
+        // full-resolution images between comparisons.
+        autoreleasepool {
+            MainActor.assumeIsolated {
+                let image = WrappedStoryExport.image(slide, data: data, options: options, selection: selection)!
+                return pixels(WrappedStoryExport.png(image)!, options.format)
+            }
         }
     }
 
@@ -96,13 +100,12 @@ struct WrappedExportCheck {
 
                 // Hidden names: two different project names give the same picture on every slip.
                 for slide in first.slides(masked) {
-                    precondition(sameImage(render(slide, first, masked, selection: priced),
-                                           render(slide, renamed, masked, selection: priced)),
+                    let reference = render(slide, first, masked, selection: priced)
+                    precondition(sameImage(reference, render(slide, renamed, masked, selection: priced)),
                                  "\(language) \(format) \(slide): a hidden project name changed the picture")
                     // Hidden costs: two different bills give the same picture on every slip, even
                     // when the person had picked a cost headline and a money badge for the summary.
-                    precondition(sameImage(render(slide, first, masked, selection: priced),
-                                           render(slide, pricier, masked, selection: priced)),
+                    precondition(sameImage(reference, render(slide, pricier, masked, selection: priced)),
                                  "\(language) \(format) \(slide): a hidden cost changed the picture")
                 }
                 // Showing them does change the slips they belong on, so the switches are real.
@@ -114,12 +117,14 @@ struct WrappedExportCheck {
 
                 // The clipboard gets exactly the picture that was rendered, in all four combinations.
                 for options in [masked, named, costs, WrappedStoryOptions(hideProjects: false, hideCosts: false, format: format)] {
-                    precondition(WrappedStoryExport.copy(.projects, data: first, options: options, to: clipboard))
-                    guard let copied = clipboard.data(forType: .png) else {
-                        fatalError("Missing pasteboard PNG. Types: \(String(describing: clipboard.types))")
+                    autoreleasepool {
+                        precondition(WrappedStoryExport.copy(.projects, data: first, options: options, to: clipboard))
+                        guard let copied = clipboard.data(forType: .png) else {
+                            fatalError("Missing pasteboard PNG. Types: \(String(describing: clipboard.types))")
+                        }
+                        precondition(sameImage(pixels(copied, format), render(.projects, first, options)),
+                                     "Pasted pixels differ for \(language) \(format)")
                     }
-                    precondition(sameImage(pixels(copied, format), render(.projects, first, options)),
-                                 "Pasted pixels differ for \(language) \(format)")
                 }
             }
         }
@@ -166,9 +171,11 @@ struct WrappedExportCheck {
         // What was saved is what a different private project would also have produced.
         let changed = story("another-client", cost: 4_321)
         for slide in slides {
-            let file = WrappedStoryExport.fileName(slide, data: changed, options: hiddenOptions)
-            let saved = try Data(contentsOf: again.appendingPathComponent(file))
-            precondition(sameImage(pixels(saved), render(slide, changed, hiddenOptions)), "Private data affected \(file)")
+            try autoreleasepool {
+                let file = WrappedStoryExport.fileName(slide, data: changed, options: hiddenOptions)
+                let saved = try Data(contentsOf: again.appendingPathComponent(file))
+                precondition(sameImage(pixels(saved), render(slide, changed, hiddenOptions)), "Private data affected \(file)")
+            }
         }
         print("Wrapped image, caption and private pasteboard checks passed")
     }

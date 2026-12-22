@@ -19,7 +19,9 @@ class WrappedStoryTests(unittest.TestCase):
             subprocess.run(["swiftc", "-parse-as-library", *map(str, sources),
                             str(ROOT / "tests/swift/WrappedExportCheck.swift"), "-o", str(binary)],
                            check=True, timeout=240)
-            subprocess.run([str(binary), tmp], check=True, timeout=120)
+            # This checks hundreds of full-resolution renders across languages,
+            # both aspect ratios and every privacy setting on a shared CI VM.
+            subprocess.run([str(binary), tmp], check=True, timeout=240)
 
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_story_data_and_remarks_follow_the_numbers(self):

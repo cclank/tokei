@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=44
+# TOKEI_COLLECTOR_REVISION=45
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -1805,11 +1805,79 @@ def _load_ledger():
     return _LEDGER_CACHE["data"]
 
 
+def _valid_usage_calendar(value):
+    """An unreadable optional calendar must not invalidate the ledger."""
+    def valid(end, name, offset):
+        return (type(end) in (int, float) and 0 < end < 253402300800
+                and isinstance(name, str) and 0 < len(name) <= 255
+                and type(offset) is int and -86400 < offset < 86400)
+
+    if not isinstance(value, dict) or not isinstance(value.get("past"), list):
+        return False
+    last = 0
+    for row in value["past"]:
+        if not isinstance(row, list) or len(row) != 3 or not valid(*row) or row[0] < last:
+            return False
+        last = row[0]
+    return (valid(value.get("through"), value.get("zone"), value.get("offset"))
+            and value["through"] >= last)
+
+
+def _observe_usage_zone():
+    """Keep previously scanned events on their original ledger day, including cold reparses.
+
+    The application cannot know the exact instant of travel. Use the last collection
+    persisted in this ledger as the boundary. A new zone starts *after* that scan.
+    One interval per change, never a list of requests or copies of session data.
+    """
+    ledger = _load_ledger()
+    name = _local_timezone_name()
+    now = _time.time()
+    offset = int(datetime.fromtimestamp(now).astimezone().utcoffset().total_seconds())
+    if name == "UTC" and offset:
+        # The Windows lookup has no Etc/GMT name for fractional offsets.
+        name = timezone(timedelta(seconds=offset)).tzname(None)
+    calendar = ledger.get("_usage_calendar")
+    if not calendar or calendar["zone"] != name:
+        past = list(calendar["past"]) if calendar else []
+        if calendar:
+            past.append([calendar["through"], calendar["zone"], calendar["offset"]])
+            now = max(now, calendar["through"])
+        calendar = ledger["_usage_calendar"] = {
+            "zone": name, "offset": offset, "past": past, "through": now,
+        }
+        _ledger_mark_dirty()
+    # Advance with normal ledger writes, without making an idle scan dirty.
+    calendar["through"] = max(now, calendar["through"])
+
+
+@lru_cache(maxsize=32)
+def _usage_zone(name, offset):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except (ImportError, ValueError, KeyError, OSError):
+        # Python 3.8 and platforms without an IANA database.
+        return timezone(timedelta(seconds=offset))
+
+
+def _usage_local_time(epoch):
+    """Return the wall clock for accounting only. Quota/reset times stay absolute."""
+    ledger = _LEDGER_CACHE["data"] or {}
+    past = ledger.get("_usage_calendar", {}).get("past")
+    if past and epoch <= past[-1][0]:
+        _, name, offset = past[bisect_left(past, [epoch])]
+        return datetime.fromtimestamp(epoch, _usage_zone(name, offset)).replace(tzinfo=None)
+    return datetime.fromtimestamp(epoch)
+
+
 def _load_ledger_from_disk():
     try:
         with open(_LEDGER_FILE, "r", encoding="utf-8") as f:
             ledger = json.load(f)
         if isinstance(ledger, dict) and ledger.get("v") == _LEDGER_VERSION:
+            if not _valid_usage_calendar(ledger.get("_usage_calendar")):
+                ledger.pop("_usage_calendar", None)
             return ledger
     except (OSError, json.JSONDecodeError, ValueError):
         pass
@@ -1824,6 +1892,7 @@ def _load_ledger_from_disk():
                 backup = json.load(f).get("_ledger")
             if (isinstance(backup, dict) and backup.get("v") == _LEDGER_VERSION
                     and backup.get("tools")):
+                backup.pop("_usage_calendar", None)
                 _save_ledger(backup)
                 return backup
     except Exception:
@@ -1854,6 +1923,9 @@ def ledger_flush():
     try:
         fresh = _load_ledger_from_disk()
         memo = _LEDGER_CACHE["data"]
+        calendar = memo.get("_usage_calendar")
+        if calendar and calendar["through"] >= fresh.get("_usage_calendar", {}).get("through", 0):
+            fresh["_usage_calendar"] = calendar
         for schema_key, schema_tool in _ledger_schema_keys():
             memo_schema = int(memo.get(schema_key, 0) or 0)
             if memo_schema > int(fresh.get(schema_key, 0) or 0):
@@ -3538,7 +3610,7 @@ def _accumulate_claude_run(events, aggregate):
             continue
         # Resolve naive timestamps using the original local-time interpretation (including DST gaps).
         epoch = (dt if dt.tzinfo is not None else dt.astimezone()).timestamp()
-        local = datetime.fromtimestamp(epoch)
+        local = _usage_local_time(epoch)
         hour = local.hour
         day_key = local.date().isoformat()
         if not aggregate["proj"] and event.get("cwd"):
@@ -3686,6 +3758,7 @@ def _claude_scan_rows(cache, summary, files, zone, parsed_entries):
 
 
 def scan_claude(bounds, cache):
+    _observe_usage_zone()
     fc = cache.setdefault("claude", {})
     changed = False
     cache.pop("_claude_reuse_buckets", None)
@@ -5151,7 +5224,7 @@ def _codex_add_event(days, event):
         _perf_add(day.setdefault("perf", {}), model, lo, event[13],
                   event[14] if len(event) > 14 else None)
     try:
-        hour = datetime.fromisoformat(event[0]).astimezone().hour
+        hour = _usage_local_time(datetime.fromisoformat(event[0]).timestamp()).hour
         amount = li + lo
         day["hours"][hour] += amount
         model_hours = day.setdefault("model_hours", {}).setdefault(model, [0] * 24)
@@ -6160,6 +6233,7 @@ def _codex_resolve_week(entry, entries, live, at):
 
 
 def scan_codex(bounds, cache, local_only=False):
+    _observe_usage_zone()
     ledger_touch("codex")
     fc = cache.setdefault("codex", {})
     if _codex_migrate_event_cache(fc):
@@ -6409,7 +6483,7 @@ def scan_codex(bounds, cache, local_only=False):
                     # Codex may emit the same cumulative snapshot twice; in that case
                     # last_token_usage is repeated too, so counting it again overstates usage.
                     if ts and last and not duplicate_total:
-                        dk = ts.astimezone().date().isoformat()
+                        dk = _usage_local_time(ts.timestamp()).date().isoformat()
                         li = last.get("input_tokens", 0) or 0
                         lc = last.get("cached_input_tokens", 0) or 0
                         lo = last.get("output_tokens", 0) or 0
@@ -6766,7 +6840,7 @@ def _codex_used_since(days, since_epoch):
     if not isinstance(days, dict) or not since_epoch:
         return None
     try:
-        start = datetime.fromtimestamp(float(since_epoch))
+        start = _usage_local_time(float(since_epoch))
     except (TypeError, ValueError, OverflowError, OSError):
         return None
     start_day = start.date().isoformat()
@@ -7346,7 +7420,7 @@ def _gemini_session_days(events, price_for):
         dt = parse_ts(event.get("timestamp", ""))
         if dt is None:
             continue
-        dt = dt.astimezone()
+        dt = _usage_local_time(dt.timestamp())
         tokens = event.get("tokens") or {}
         model = event.get("model") or "unknown"
         inp = int(tokens.get("input", 0) or 0)
@@ -7422,6 +7496,7 @@ def _gemini_cached_days(entry, path, zone, price_for, cache):
 
 
 def scan_gemini(bounds, cache):
+    _observe_usage_zone()
     _reprice_antigravity_ledger(cache.get("_pricing_changed_models") or ())
     ledger_touch("gemini")
     fc = cache.setdefault("gemini", {})
@@ -21119,7 +21194,8 @@ def write_sync_snapshot():
     # 账本随快照进同步仓:异地备份,本地账本丢失时可自愈恢复
     ledger = _load_ledger()
     if ledger.get("tools"):
-        d["_ledger"] = ledger
+        # Travel history is local to this device.
+        d["_ledger"] = {k: v for k, v in ledger.items() if k != "_usage_calendar"}
     # 周期边界推不出来,只有观测到的那台机器知道 —— 不发布,别的机器就永远补不齐历史。
     anchors = _load_quota_anchors()
     if anchors:
@@ -23556,6 +23632,49 @@ def _quota_day_hour_bounds(day_key, start, end):
     return lo_hour, max(hi_hour, lo_hour + 1)
 
 
+def _quota_usage_window(start, end):
+    """Intersect an absolute quota window with local ledger dates across travel.
+
+    A date can be skipped or occur in two zones. Split at the zone changes,
+    then use the request timestamps for any date cut by a window boundary.
+    Hour bounds are only a fallback when archived requests are unavailable.
+    """
+    past = (_LEDGER_CACHE["data"] or {}).get("_usage_calendar", {}).get("past")
+    if not past or start > past[-1][0] + 2 * 86400:
+        return None
+    # Only intervals near this window can share one of its calendar dates.
+    low, high = start - 2 * 86400, end + 2 * 86400
+    segments = {}
+    for through, name, offset in [*past, (high, None, None)]:
+        upper = min(high, int(through) + 1)
+        if upper <= low:
+            continue
+        zone = _usage_zone(name, offset) if name else None
+        cursor = datetime.fromtimestamp(low, zone).date()
+        last = datetime.fromtimestamp(upper - 1, zone).date()
+        while cursor <= last:
+            midnight = datetime.combine(cursor, datetime.min.time(), tzinfo=zone)
+            lo = max(low, int(midnight.timestamp()))
+            hi = min(upper, int((midnight + timedelta(days=1)).timestamp()))
+            if lo < hi:
+                segments.setdefault(cursor.isoformat(), []).append((lo, hi, zone))
+            cursor += timedelta(days=1)
+        low = upper
+        if low >= high:
+            break
+    interior, boundary = set(), {}
+    for day, spans in segments.items():
+        if all(start <= lo and hi <= end for lo, hi, _ in spans):
+            interior.add(day)
+            continue
+        hours = [(datetime.fromtimestamp(max(start, lo), z).hour,
+                  datetime.fromtimestamp(min(end, hi) - 1, z).hour + 1)
+                 for lo, hi, z in spans if lo < end and start < hi]
+        if hours:
+            boundary[day] = (min(a for a, _ in hours), max(b for _, b in hours))
+    return interior, boundary
+
+
 def _quota_claude_events(cache=None, days=None):
     """去重后的 Claude 事件 → [(epoch, 本地日, tokens, cost)]。去重同 scan_claude。"""
     if cache is None:
@@ -23577,8 +23696,7 @@ def _quota_claude_events(cache=None, days=None):
         dt = parse_ts(event.get("timestamp", ""))
         if dt is None:
             continue
-        dt = dt.astimezone()
-        day = dt.date().isoformat()
+        day = _usage_local_time(dt.timestamp()).date().isoformat()
         if days is not None and day not in days:
             continue
         events.append((int(dt.timestamp()), day,
@@ -23687,7 +23805,8 @@ def _quota_window_tokens(devices, tool, key, start, end, self_events, window_day
     Missing, legacy, or differently priced events fall back to day cost weighted
     by selected tokens; peers and Grok use that same explicitly estimated path.
     """
-    interior, boundary = window_days if window_days is not None else _quota_window_days(start, end)
+    ordinary = window_days if window_days is not None else _quota_window_days(start, end)
+    local = _quota_usage_window(start, end) if tool in ("claude", "codex") else None
     if isinstance(self_events, dict):
         by_day = self_events
     else:
@@ -23701,6 +23820,9 @@ def _quota_window_tokens(devices, tool, key, start, end, self_events, window_day
     cost_known = True
     for name, tools, _snapshot, daily in devices:
         own = name == _QUOTA_SELF_DEVICE and self_events is not None
+        # A complete retained day keeps its local calendar even without event files.
+        use_calendar = name == _QUOTA_SELF_DEVICE and local is not None
+        interior, boundary = local if use_calendar else ordinary
         total = sum(int((daily.get(day) or {}).get(key, 0)) for day in interior)
         for day in interior:
             if int((daily.get(day) or {}).get(key, 0)) <= 0:
@@ -23711,7 +23833,7 @@ def _quota_window_tokens(devices, tool, key, start, end, self_events, window_day
             else:
                 cost += day_cost
         for day in boundary:
-            bounds = _quota_day_hour_bounds(day, start, end)
+            bounds = boundary[day] if use_calendar else _quota_day_hour_bounds(day, start, end)
             if bounds is None:
                 continue
             day_total = int((daily.get(day) or {}).get(key, 0))
@@ -24223,7 +24345,8 @@ def build_quota_detail():
                 anchors, tool, _QUOTA_CYCLE_HISTORY, now):
             days = _quota_window_days(start, end)
             planned.append((tool, start, end, used, current, window, days))
-            boundary_days.setdefault(tool, set()).update(days[1])
+            local = _quota_usage_window(start, end) if tool in ("claude", "codex") else None
+            boundary_days.setdefault(tool, set()).update((local or days)[1])
             if tool == "codex":
                 codex_spans.append((start, end))
 

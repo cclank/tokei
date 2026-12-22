@@ -3,7 +3,7 @@
 // （直接读 Mac 版那份，不另存一份）。法、日、韩缺词先回退英文，再回退中文原文。
 import { getPref, invalidatePrefs, setPref } from "./prefs";
 
-export type Lang = "zh" | "en" | "fr" | "ja" | "ko";
+export type Lang = "zh" | "zh-Hant" | "zh-Hant-HK" | "en" | "fr" | "ja" | "ko";
 export type LangSetting = "system" | Lang;
 
 export const LANGUAGE_KEY = "appLanguage";
@@ -61,6 +61,8 @@ export function parseStrings(source: string): Record<string, string> {
 }
 
 const sources = {
+  "zh-Hant": () => import("../../../Tokei/Localization/zh-Hant.lproj/Localizable.strings?raw"),
+  "zh-Hant-HK": () => import("../../../Tokei/Localization/zh-Hant-HK.lproj/Localizable.strings?raw"),
   en: () => import("../../../Tokei/Localization/en.lproj/Localizable.strings?raw"),
   fr: () => import("../../../Tokei/Localization/fr.lproj/Localizable.strings?raw"),
   ja: () => import("../../../Tokei/Localization/ja.lproj/Localizable.strings?raw"),
@@ -82,46 +84,56 @@ function loadTable(lang: Exclude<Lang, "zh">): Promise<void> {
   return promise;
 }
 
+function ready(lang: Lang) {
+  if (lang === "zh") return true;
+  return tables[lang] && (lang === "zh-Hant-HK" ? tables["zh-Hant"] : lang === "zh-Hant" || tables.en);
+}
+
 let loadedLanguage: Lang | undefined;
 export async function prepareLanguage(lang = requestedLanguage()): Promise<void> {
   if (lang === "zh") { loadedLanguage = "zh"; return; }
-  try { await Promise.all(lang === "en" ? [loadTable("en")] : [loadTable(lang), loadTable("en")]); }
+  const required = [loadTable(lang)];
+  if (lang === "zh-Hant-HK") required.push(loadTable("zh-Hant"));
+  else if (lang !== "zh-Hant" && lang !== "en") required.push(loadTable("en"));
+  try { await Promise.all(required); }
   catch (err) { console.error("Tokei language load failed", err); }
-  if (tables[lang] && tables.en) loadedLanguage = lang;
+  if (ready(lang)) loadedLanguage = lang;
 }
 
 /** 跟随系统时取浏览器 / WebView 的首选语言，不支持的回退英文。 */
-function resolveSystem(): Lang {
-  const preferred = (navigator.languages?.[0] ?? navigator.language ?? "en").toLowerCase();
-  for (const lang of ["zh", "fr", "ja", "ko"] as const) {
-    if (preferred.startsWith(lang)) return lang;
+export function matchLanguage(identifier: string): Lang {
+  const parts = identifier.toLowerCase().replace(/_/g, "-").split(/-[a-z0-9]-/)[0].split("-");
+  const lang = parts[0];
+  if (lang === "zh" || lang === "yue") {
+    if (parts.includes("hans")) return "zh";
+    if (lang === "yue" || parts.includes("hk")) return "zh-Hant-HK";
+    if (parts.some(part => ["hant", "tw", "mo"].includes(part))) return "zh-Hant";
+    return "zh";
   }
-  return "en";
+  return lang === "fr" || lang === "ja" || lang === "ko" ? lang : "en";
 }
 
 /** 用户没选过时：系统语言列表里只要有中文就用中文（与 Mac 版一致）。 */
 export function selectedLanguage(): LangSetting {
   const raw = getPref<string | null>(LANGUAGE_KEY, null);
-  if (raw && ["system", "zh", "en", "fr", "ja", "ko"].includes(raw)) return raw as LangSetting;
-  const all = (navigator.languages ?? [navigator.language]).map((l) => l.toLowerCase());
-  return all.some((l) => l.startsWith("zh")) ? "zh" : "system";
+  if (raw && ["system", "zh", ...Object.keys(sources)].includes(raw)) return raw as LangSetting;
+  const all = navigator.languages?.length ? navigator.languages : [navigator.language || "en"];
+  return all.map(matchLanguage).find(lang => lang.startsWith("zh")) ?? "system";
 }
 
-function requestedLanguage(): Lang {
-  const selected = selectedLanguage();
-  return selected === "system" ? resolveSystem() : selected;
+function requestedLanguage(selected = selectedLanguage()): Lang {
+  return selected === "system" ? matchLanguage(navigator.languages?.[0] ?? navigator.language ?? "en") : selected;
 }
 
 export function currentLanguage(): Lang {
   const requested = requestedLanguage();
-  const ready = requested === "zh" || (tables[requested] && tables.en);
-  return ready ? requested : loadedLanguage ?? requested;
+  return ready(requested) ? requested : loadedLanguage ?? requested;
 }
 
 let languageChange = 0;
 export function setLanguage(value: LangSetting) {
   const change = ++languageChange;
-  void prepareLanguage(value === "system" ? resolveSystem() : value).then(() => {
+  void prepareLanguage(requestedLanguage(value)).then(() => {
     if (change === languageChange) { dataPatterns = null; setPref(LANGUAGE_KEY, value); }
   });
 }
@@ -133,13 +145,14 @@ window.addEventListener("storage", (event) => {
 });
 
 export function isChinese(): boolean {
-  return currentLanguage() === "zh";
+  return currentLanguage().startsWith("zh");
 }
 
 function lookup(key: string, lang = currentLanguage()): string {
   if (lang === "zh") return key;
   const own = table(lang)[key];
   if (own !== undefined) return own;
+  if (lang === "zh-Hant-HK" && table("zh-Hant")[key] !== undefined) return table("zh-Hant")[key];
   if (lang !== "en" && table("en")[key] !== undefined) return table("en")[key];
   return key;
 }
@@ -168,7 +181,7 @@ let dataPatterns: { key: string; regex: RegExp }[] | null = null;
 function patterns() {
   if (dataPatterns) return dataPatterns;
   const result: { key: string; regex: RegExp }[] = [];
-  for (const key of Object.keys(table("en"))) {
+  for (const key of Object.keys(table(isChinese() ? "zh-Hant" : "en"))) {
     if (!key.includes("%@")) continue;
     const pieces = key.split("%@");
     if (!templateCJK.test(pieces.join(""))) continue;

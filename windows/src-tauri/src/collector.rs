@@ -104,13 +104,20 @@ pub struct RawOutput {
     pub stderr: String,
 }
 
+pub(crate) fn is_wrapped_year(args: &[String]) -> bool {
+    matches!(args, [command, period, year]
+        if command == "--dashboard" && period == "--period"
+            && year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// 跑一次采集脚本，返回 stdout（UTF-8）。
 pub(crate) fn run(
     app: &AppHandle,
     args: &[String],
     credentials: &CollectorCredentials,
 ) -> Result<String, String> {
-    let raw = run_raw(app, args, credentials, TIMEOUT)?;
+    let timeout = if is_wrapped_year(args) { Duration::from_secs(60) } else { TIMEOUT };
+    let raw = run_raw(app, args, credentials, timeout)?;
     if raw.timed_out {
         return Err("采集超时".to_string());
     }
@@ -328,6 +335,16 @@ fn run_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yearly_receipt_reads_only_local_history() {
+        let mut args = vec!["--dashboard".into(), "--period".into(), "2026".into()];
+        assert!(is_wrapped_year(&args));
+        let credentials = crate::store::collector_credentials(&args);
+        assert!(credentials.keys.is_empty() && !credentials.opencode_go_enabled);
+        args[2] = "365d".into();
+        assert!(!is_wrapped_year(&args));
+    }
 
     #[test]
     fn opencode_go_obeys_consent_and_ignores_old_tokei_overrides() {

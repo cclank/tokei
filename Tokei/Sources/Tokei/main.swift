@@ -943,14 +943,24 @@ if let idx = CommandLine.arguments.firstIndex(of: "--make-icon") {
 if let idx = CommandLine.arguments.firstIndex(of: "--lang"),
    CommandLine.arguments.count > idx + 1 {
     // 离屏截图检查各语言排版用：Tokei --lang en --shot /tmp/en.png
-    L10n.forcedLanguage = AppLanguage(rawValue: CommandLine.arguments[idx + 1])
+    let language = CommandLine.arguments[idx + 1]
+    L10n.forcedLanguage = AppLanguage(rawValue: language) ?? AppLanguage.matching(language)
+}
+
+if let idx = CommandLine.arguments.firstIndex(of: "--wrapped-story-shot") {
+    guard CommandLine.arguments.count > idx + 2 else {
+        fputs("Tokei --wrapped-story-shot <payload.json> <folder> [--year N] [--format story|feed] "
+              + "[--hide-projects] [--hide-costs] [--closed]\n", stderr)
+        exit(64)
+    }
+    WrappedStoryShot.run(payloadPath: CommandLine.arguments[idx + 1], folder: CommandLine.arguments[idx + 2])
 }
 
 if let idx = CommandLine.arguments.firstIndex(of: "--mode"),
    CommandLine.arguments.count > idx + 1 {
     let modes: [String: PanelView.PanelMode] = [
         "cards": .cards, "settings": .settings, "dashboard": .dashboard,
-        "quota": .quotaHistory, "projects": .projects,
+        "quota": .quotaHistory, "projects": .projects, "story": .wrappedStory,
     ]
     PanelView.initialMode = modes[CommandLine.arguments[idx + 1]] ?? .cards
 }

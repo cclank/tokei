@@ -7,6 +7,7 @@ mod power;
 mod privacy;
 mod snapshot;
 mod store;
+mod wrapped;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -156,6 +157,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             run_collector,
             run_collector_raw,
+            wrapped::save_wrapped,
             set_tray_tooltip,
             set_tray_menu_labels,
             quit_app,

@@ -1,0 +1,54 @@
+.yr-entry, .yr-entry-actions, .yr-print {
+  display: flex;
+  align-items: center;
+}
+.yr-entry {
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 14px 18px;
+  background: linear-gradient(110deg, #1a1d24, #292c34);
+  border: 1px solid #ffffff1f;
+  border-radius: 14px;
+  box-shadow: 0 5px 12px #0002;
+}
+.yr-ticket {
+  position: relative;
+  flex: none;
+  width: 54px;
+  height: 58px;
+  padding-top: 12px;
+  text-align: center;
+  color: #191a1c;
+  background: #f6f4ed;
+  font: 900 17px/1 var(--mono);
+  transform: rotate(-6deg);
+  mask: linear-gradient(black 0 0) center / 100% calc(100% - 7px) no-repeat,
+    conic-gradient(from 135deg at top, black 90deg, transparent 0) top / 9px 6px repeat-x,
+    conic-gradient(from -45deg at bottom, black 90deg, transparent 0) bottom / 9px 6px repeat-x;
+}
+.yr-ticket::after {
+  content: "";
+  display: block;
+  margin: 4px 7px;
+  height: 12px;
+  border-top: 2px dotted;
+  padding-top: 3px;
+  background: repeating-linear-gradient(90deg, #24242a 0 1px, transparent 1px 3px, #24242a 3px 6px, transparent 6px 7px) content-box;
+}
+.yr-entry-copy { flex: 1 1 175px; display: grid; gap: 3px; }
+.yr-entry-copy strong { font-size: 1.2em; }
+.yr-entry-copy span { color: #ffffffad; }
+.yr-entry-actions { gap: 10px; margin-left: auto; }
+.yr-picker, .yr-print {
+  min-height: 34px;
+  border-radius: 8px;
+  border: 1px solid #ffffff25;
+  background: #373a42;
+  padding: 5px 10px;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.yr-print { background: #f6f4ed; color: #1a1d24; gap: 5px; padding-inline: 15px 10px; }
+.yr-print:hover { background: white; }

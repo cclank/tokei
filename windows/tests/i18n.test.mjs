@@ -18,3 +18,20 @@ test("collector labels preserve exact translations, model IDs and nested templat
     await runtime.close();
   }
 });
+
+test("Wrapped uses the Hong Kong overrides with Traditional Chinese fallbacks", async () => {
+  const runtime = await testRuntime();
+  try {
+    const { L, prepareLanguage, matchLanguage, isChinese } = await runtime.load("src/lib/i18n.ts");
+    for (const name of ["zh-HK", "zh_Hant_HK", "yue"]) assert.equal(matchLanguage(name), "zh-Hant-HK");
+    for (const name of ["zh-TW", "zh-MO", "zh-Hant"]) assert.equal(matchLanguage(name), "zh-Hant");
+    assert.equal(matchLanguage("zh-Hans-HK"), "zh");
+    await prepareLanguage("zh-Hant-HK");
+    runtime.pref("appLanguage", "zh-Hant-HK");
+    assert.equal(isChinese(), true);
+    assert.equal(L("年度最常用工具"), "今年最常用工具");
+    assert.equal(L("没有可比较的 %@ 年用量", "2024"), "沒有可供比較的 2024 年用量");
+  } finally {
+    await runtime.close();
+  }
+});

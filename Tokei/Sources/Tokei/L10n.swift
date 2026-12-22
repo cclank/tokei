@@ -10,7 +10,10 @@ import Foundation
 /// 采集器吐出来的标签（额度窗口名、详情标签、「合成」等）同样是中文，
 /// 界面显示时再过一遍 `L()`，采集结果和同步快照本身不带语言。
 enum AppLanguage: String, CaseIterable, Identifiable {
-    case system, zh, en, fr, ja, ko
+    case system, zh
+    case zhHant = "zh-Hant"
+    case zhHK = "zh-Hant-HK"
+    case en, fr, ja, ko
 
     var id: String { rawValue }
 
@@ -20,7 +23,9 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     var optionName: String {
         switch self {
         case .system: return L("跟随系统")
-        case .zh: return "中文" // l10n-ignore
+        case .zh: return "简体中文" // l10n-ignore
+        case .zhHant: return "繁體中文" // l10n-ignore
+        case .zhHK: return "繁體中文（香港）" // l10n-ignore
         case .en: return "English"
         case .fr: return "Français"
         case .ja: return "日本語" // l10n-ignore
@@ -31,11 +36,28 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     /// 实际生效的语言。跟随系统时取 macOS 首选语言，不支持的语言回退英文。
     var resolved: AppLanguage {
         guard self == .system else { return self }
-        let preferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
-        for language in [AppLanguage.zh, .fr, .ja, .ko] where preferred.hasPrefix(language.rawValue) {
-            return language
+        return Self.matching(Locale.preferredLanguages.first ?? "en")
+    }
+
+    var isChinese: Bool {
+        self == .zh || self == .zhHant || self == .zhHK
+    }
+
+    /// Explicit script takes precedence over region. macOS can also list Cantonese (yue).
+    static func matching(_ identifier: String) -> AppLanguage {
+        let parts = identifier.lowercased().replacingOccurrences(of: "_", with: "-")
+            .components(separatedBy: "-").prefix { $0.count != 1 }
+        switch parts.first {
+        case "zh", "yue":
+            if parts.contains("hans") { return .zh }
+            if parts.contains("hk") || parts.first == "yue" { return .zhHK }
+            if parts.contains("hant") || parts.contains("tw") || parts.contains("mo") { return .zhHant }
+            return .zh
+        case "fr": return .fr
+        case "ja": return .ja
+        case "ko": return .ko
+        default: return .en
         }
-        return .en
     }
 
     /// 用户没选过时：系统语言列表里只要有中文就用中文。很多中文用户的 macOS 首选语言
@@ -46,12 +68,15 @@ enum AppLanguage: String, CaseIterable, Identifiable {
            let language = AppLanguage(rawValue: raw) {
             return language
         }
-        let preferred = Locale.preferredLanguages.map { $0.lowercased() }
-        return preferred.contains { $0.hasPrefix("zh") } ? .zh : .system
+        return initialSelection(preferred: Locale.preferredLanguages)
+    }
+
+    static func initialSelection(preferred: [String]) -> AppLanguage {
+        preferred.lazy.map(matching).first(where: { $0.isChinese }) ?? .system
     }
 
     static var current: AppLanguage {
-        if let forced = L10n.forcedLanguage { return forced }
+        if let forced = L10n.forcedLanguage { return forced.resolved }
         return selected.resolved
     }
 }
@@ -63,12 +88,12 @@ enum L10n {
     /// 设置里换了语言。AppKit 那一侧（菜单栏标题、右键菜单）靠它刷新。
     static let languageDidChange = Notification.Name("TokeiLanguageDidChange")
 
-    static var isChinese: Bool { AppLanguage.current == .zh }
+    static var isChinese: Bool { AppLanguage.current.isChinese }
 
     private static let lock = NSLock()
     private static var tables: [AppLanguage: [String: String]] = [:]
 
-    /// 按当前语言取译文：当前语言 → 英文 → 中文原文。
+    /// 香港用語優先，其餘沿用繁體中文。其他語言缺詞時先回退英文。
     /// 法、日、韩的词表允许缺词，缺了先给英文；英文由测试保证齐全。
     static func lookup(_ key: String) -> String {
         lookup(key, language: AppLanguage.current)
@@ -77,6 +102,7 @@ enum L10n {
     private static func lookup(_ key: String, language: AppLanguage) -> String {
         if language == .zh { return key }
         if let value = table(language)[key] { return value }
+        if language == .zhHK, let value = table(.zhHant)[key] { return value }
         if language != .en, let value = table(.en)[key] { return value }
         return key
     }
@@ -139,7 +165,9 @@ enum L10n {
                 Range(match.range(at: $0), in: text).map { data(String(text[$0]), language: language) }
             }
             let translated = lookup(template, language: language)
-            return translated == template ? text : format(translated, args)
+            // The template itself may be spelled identically in both Chinese scripts,
+            // even when its arguments still need translating.
+            return format(translated, args)
         }
         return text
     }

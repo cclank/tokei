@@ -380,7 +380,7 @@ private func nativeToolCard(
                            value: line.id == "copilot" ? extra.replacingOccurrences(of: L("仅输出") + " · ", with: "").replacingOccurrences(of: " Premium Requests", with: "") : extra.replacingOccurrences(of: " Credits", with: ""), tint: tint)
             }
             if let hit = line.hit, hit > 0 {
-                RingMetricCell(value: hit, label: "Cache Hit", tint: tint)
+                RingMetricCell(value: hit, label: L("缓存命中"), tint: tint)
             }
             if let input = line.input, input > 0 {
                 MetricCell(icon: "arrow.down", label: L("输入"), value: Fmt.human(input), tint: tint)

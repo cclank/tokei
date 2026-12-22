@@ -10,6 +10,7 @@ import { FaintDivider, ModelSection, ProjectsSection, ProviderModelSection } fro
 import { DashboardStyles } from "./dashboard/styles";
 import { rangeKeyFor, type DashboardPayload, type ModelCost, type WrappedPeriod } from "./dashboard/types";
 import { WrappedView } from "./dashboard/Wrapped";
+import YearEntry, { type OpenYear } from "./dashboard/year/Entry";
 
 /**
  * Grok Bot 的模型行跟着面板的额度数据走（usage.grok_bot.quota.usage），与额度卡片保持一致；
@@ -54,7 +55,7 @@ function loadPeriod(period: WrappedPeriod, usage: Usage | null) {
   loadDashboard(period, changed);
 }
 
-export default function DashboardPage() {
+export default function DashboardPage({ onOpenYear }: { onOpenYear: OpenYear }) {
   const { usage } = useUsageStore();
   usePrefsVersion();
   const dashboardVersion = useDashboardVersion();
@@ -84,6 +85,7 @@ export default function DashboardPage() {
     return (
       <>
         <DashboardStyles />
+        <YearEntry open={onOpenYear} />
         <div style={{ height: 200, display: "grid", placeItems: "center" }}>
           <span className="spinner" />
         </div>
@@ -99,6 +101,7 @@ export default function DashboardPage() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
       <DashboardStyles />
+      <YearEntry open={onOpenYear} known={base.wrapped_years} />
       {wrapped.total_tokens > 0 && <WrappedView data={wrapped} period={period} onPeriodChange={changePeriod} />}
       {models.length > 0 && (
         <>

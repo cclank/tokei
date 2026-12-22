@@ -198,7 +198,13 @@ struct PanelView: View {
     static var expandModelsForShot = false
     @State private var mode: PanelMode
     @StateObject private var projectTrail = ProjectTrailStore()
-    enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
+    enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings, wrappedStory }
+    @StateObject private var wrappedStory = WrappedStoryModel(year: WrappedStory.year())
+    @State private var storyOrigin: PanelMode = .cards
+    /// The year the story opens on for this visit.
+    @State private var storyYear = WrappedStory.year()
+    /// The year whose receipt banner was dismissed from the main page.
+    @AppStorage(WrappedStoryBanner.dismissedYearKey) private var storyBannerDismissedYear = 0
 
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
          measuring range: RangeKey? = nil, mode: PanelMode? = nil,
@@ -370,7 +376,14 @@ struct PanelView: View {
         case .settings, .quotaHistory: return settingsPanelWidth
         case .cards: return panelWidth
         case .dashboard, .projects: return max(panelWidth, 420)
+        case .wrappedStory: return max(panelWidth, WrappedStoryView.pageWidth)
         }
+    }
+
+    private func openWrappedStory(year: Int) {
+        storyOrigin = mode
+        storyYear = year
+        withAnimation(.easeInOut(duration: 0.35)) { mode = .wrappedStory }
     }
 
     var body: some View {
@@ -454,28 +467,45 @@ struct PanelView: View {
 
     private var panelContent: some View {
         VStack(alignment: .leading, spacing: 13) {
-            header
+            // The story has its own Back, local scope label and sharing controls.
+            if mode != .wrappedStory { header }
             if customDates, let usage = store.usage {
                 DateRangeUsageView(labels: ledgerLabels(for: usage), updated: store.lastUpdated) { customDates = false }
             } else if mode == .quotaHistory {
                 QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail,
                                  measuring: measuring, antigravity: store.usage?.antigravity)
             } else if mode == .dashboard {
-                DashboardView(store: store, measuring: measuring)
+                DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
+            } else if mode == .wrappedStory {
+                WrappedStoryView(model: wrappedStory, initialYear: storyYear, measuring: measuring,
+                                 visible: store.popoverVisible) {
+                    withAnimation(.easeInOut(duration: 0.35)) { mode = storyOrigin }
+                }
+                .fittingPanel(height: scrollable ? maxPanelHeight : nil)
             } else if mode == .projects {
                 ProjectTrailView(store: projectTrail, measuring: measuring)
             } else if mode == .settings {
                 settingsContent
             } else {
+                // The year-end receipt is announced on the main page. Once dismissed it is still
+                // offered from the stats page.
+                if WrappedStory.isInSeason(), storyBannerDismissedYear != WrappedStory.year() {
+                    WrappedStoryBanner(year: WrappedStory.year(), onDismiss: {
+                        withAnimation(.easeInOut(duration: 0.25)) { storyBannerDismissedYear = WrappedStory.year() }
+                    }, action: { openWrappedStory(year: WrappedStory.year()) })
+                }
                 AntigravityRefreshView(state: store.antigravityUpdates) { quota in
                     usageCards(preview: quota)
                 }
             }
             // 内容比面板短时由上面撑满画布，空出来的高度都给这个 Spacer，页脚贴到底边；
             // 内容长时它高度为 0，页脚照旧跟在内容末尾。量尺寸时不撑，不影响自然高度。
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                footer
+            if mode != .wrappedStory {
+                // The regular Copy action shares the selected usage range, not the receipt.
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    footer
+                }
             }
         }
         .padding(Theme.outerPad)
@@ -1038,7 +1068,7 @@ struct PanelView: View {
             }
             if let plan = x.subscription?.label ?? x.plan {
                 HStack {
-                    Text("plan").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+                    Text(L("套餐")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
                     Spacer()
                     Text(plan)
                         .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -1101,7 +1131,7 @@ struct PanelView: View {
             }
             if let plan = x.plan, !plan.isEmpty {
                 HStack {
-                    Text("plan").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+                    Text(L("套餐")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
                     Spacer()
                     Text(plan.replacingOccurrences(of: "LEVEL_", with: ""))
                         .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -1995,7 +2025,7 @@ struct PanelView: View {
                 }
                 if let plan = g.plan, !plan.isEmpty {
                     HStack {
-                        Text("plan").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+                        Text(L("套餐")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
                         Spacer()
                         Text(plan)
                             .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -2726,7 +2756,7 @@ struct PanelView: View {
 
     func modelBadge(_ model: String, tint: Color) -> some View {
         HStack {
-            Text("model").font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
+            Text(L("模型")).font(.system(size: Theme.fontSize(11))).foregroundStyle(Theme.tTertiary)
             Spacer()
             Text(model)
                 .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
@@ -2848,7 +2878,7 @@ struct PanelView: View {
                     MetricCell(icon: metric.icon, label: metric.label,
                                value: metric.value, tint: tint, help: metric.help)
                 case .cacheHit(let value):
-                    RingMetricCell(value: value, label: "Cache Hit", tint: tint)
+                    RingMetricCell(value: value, label: L("缓存命中"), tint: tint)
                 }
             }
         }
@@ -3950,7 +3980,7 @@ struct PanelView: View {
                     .foregroundStyle(Theme.tTertiary)
                     .frame(width: 52, alignment: .leading)
                 Picker(L("z.ai 区域"), selection: $zaiRegion) {
-                    Text("Global").tag("global")
+                    Text(L("国际区")).tag("global")
                     Text("BigModel CN").tag("bigmodel-cn")
                 }
                 .labelsHidden()

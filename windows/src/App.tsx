@@ -15,8 +15,11 @@ import { hideQuickPanel, isQuickSurface, openMainWindow } from "./lib/surface";
 import { Icon } from "./ui/Icon";
 import { Card, CardHeadTrailing } from "./ui/kit";
 import { fill, fs, rgba, T, Theme } from "./ui/theme";
+import { season } from "./pages/dashboard/year/navigation";
 
 const DashboardPage = lazy(() => import("./pages/Dashboard"));
+const YearEntry = lazy(() => import("./pages/dashboard/year/Entry"));
+const YearWrapped = lazy(() => import("./pages/dashboard/year/YearWrapped"));
 const ProjectsPage = lazy(() => import("./pages/Projects"));
 const QuotaHistoryPage = lazy(() => import("./pages/QuotaHistory"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
@@ -25,7 +28,7 @@ function Loading() {
   return <div className="page-loading" role="status"><span className="spinner" /><span>{L("加载中…")}</span></div>;
 }
 
-export type PanelMode = "cards" | "quotaHistory" | "dashboard" | "projects" | "settings";
+export type PanelMode = "cards" | "quotaHistory" | "dashboard" | "projects" | "settings" | "year";
 
 function festiveEmoji(): string | null {
   const d = new Date();
@@ -278,6 +281,11 @@ function Footer({ mode, range, copy, quick = false }: { mode: PanelMode; range: 
 
 function Panel({ ready }: { ready: boolean }) {
   const [mode, setMode] = useState<PanelMode>("cards");
+  const [receipt, setReceipt] = useState(() => ({ year: season().year, years: [] as number[], from: "dashboard" as PanelMode }));
+  const openYear = useCallback((year: number, years: number[]) => {
+    setReceipt({ year, years, from: mode });
+    setMode("year");
+  }, [mode]);
   const [range, setRange] = useState<RangeKey>(() => {
     const value = new URLSearchParams(window.location.search).get("range") as RangeKey;
     return DISPLAY_RANGES.includes(value) ? value : "today";
@@ -295,7 +303,7 @@ function Panel({ ready }: { ready: boolean }) {
   }, [language]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         if (isQuickSurface) void hideQuickPanel();
         else setMode("cards");
       }
@@ -335,7 +343,9 @@ function Panel({ ready }: { ready: boolean }) {
       case "settings":
         return <SettingsPage onClose={closeSettings} />;
       case "dashboard":
-        return <DashboardPage />;
+        return <DashboardPage onOpenYear={openYear} />;
+      case "year":
+        return <YearWrapped initialYear={receipt.year} knownYears={receipt.years} onBack={() => setMode(receipt.from)} />;
       case "projects":
         return <ProjectsPage />;
       case "quotaHistory":
@@ -343,17 +353,19 @@ function Panel({ ready }: { ready: boolean }) {
       default:
         return null;
     }
-  }, [mode, ready, closeSettings]);
+  }, [mode, ready, closeSettings, openYear, receipt]);
   return (
     <div className={`panel${isQuickSurface ? " quick-window" : ""}`}>
       {isQuickSurface ? <QuickHeader range={range} /> : <Header mode={mode} setMode={setMode} />}
       <main className="panel-scroll" ref={scroll}>
         <div className="panel-content">
+          {!isQuickSurface && mode === "cards" && ready && season().featured &&
+            <Suspense fallback={null}><YearEntry home open={openYear} /></Suspense>}
           <Activity mode={isQuickSurface || mode === "cards" ? "visible" : "hidden"}>{home}</Activity>
           <Suspense fallback={<Loading />}>{content}</Suspense>
         </div>
       </main>
-      <Footer mode={mode} range={range} copy={copy} quick={isQuickSurface} />
+      {mode !== "year" && <Footer mode={mode} range={range} copy={copy} quick={isQuickSurface} />}
     </div>
   );
 }

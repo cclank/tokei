@@ -7,7 +7,7 @@ export function human(n: number): string {
   const v = Number(n) || 0;
   // 中文按「亿」进位；其他语言用国际通行的 B（十亿）。
   if (isChinese()) {
-    if (v >= 100_000_000) return `${(v / 100_000_000).toFixed(1)}亿`; // l10n-ignore
+    if (v >= 100_000_000) return `${(v / 100_000_000).toFixed(1)}${currentLanguage() === "zh" ? "亿" : "億"}`; // l10n-ignore
   } else if (v >= 1_000_000_000) {
     return `${(v / 1_000_000_000).toFixed(1)}B`;
   }

@@ -26,10 +26,13 @@ struct DashboardPayload: Decodable {
     let topGrokModels: [ModelCost]
     let topProviderModels: [ModelCost]
     let wrapped: WrappedData
+    /// Calendar years with any local usage, newest first. Empty for payloads without the list.
+    let wrappedYears: [Int]
 
     private enum CodingKeys: String, CodingKey {
         case daily, models, wrapped
         case providerModels = "provider_models"
+        case wrappedYears = "wrapped_years"
     }
 
     init(from decoder: Decoder) throws {
@@ -41,6 +44,7 @@ struct DashboardPayload: Decodable {
         let providers = try values.decodeIfPresent([ModelCost].self, forKey: .providerModels) ?? []
         topProviderModels = Self.topEight(providers.filter { $0.tool != "grok_bot" })
         wrapped = try values.decode(WrappedData.self, forKey: .wrapped)
+        wrappedYears = try values.decodeIfPresent([Int].self, forKey: .wrappedYears) ?? []
     }
 
     static func topEight(_ models: [ModelCost]) -> [ModelCost] {

@@ -1030,3 +1030,6 @@
 "连续用量，耐力惊人。" = "Now that’s a streak.";
 "按自己的节奏来。" = "At your own pace.";
 "有时段记录的 token 占 %@" = "Time known for %@ of tokens";
+
+/* Codex Magpie routing */
+"路由模型未识别" = "Routed model unidentified";

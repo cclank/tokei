@@ -26,14 +26,17 @@ final class Store: ObservableObject {
     /// 正在跑刷新。空态卡片靠它区分「这个区间真没用量」和「还没刷出来」——
     /// 两者长得一模一样，但一个是结论，一个只是还没轮到。
     @Published var isRefreshing = false
+    @Published var antigravityClockNow = Date()
 
     lazy var syncManager = SyncManager()
     let quotaHistory: QuotaHistoryStore
+    let antigravityNotifier: AntigravityRecoveryNotifier
     private let offline: Bool
     let keepAwake = KeepAwake()
     let sitReminder = SitReminder()
     var autoSyncTimer: Timer?
     private var autoSyncStartupWorkItem: DispatchWorkItem?
+    private var removedAntigravityAccounts: [String: Date] = [:]
 
     @AppStorage("showAllDevices") var showAllDevices = true
     @AppStorage("syncEnabled") var syncEnabled = false
@@ -41,6 +44,7 @@ final class Store: ObservableObject {
     private var retryCount = 0
     private var refreshInFlight = false { didSet { isRefreshing = refreshInFlight } }
     private var refreshPending = false
+    private var forceAntigravityQuotaRefreshPending = false
     private var dashboardPrewarmStarted = false
     private var quotaDetailPrewarmPending = false
     /// 上一次刷新开跑的时刻。调度按它算间隔，所以「面板打开顺手刷的那次」
@@ -56,6 +60,14 @@ final class Store: ObservableObject {
             fileURL: FileManager.default.temporaryDirectory
                 .appendingPathComponent("tokei-shot-\(UUID().uuidString)/quota_history.json")
         ) : .shared
+        antigravityNotifier = offline
+            ? AntigravityRecoveryNotifier(
+                stateURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("tokei-shot-\(UUID().uuidString)/antigravity_notifications.json"),
+                defaults: UserDefaults(suiteName: "com.tokei.offline-shot.\(UUID().uuidString)")!,
+                deliver: { _ in }
+            )
+            : AntigravityRecoveryNotifier()
     }
 
     func applyDisplayMode(updateStatusTitle: Bool = true) {
@@ -101,15 +113,16 @@ final class Store: ObservableObject {
         }
     }
 
-    func refresh(prewarmQuotaDetail: Bool = false) {
+    func refresh(forceAntigravityQuota: Bool = false, prewarmQuotaDetail: Bool = false) {
         guard !offline else { return }
         quotaDetailPrewarmPending = quotaDetailPrewarmPending || prewarmQuotaDetail
         if refreshInFlight {
             refreshPending = true
+            forceAntigravityQuotaRefreshPending = forceAntigravityQuotaRefreshPending || forceAntigravityQuota
             return
         }
         refreshInFlight = true
-        performRefresh()
+        performRefresh(forceAntigravityQuota: forceAntigravityQuota)
     }
 
     /// 打开额度曲线页时立刻取数。
@@ -126,10 +139,10 @@ final class Store: ObservableObject {
         QuotaDetailRepository.shared.load(force: true)
     }
 
-    private func performRefresh() {
+    private func performRefresh(forceAntigravityQuota: Bool = false) {
         lastRefreshStartedAt = Date()
         let startedAt = lastRefreshStartedAt
-        DataLoader.load(onAntigravity: { [weak self] quota in
+        DataLoader.load(forceAntigravityQuota: forceAntigravityQuota, onAntigravity: { [weak self] quota in
             self?.antigravityUpdates.quota = quota
         }) { [weak self] u in
             guard let self = self else { return }
@@ -155,7 +168,17 @@ final class Store: ObservableObject {
                 self.finishRefresh()
                 return
             }
-            self.prepareRefreshedUsage(local, startedAt: startedAt)
+            var filteredLocal = local
+            if !self.removedAntigravityAccounts.isEmpty {
+                filteredLocal.antigravity.other_accounts.removeAll { snapshot in
+                    guard let removedAt = self.removedAntigravityAccounts[snapshot.id] else { return false }
+                    return startedAt <= removedAt
+                }
+                self.removedAntigravityAccounts = self.removedAntigravityAccounts.filter { _, removedAt in
+                    startedAt <= removedAt
+                }
+            }
+            self.prepareRefreshedUsage(filteredLocal, startedAt: startedAt)
         }
     }
 
@@ -198,6 +221,7 @@ final class Store: ObservableObject {
         DashboardRepository.shared.sourceDidRefresh()
         recordQuotaHistory(local, claudeQuotaSource: allDevices)
         applyDisplayMode(updateStatusTitle: false)
+        checkAntigravityRecoveryNotifications()
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         lastUpdated = L("更新 %@", formatter.string(from: Date()))
@@ -220,8 +244,10 @@ final class Store: ObservableObject {
 
     private func finishRefresh() {
         if refreshPending {
+            let forceAntigravity = forceAntigravityQuotaRefreshPending
             refreshPending = false
-            performRefresh()
+            forceAntigravityQuotaRefreshPending = false
+            performRefresh(forceAntigravityQuota: forceAntigravity)
         } else {
             refreshInFlight = false
         }
@@ -295,6 +321,26 @@ final class Store: ObservableObject {
         }
     }
 
+    func checkAntigravityRecoveryNotifications(now: Date = Date()) {
+        guard !offline else { return }
+        let accounts = localUsage?.antigravity.other_accounts ?? []
+        guard !accounts.isEmpty else { return }
+        antigravityClockNow = now
+        antigravityNotifier.process(otherAccounts: accounts, now: now)
+    }
+
+    func removeAntigravityAccount(_ account: String) {
+        let key = account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        removedAntigravityAccounts[key] = Date()
+        localUsage?.antigravity.other_accounts.removeAll { $0.id == key }
+        allDevicesUsage?.antigravity.other_accounts.removeAll { $0.id == key }
+        usage?.antigravity.other_accounts.removeAll { $0.id == key }
+        DataLoader.removeAntigravityAccount(account) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
     func startAutoSync(minutes: Int) {
         guard !offline else { return }
         guard syncEnabled else { stopAutoSync(); return }
@@ -342,6 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let popoverAnchor = PopoverAnchor()
     private var anchorWindowObservers: [NSObjectProtocol] = []
     private var anchorSpaceObserver: NSObjectProtocol?
+    private var lastAntigravityCheckAt = Date.distantPast
     private var menuBarCycleObserver: AnyCancellable?
     private var measurementObservers = Set<AnyCancellable>()
     private var tallestCardRange: RangeKey = .year
@@ -453,6 +500,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 越是盯着面板翻看越不更新。这里每 2 秒空转一次，到点了才真去刷。
         let tick = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             guard let self = self else { return }
+            let now = Date()
+            if now.timeIntervalSince(self.lastAntigravityCheckAt) >= 15 {
+                self.lastAntigravityCheckAt = now
+                self.store.checkAntigravityRecoveryNotifications(now: now)
+            }
             // 想要的节奏，再按上次耗时退避：一次刷新至少要留出同样长的空闲，
             // 否则扫描慢的机器上刷新会连成一片。快的机器不受影响。
             let wanted = self.store.popoverVisible
@@ -751,6 +803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidShow(_ notification: Notification) {
         store.popoverVisible = true
+        store.antigravityClockNow = Date()
     }
 
     func popoverDidClose(_ notification: Notification) {

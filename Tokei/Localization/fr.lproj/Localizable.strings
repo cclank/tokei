@@ -904,3 +904,32 @@
 "%@ 亿 token" = "%@ × 100 M tokens";
 "%@ 万亿 token" = "%@ × 1 000 Md tokens";
 "单日 %@ 亿 token" = "%@ × 100 M en un jour";
+
+/* Antigravity multi-account monitor */
+"%@ · %@ 重置" = "%@ · réinit. %@";
+"%@ 个可切回" = "%@ prêt(s)";
+"%@ 到点通知" = "Alerte à %@";
+"%@ 的 %@ 额度已重置，可切换账号使用。" = "Le quota %2$@ de %1$@ est réinitialisé. Vous pouvez rebasculer.";
+"Antigravity 额度恢复通知" = "Alertes de reprise Antigravity";
+"Tokei · Antigravity 额度已恢复" = "Tokei · Quota Antigravity prêt";
+"上次记录 %@" = "Enregistré à %@";
+"从本机快照移除此账号" = "Supprimer ce compte des instantanés locaux";
+"其他账号（本机快照）" = "Autres comptes (local)";
+"冷却中" = "En pause";
+"到点通知已关" = "Alertes coupées";
+"到点通知已开" = "Alertes activées";
+"受周额度限制" = "Limité par le quota hebdo";
+"可用" = "Disponible";
+"周耗尽" = "Hebdo épuisé";
+"周耗尽 · %@" = "Hebdo épuisé · %@";
+"周重置时通知" = "Alerte au renouvellement hebdo";
+"已切走的其他账号 5h 冷却或周额度到达重置时间时弹窗提醒；仅读本机快照，不联网轮询。" = "Affiche une alerte lorsqu'un autre compte enregistré termine son délai de 5 h ou son renouvellement hebdomadaire. Lecture locale uniquement, sans requête réseau.";
+"已恢复" = "Prêt";
+"已重置（%@）" = "Réinitialisé (%@)";
+"当前" = "Actuel";
+"收起多余账号" = "Réduire les comptes";
+"显示账号" = "Afficher le compte";
+"移除" = "Supprimer";
+"还有 %@ 个账号 · 展开全部" = "%@ de plus · Tout afficher";
+"隐藏账号" = "Masquer le compte";
+"额度恢复通知" = "Alertes de reprise du quota";

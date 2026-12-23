@@ -29,6 +29,7 @@ final class DataLoader {
 
     private static let lastUsageURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".tokei/last_usage.json")
+    private static let lastUsageLock = NSLock()
 
     private static func syncToUserDir(from resourceDir: String) {
         let dest = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tokei")
@@ -548,9 +549,17 @@ final class DataLoader {
         return nil
     }
 
-    static func load(onAntigravity: @escaping (ProviderQuotaStat) -> Void, _ completion: @escaping (Usage?) -> Void) {
+    static func load(
+        forceAntigravityQuota: Bool = false,
+        onAntigravity: @escaping (ProviderQuotaStat) -> Void = { _ in },
+        _ completion: @escaping (Usage?) -> Void
+    ) {
         DispatchQueue.global(qos: .utility).async {
-            let usage = runScript(args: ["--json", "--no-sync-snapshot", "--stream-antigravity"]) { pipe in
+            var args = ["--json", "--no-sync-snapshot", "--stream-antigravity"]
+            if forceAntigravityQuota {
+                args.append("--force-antigravity-quota")
+            }
+            let usage = runScript(args: args) { pipe in
                 UsageRefreshOutput.read(from: pipe) { data in
                     guard let quota = try? JSONDecoder().decode(ProviderQuotaStat.self, from: data),
                           quota.available, quota.accounts?.isEmpty == false else { return }
@@ -610,6 +619,8 @@ final class DataLoader {
     }
 
     private static func persistCachedUsage(_ data: Data) {
+        lastUsageLock.lock()
+        defer { lastUsageLock.unlock() }
         do {
             try FileManager.default.createDirectory(
                 at: lastUsageURL.deletingLastPathComponent(),
@@ -622,6 +633,48 @@ final class DataLoader {
             )
         } catch {
             fputs("Tokei usage cache write failed: \(error)\n", stderr)
+        }
+    }
+
+    static func removeAntigravityAccount(_ account: String, completion: ((Bool) -> Void)? = nil) {
+        let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            removeAntigravityAccountFromCachedUsage(trimmed.lowercased())
+            let result = runScriptRaw(args: ["--remove-antigravity-account", trimmed], timeout: 15)
+            let ok = !result.timedOut && result.exitCode == 0
+            if !ok {
+                fputs("Tokei remove antigravity account failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n\(result.stderr)\n", stderr)
+            }
+            DispatchQueue.main.async { completion?(ok) }
+        }
+    }
+
+    private static func removeAntigravityAccountFromCachedUsage(_ lowercasedAccount: String) {
+        lastUsageLock.lock()
+        defer { lastUsageLock.unlock() }
+        guard let data = try? Data(contentsOf: lastUsageURL),
+              var raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var antigravity = raw["antigravity"] as? [String: Any],
+              let others = antigravity["other_accounts"] as? [[String: Any]] else { return }
+        let filtered = others.filter { item in
+            let acct = (item["account"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return acct != lowercasedAccount
+        }
+        guard filtered.count != others.count else { return }
+        antigravity["other_accounts"] = filtered
+        raw["antigravity"] = antigravity
+        if let updated = try? JSONSerialization.data(withJSONObject: raw) {
+            try? updated.write(to: lastUsageURL, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: lastUsageURL.path
+            )
         }
     }
 

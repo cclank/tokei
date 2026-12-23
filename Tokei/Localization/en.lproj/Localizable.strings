@@ -1030,3 +1030,32 @@
 "连续用量，耐力惊人。" = "Now that’s a streak.";
 "按自己的节奏来。" = "At your own pace.";
 "有时段记录的 token 占 %@" = "Time known for %@ of tokens";
+
+/* Antigravity multi-account monitor */
+"%@ · %@ 重置" = "%@ · resets %@";
+"%@ 个可切回" = "%@ ready";
+"%@ 到点通知" = "Alert at %@";
+"%@ 的 %@ 额度已重置，可切换账号使用。" = "%@ %@ quota has reset. Ready to switch back.";
+"Antigravity 额度恢复通知" = "Antigravity Recovery Alerts";
+"Tokei · Antigravity 额度已恢复" = "Tokei · Antigravity Quota Ready";
+"上次记录 %@" = "Recorded %@";
+"从本机快照移除此账号" = "Remove this account from local snapshots";
+"其他账号（本机快照）" = "Other accounts (local)";
+"冷却中" = "Cooling";
+"到点通知已关" = "Alerts off";
+"到点通知已开" = "Alerts on";
+"受周额度限制" = "Blocked by weekly limit";
+"可用" = "Available";
+"周耗尽" = "Weekly out";
+"周耗尽 · %@" = "Weekly out · %@";
+"周重置时通知" = "Alert on weekly reset";
+"已切走的其他账号 5h 冷却或周额度到达重置时间时弹窗提醒；仅读本机快照，不联网轮询。" = "Show an alert when another cached account finishes its 5h cooldown or weekly reset. Reads local snapshots only; never polls online.";
+"已恢复" = "Ready";
+"已重置（%@）" = "Reset (%@)";
+"当前" = "Current";
+"收起多余账号" = "Show fewer accounts";
+"显示账号" = "Show account";
+"移除" = "Remove";
+"还有 %@ 个账号 · 展开全部" = "%@ more · Show all";
+"隐藏账号" = "Hide account";
+"额度恢复通知" = "Quota Recovery Alerts";

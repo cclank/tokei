@@ -76,14 +76,58 @@ final class SitReminder: ObservableObject {
     }
 }
 
-// 屏幕右上角浮窗提醒(无边框 NSPanel + SwiftUI),4.5 秒后自动淡出。
+// 屏幕右上角浮窗提醒(无边框 NSPanel + SwiftUI),自动淡出并支持排队展示。
 enum ReminderHUD {
-    private static var panel: NSPanel?
+    private struct Item {
+        let title: String
+        let body: String
+        let tint: Color
+        let duration: TimeInterval
+    }
 
-    static func show(title: String, body: String) {
+    private static var panel: NSPanel?
+    private static var dismissWorkItem: DispatchWorkItem?
+    private static var queue: [Item] = []
+
+    static func show(
+        title: String,
+        body: String,
+        tint: Color = Theme.claude,
+        duration: TimeInterval = 4.5
+    ) {
+        queue.removeAll()
+        present(Item(title: title, body: body, tint: tint, duration: duration))
+    }
+
+    static func enqueue(
+        title: String,
+        body: String,
+        tint: Color = Theme.claude,
+        duration: TimeInterval = 5.5
+    ) {
+        let item = Item(title: title, body: body, tint: tint, duration: duration)
+        if panel != nil {
+            queue.append(item)
+            return
+        }
+        present(item)
+    }
+
+    private static func present(_ item: Item) {
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
         panel?.close()
-        let w: CGFloat = 320, h: CGFloat = 80
-        let host = NSHostingView(rootView: ReminderHUDView(title: title, message: body))
+        panel = nil
+
+        let w: CGFloat = 320
+        let host = NSHostingView(rootView: ReminderHUDView(
+            title: item.title,
+            message: item.body,
+            tint: item.tint,
+            onDismiss: { dismissNow() }
+        ))
+        let measured = host.fittingSize
+        let h = max(80, ceil(measured.height))
         host.frame = NSRect(x: 0, y: 0, width: w, height: h)
         let p = NSPanel(contentRect: host.frame,
                         styleMask: [.borderless, .nonactivatingPanel],
@@ -104,26 +148,51 @@ enum ReminderHUD {
             ctx.duration = 0.25
             p.animator().alphaValue = 1
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) {
+        let workItem = DispatchWorkItem { [weak p] in
+            guard let p, panel === p else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.4
                 p.animator().alphaValue = 0
             }, completionHandler: {
                 p.close()
-                if panel === p { panel = nil }
+                if panel === p {
+                    panel = nil
+                    showNextIfNeeded()
+                }
             })
         }
+        dismissWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + item.duration, execute: workItem)
+    }
+
+    private static func dismissNow() {
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
+        if let current = panel {
+            current.close()
+            panel = nil
+        }
+        showNextIfNeeded()
+    }
+
+    private static func showNextIfNeeded() {
+        guard !queue.isEmpty else { return }
+        let next = queue.removeFirst()
+        present(next)
     }
 }
 
 struct ReminderHUDView: View {
     var title: String
     var message: String
+    var tint: Color = Theme.claude
+    var onDismiss: (() -> Void)? = nil
+
     var body: some View {
         HStack(spacing: 11) {
             ZStack {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(LinearGradient(colors: [Theme.claude, Theme.claude.opacity(0.7)],
+                    .fill(LinearGradient(colors: [tint, tint.opacity(0.7)],
                                          startPoint: .topLeading, endPoint: .bottomTrailing))
                 Image(systemName: "timer").font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(.white)
@@ -137,12 +206,15 @@ struct ReminderHUDView: View {
             Spacer(minLength: 0)
         }
         .padding(12)
-        .frame(width: 320, height: 80, alignment: .leading)
+        .frame(width: 320, alignment: .leading)
+        .frame(minHeight: 80)
         .background(VisualEffect())
         .background(Theme.bg)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(Theme.claude.opacity(0.3), lineWidth: 0.75))
+            .strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
+        .contentShape(Rectangle())
+        .onTapGesture { onDismiss?() }
         .environment(\.colorScheme, .dark)
     }
 }

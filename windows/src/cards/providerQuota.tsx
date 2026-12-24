@@ -59,6 +59,7 @@ export interface ProviderQuotaStat {
     status: "complete" | "partial" | "unavailable";
     reported_events?: number;
     received_events?: number;
+    accepted_events?: number;
     latest_day?: string;
     latest_usage?: TokenUsageRange;
     complete_from_day?: string;

@@ -80,10 +80,13 @@ struct ProviderQuotaModelCheck {
           "quota": {
             "available": true,
             "plan": "X Premium+",
+            "usage_fetch": {"status":"partial","reported_events":287,"received_events":230,"accepted_events":226},
             "windows": [{"id": "grok-bot-period", "title": "本周期额度", "used_pct": 12.5}]
           }
         }
         """.utf8))
+        try expect(grokBot.quota.usage_fetch?.gapLabel?.contains("226 / 287") == true,
+                   "Grok Bot counts unique records in this fetch only")
         try expect(grokBot.ranges.today.calls == 2, "Grok Bot response count")
         try expect(grokBot.ranges.today.tools == 1, "Grok Bot tool count")
         try expect(grokBot.quota.windows.first?.used_pct == 12.5, "Grok Bot quota")

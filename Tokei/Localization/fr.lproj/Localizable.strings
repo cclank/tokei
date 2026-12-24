@@ -937,3 +937,5 @@
 "预计已重置（%@）" = "Réinitialisation estimée (%@)";
 "Tokei · Antigravity 预计重置" = "Tokei · Réinitialisation Antigravity prévue";
 "%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ a peut-être été réinitialisé. Vérifiez dans ce compte.";
+"模型未提供" = "Modèle non fourni";
+"本次明细 %@ / %@ 条" = "Relevé · %@ sur %@ évènements";

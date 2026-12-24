@@ -2121,6 +2121,7 @@ struct PanelView: View {
         let hasActivity = r.sessions > 0 || r.calls > 0 || r.turns > 0
         let hasSelectedUsage = usage.totalTokens > 0 || usage.requests > 0
         let usageStatus = stat.quota.usage_fetch?.status
+        let gapLabel = stat.quota.stale ? nil : stat.quota.usage_fetch?.gapLabel
         let quotaUpdated = stat.quota.available && !stat.quota.stale && stat.quota.source == "grok-bot-api"
         let recentUsage: TokenUsageRange? = {
             guard displayedRange == .today, !hasSelectedUsage, usageStatus != "complete",
@@ -2156,7 +2157,7 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                 } else if !stat.quota.stale && usageStatus == "partial" {
-                    Text(L("本次官方用量明细可能不全"))
+                    Text(gapLabel ?? L("本次官方用量明细可能不全"))
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                 }
@@ -2196,6 +2197,11 @@ struct PanelView: View {
             }
             if !hasUsage && (hasActivity || quotaUpdated) {
                 Text(grokBotActivityCaption(stat.quota))
+                    .font(.system(size: Theme.fontSize(8.5)))
+                    .foregroundStyle(Theme.tTertiary)
+            }
+            if let gapLabel, !hasUsage || recentUsage != nil {
+                Text(gapLabel)
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
             }

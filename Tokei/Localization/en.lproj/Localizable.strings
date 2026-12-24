@@ -1063,3 +1063,5 @@
 "预计已重置（%@）" = "Estimated reset (%@)";
 "Tokei · Antigravity 预计重置" = "Tokei · Expected Antigravity reset";
 "%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ may have reset. Switch back to confirm.";
+"模型未提供" = "Model not reported";
+"本次明细 %@ / %@ 条" = "This fetch · %@ of %@ events";

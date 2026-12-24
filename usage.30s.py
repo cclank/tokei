@@ -9539,7 +9539,7 @@ def _provider_usage_int(value):
     return number if number is not None and number >= 0 else 0
 
 
-def _provider_usage_from_days(days, *, bounds=None, limited_coverage=None):
+def _provider_usage_from_days(days, *, bounds=None, limited_coverage=None, unknown_label=None):
     bounds = bounds or range_bounds()
     buckets = {
         key: {"tokens": 0, "in": 0, "out": 0, "cr": 0, "cw": 0,
@@ -9589,7 +9589,7 @@ def _provider_usage_from_days(days, *, bounds=None, limited_coverage=None):
     for range_key, bucket in buckets.items():
         formatted = {}
         for raw_name, usage in bucket.pop("models").items():
-            display_name = nice_model(raw_name)
+            display_name = unknown_label if unknown_label and raw_name == "unknown" else nice_model(raw_name)
             model = formatted.setdefault(
                 display_name,
                 {"name": display_name, "tokens": 0, "in": 0, "out": 0,
@@ -9933,7 +9933,7 @@ def _cursor_plan_name(raw):
     return f"Cursor {value}"
 
 
-def _normalize_cursor_usage_events(events, *, bounds=None):
+def _normalize_cursor_usage_events(events, *, bounds=None, unknown_label=None):
     days = {}
     for event in events if isinstance(events, list) else []:
         if not isinstance(event, dict):
@@ -9981,7 +9981,7 @@ def _normalize_cursor_usage_events(events, *, bounds=None):
         model["cost"] += cost
         for field, value in components.items():
             model[field] += value
-    return _provider_usage_from_days(days, bounds=bounds)
+    return _provider_usage_from_days(days, bounds=bounds, unknown_label=unknown_label)
 
 
 def _cursor_boundary_overlap(previous, current):
@@ -10338,10 +10338,11 @@ def _merge_grok_bot_provider_days(cache, provider_quotas, cache_key):
             "updated": None, "stale": True,
         }
     bounds = range_bounds()
-    quota["usage"] = _provider_usage_from_days(days, bounds=bounds)
+    quota["usage"] = _provider_usage_from_days(days, bounds=bounds, unknown_label="模型未提供")
     usage_fetch = quota.get("usage_fetch") or {"status": "unavailable"}
     latest_day = max(days)
-    latest_usage = _provider_usage_from_days({latest_day: days[latest_day]}, bounds=bounds)["ranges"]["all"]
+    latest_usage = _provider_usage_from_days(
+        {latest_day: days[latest_day]}, bounds=bounds, unknown_label="模型未提供")["ranges"]["all"]
     quota["usage_fetch"] = dict(usage_fetch, latest_day=latest_day, latest_usage=latest_usage)
     provider_quotas["grok_bot"] = quota
 
@@ -10590,11 +10591,18 @@ def _grok_bot_merge_events(payload, *, expected_identity=None):
                     continue
                 if moment.year != year or moment < start:
                     continue
+                counters = event.get("tokenUsage")
+                if (not isinstance(counters, dict) or not any(_provider_usage_int(counters.get(k)) for k in
+                        ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))):
+                    continue
                 key = _grok_bot_event_key(event)
                 if key in seen:
                     continue
                 seen.add(key)
                 by_day.setdefault(moment.date().isoformat(), []).append(event)
+            # Count only this response, before older saved days are merged.
+            # A malformed/duplicate row must not authorize deleting prior history.
+            fetch["accepted_events"] = len(seen)
             complete = reported == len(events) == len(seen)
             fetch["status"] = "complete" if complete else "partial"
             first_full_day_key = first_full_day.isoformat()
@@ -10776,7 +10784,7 @@ def _grok_bot_usage_from_bridge(payload):
             continue
         seen.add(marker)
         unique.append(event)
-    usage = _normalize_cursor_usage_events(unique)
+    usage = _normalize_cursor_usage_events(unique, unknown_label="模型未提供")
     all_range = (usage.get("ranges") or {}).get("all") if isinstance(usage, dict) else None
     if isinstance(all_range, dict):
         all_range["coverage"] = "本年"

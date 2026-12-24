@@ -1210,9 +1210,17 @@ struct GrokBotUsageFetch: Codable {
     let status: String
     let reported_events: Int?
     let received_events: Int?
+    let accepted_events: Int?
     let latest_day: String?
     let latest_usage: TokenUsageRange?
     let complete_from_day: String?
+
+    var gapLabel: String? {
+        guard status == "partial", let reported = reported_events,
+              let accepted = accepted_events ?? received_events,
+              accepted >= 0, reported > accepted else { return nil }
+        return L("本次明细 %@ / %@ 条", accepted, reported)
+    }
 }
 
 struct ProviderQuotaStat: Codable {

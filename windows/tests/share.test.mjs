@@ -91,6 +91,13 @@ test("Grok Bot shows missing usage separately from authorization and quota", () 
   assert.match(partial, /额度已更新 · 该时段用量明细暂不可用/);
   assert.match(partial, /90%/);
   assert.doesNotMatch(partial, /授权后显示/);
+  assert.match(partial, /本次明细 226 \/ 287 条/);
+  const counted = render({ ...quota, usage_fetch: { status: "partial", accepted_events: 1,
+    received_events: 3, reported_events: 3 }, usage: { ranges: { today: r } } });
+  assert.equal(counted.match(/本次明细 1 \/ 3 条/g)?.length, 1);
+  assert.doesNotMatch(counted, /本次官方用量明细可能不全/);
+  assert.doesNotMatch(render({ ...quota, stale: true, usage_fetch: { status: "partial",
+    reported_events: 287, received_events: 226 } }), /本次明细/);
   assert.match(render({ ...quota, usage_fetch: { status: "complete" } }), /该时段暂无官方用量记录/);
   assert.match(render(quota, {}), /额度已更新 · 该时段用量明细暂不可用/);
   assert.match(render({ ...quota, stale: true }), /本地活动 · 该时段用量明细暂不可用/);

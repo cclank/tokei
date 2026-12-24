@@ -581,9 +581,9 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
         self.assertEqual(quota["usage"]["ranges"]["yesterday"]["tokens"], 90)
         today = quota["usage"]["ranges"]["today"]
         self.assertEqual((today["tokens"], today["requests"]), (180, 3))
-        self.assertTrue(any(m["name"] == "未知" and m["tokens"] == 30 for m in today["models"]))
+        self.assertTrue(any(m["name"] == "模型未提供" and m["tokens"] == 30 for m in today["models"]))
         self.assertEqual(quota["usage_fetch"], {
-            "status": "partial", "reported_events": 4, "received_events": 2,
+            "status": "partial", "reported_events": 4, "received_events": 2, "accepted_events": 2,
             "latest_day": self.today.isoformat(),
         })
 
@@ -620,6 +620,27 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
         ranges = quotas["grok_bot"]["usage"]["ranges"]
         self.assertEqual(ranges["today"]["tokens"], 20)
         self.assertEqual(ranges["yesterday"]["tokens"], 150)
+
+    def test_issue_145_count_is_per_fetch_not_archive_and_never_guesses_missing_usage(self):
+        rows = [dict(self.event(self.today, 1), eventKey=f"row-{i}") for i in range(226)]
+        del rows[0]["model"]
+        payload = dict(self.payload(self.today, rows), totalUsageEventsCount=287)
+        for _ in range(2):
+            data = USAGE._grok_bot_provider_data(self.merge(payload))
+            fetch = data["usage_fetch"]
+            self.assertEqual((fetch["status"], fetch["accepted_events"], fetch["reported_events"]),
+                             ("partial", 226, 287))
+            self.assertEqual(fetch["latest_day"], self.today.isoformat())
+            self.assertEqual(data["usage"]["ranges"]["today"]["tokens"], 226)
+        # Even a full-size reply containing a duplicate and a row without use
+        # cannot replace the previous valid event history.
+        bad = [rows[1], rows[1], dict(self.event(self.today, 0), eventKey="empty")]
+        data = USAGE._grok_bot_provider_data(self.merge(self.payload(self.today, bad)))
+        fetch = data["usage_fetch"]
+        self.assertEqual((fetch["status"], fetch["received_events"], fetch["accepted_events"]), ("partial", 3, 1))
+        self.assertEqual(data["usage"]["ranges"]["today"]["tokens"], 226)
+        self.assertEqual(USAGE._normalize_cursor_usage_events([rows[0]])["ranges"]["today"]["models"][0]["name"],
+                         "未知", "Cursor has a separate display policy")
 
     def test_fresh_quota_distinguishes_complete_empty_from_missing_detail(self):
         for reported, expected in ((0, "complete"), (287, "partial")):

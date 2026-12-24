@@ -430,6 +430,11 @@ function GrokBotCard({ ctx }: { ctx: CardContext }) {
   const quotaEnabled = ctx.pref("grokBotQuotaEnabled", false);
   const fetch = quota.usage_fetch;
   const usageStatus = fetch?.status;
+  const accepted = fetch?.accepted_events ?? fetch?.received_events ?? -1;
+  const reported = fetch?.reported_events ?? 0;
+  const gapLabel = !quota.stale && usageStatus === "partial"
+    && Number.isSafeInteger(accepted) && Number.isSafeInteger(reported) && accepted >= 0 && reported > accepted
+    ? L("本次明细 %@ / %@ 条", accepted, reported) : undefined;
   const quotaUpdated = quota.available && !quota.stale && quota.source === "grok-bot-api";
   const recentUsage = display.key === "today" && !hasSelectedUsage && usageStatus !== "complete"
     && fetch?.latest_day && fetch.latest_usage && totalTokens(fetch.latest_usage) > 0
@@ -465,7 +470,7 @@ function GrokBotCard({ ctx }: { ctx: CardContext }) {
             periodLabel={recentUsage ? fetch?.latest_day : displayedLabel} />
           {recentUsage && <Caption size={8.5} text={L("今日 Token 明细待更新")} />}
           {!recentUsage && usageStatus === "unavailable" && <Caption size={8.5} text={L("官方用量暂未更新 · 显示已保存的记录")} />}
-          {!recentUsage && !quota.stale && usageStatus === "partial" && <Caption size={8.5} text={L("本次官方用量明细可能不全")} />}
+          {!recentUsage && !quota.stale && usageStatus === "partial" && <Caption size={8.5} text={gapLabel ?? L("本次官方用量明细可能不全")} />}
           {hasActivity && <Caption size={8.5} text={recentUsage
             ? L("今日本地记录 · %@ 条消息 · %@ 次响应", r.turns, r.calls)
             : L("本地记录 · %@ 条消息 · %@ 次响应", r.turns, r.calls)} />}
@@ -480,6 +485,7 @@ function GrokBotCard({ ctx }: { ctx: CardContext }) {
         !quota.available && <EmptyHint />
       )}
       {!hasUsage && (hasActivity || quotaUpdated) && <Caption size={8.5} text={activityCaption} />}
+      {gapLabel && (!hasUsage || recentUsage) && <Caption size={8.5} text={gapLabel} />}
       {quota.available ? (
         <>
           {(hasActivity || hasUsage) && <ThinDivider />}

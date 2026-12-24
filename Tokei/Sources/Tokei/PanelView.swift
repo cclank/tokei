@@ -292,7 +292,8 @@ struct PanelView: View {
     @AppStorage("grokBotQuotaEnabled") private var grokBotQuotaEnabled = false
     /// 默认关闭：开启后仅查询千问办公桌面端暴露在本机回环地址上的额度接口。
     @AppStorage("qwenWorkQuotaEnabled") private var qwenWorkQuotaEnabled = false
-    @AppStorage(AntigravityRecoveryNotifier.enabledKey) private var antigravityRecoveryNotifOn = true
+    @AppStorage(AntigravityRecoveryNotifier.historyKey) private var antigravityHistoryOn = false
+    @AppStorage(AntigravityRecoveryNotifier.enabledKey) private var antigravityRecoveryNotifOn = false
     @AppStorage("doubaoWorkQuotaEnabled") private var doubaoWorkQuotaEnabled = false
     @AppStorage("openCodeGoQuotaEnabled") private var openCodeGoQuotaEnabled = false
     /// 默认关闭：仅在 Desktop 缓存不可用时复用 Claude Code CLI 登录态查询官方额度。
@@ -1304,7 +1305,7 @@ struct PanelView: View {
             return nil
         })
         let otherAccounts = quota.other_accounts.filter { snap in
-            !activeKeys.contains(snap.account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            antigravityHistoryOn && !activeKeys.contains(snap.account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                 && !activeKeys.contains(snap.id.lowercased())
         }
         let hasAvailableAccount = activeAccounts.contains(where: \.available)
@@ -1660,7 +1661,7 @@ struct PanelView: View {
                 }
                 Spacer(minLength: 4)
                 if readyCount > 0 {
-                    Text(L("%@ 个可切回", readyCount))
+                    Text(L("%@ 个预计可用", readyCount))
                         .font(.system(size: Theme.fontSize(9), weight: .medium))
                         .foregroundStyle(Color(red: 0.43, green: 0.91, blue: 0.72))
                 } else {
@@ -1901,7 +1902,7 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(9), design: .monospaced))
                 }
                 .foregroundStyle(Theme.tTertiary)
-            case .recovered, .available:
+            case .recovered, .available, .unknown:
                 if let updated = evaluation.snapshot.updated {
                     Text(L("上次记录 %@", AntigravityAccountMonitor.hourMinute(updated)))
                         .font(.system(size: Theme.fontSize(9), design: .monospaced))
@@ -4856,20 +4857,26 @@ struct PanelView: View {
 
     var settingsAntigravityNotificationSection: some View {
         settingsSection("bell.badge", L("额度恢复通知")) {
-            settingsToggleRow(L("Antigravity 额度恢复通知"), isOn: $antigravityRecoveryNotifOn)
-                .onChange(of: antigravityRecoveryNotifOn) { enabled in
+            settingsToggleRow(L("保存 Antigravity 离线账号额度"), isOn: $antigravityHistoryOn)
+                .onChange(of: antigravityHistoryOn) { enabled in
                     if enabled {
-                        store.checkAntigravityRecoveryNotifications()
+                        store.refresh()
+                    } else {
+                        antigravityRecoveryNotifOn = false
+                        store.clearAntigravityHistory()
                     }
                 }
+            if antigravityHistoryOn {
+                settingsToggleRow(L("Antigravity 额度恢复通知"), isOn: $antigravityRecoveryNotifOn)
+            }
 
-            if antigravityRecoveryNotifOn {
+            if antigravityHistoryOn && antigravityRecoveryNotifOn {
                 settingsActionButton(icon: "bell.badge", title: L("测试提醒")) {
                     store.antigravityNotifier.testNotification()
                 }
             }
 
-            Text(L("已切走的其他账号 5h 冷却或周额度到达重置时间时弹窗提醒；仅读本机快照，不联网轮询。"))
+            Text(L("默认关闭。开启后仅在本机保留账号邮箱、套餐和额度快照，最多 30 天。关闭后清除离线记录。重置时间为估计值。"))
                 .font(.system(size: Theme.fontSize(8.5)))
                 .foregroundStyle(Theme.tTertiary)
                 .fixedSize(horizontal: false, vertical: true)

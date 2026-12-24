@@ -360,8 +360,7 @@ QWENWORK_QUOTA_CACHE = _writable_path("qwenwork_quota_cache.json")
 PROVIDER_QUOTA_CACHE = _writable_path("provider_quota_cache.json")
 ANTIGRAVITY_SCAN_CACHE = _writable_path("antigravity_scan_cache.json")
 ANTIGRAVITY_CREDENTIALS_CACHE = _writable_path("antigravity_credentials.json")
-_DEFAULT_ANTIGRAVITY_ACCOUNTS_CACHE = os.path.join(_USER_DIR, "antigravity_accounts_cache.json")
-ANTIGRAVITY_ACCOUNTS_CACHE = _writable_path("antigravity_accounts_cache.json")
+ANTIGRAVITY_ACCOUNTS_CACHE = os.path.join(_USER_DIR, "antigravity_accounts_cache.json")
 _ANTIGRAVITY_ACCOUNTS_CACHE_LOCK = threading.Lock()
 # IDE 会把语言服务器的 pid / 端口 / CSRF 写进 daemon/ 下的 ls_*.json 或 hub_*.json，
 # Antigravity CLI 也会写进 antigravity-cli/daemon/ 下的 cli_*.json。
@@ -11470,80 +11469,38 @@ def _antigravity_proc_env(pid):
     return {}
 
 
-def _antigravity_cli_child_pids(pid):
-    """只枚举单个已识别 Antigravity CLI 进程的直接子进程，不扫描无关进程。"""
-    if _IS_WINDOWS or not pid or int(pid) <= 0:
-        return []
-    pgrep = next((path for path in ("/usr/bin/pgrep", "/bin/pgrep")
-                  if os.path.isfile(path) and os.access(path, os.X_OK)), None)
-    if not pgrep:
-        return []
-    try:
-        result = subprocess.run(
-            [pgrep, "-P", str(int(pid))],
-            capture_output=True, text=True, timeout=1, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if result.returncode != 0:
-        return []
-    return [int(line) for line in result.stdout.splitlines() if line.strip().isdigit()]
+def _antigravity_local_credential(env):
+    # Only the Antigravity process or this collector can supply this pair.
+    address = env.get("ANTIGRAVITY_LS_ADDRESS")
+    token = env.get("ANTIGRAVITY_CSRF_TOKEN")
+    match = (re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})", address)
+             if isinstance(address, str) else None)
+    if (match and 0 < int(match[1]) <= 65535 and isinstance(token, str)
+            and 0 < len(token) <= 1024 and token.isascii() and token.isprintable()):
+        return token, int(match[1])
+    return None
 
 
 def _discover_antigravity_credentials(processes=None):
-    """发现并缓存 Antigravity 的 CSRF Token 与服务端口。"""
-    # 1. 读取持久化凭据缓存
-    cached_root = _load_json(ANTIGRAVITY_CREDENTIALS_CACHE, {})
-    cached_creds = cached_root.get("credentials") if isinstance(cached_root, dict) and isinstance(cached_root.get("credentials"), dict) else {}
-
-    discovered = {}
-    missing_procs = []
-    for proc in (processes or []):
+    """Only inspect recognized app processes. Never walk other processes or their children."""
+    cached = _load_json(ANTIGRAVITY_CREDENTIALS_CACHE, {})
+    cached = cached.get("credentials") if isinstance(cached, dict) else {}
+    inherited = _antigravity_local_credential(os.environ)
+    found = {}
+    for proc in processes or ():
         if proc.get("csrf_token"):
             continue
-        pid_str = str(proc.get("pid"))
-        if pid_str in cached_creds:
-            c = cached_creds[pid_str]
-            if isinstance(c, dict) and c.get("token"):
-                discovered[proc["pid"]] = (c.get("token"), c.get("port"))
-                continue
-        missing_procs.append(proc)
-
-    # 2. 检查进程自身环境；若为 agy CLI 进程（token 仅注入其拉起的子进程），
-    #    仅在当前已识别的 CLI 进程直接子进程中查找，不扫描系统无关进程。
-    for proc in missing_procs:
-        env = _antigravity_proc_env(proc.get("pid"))
-        t = env.get("ANTIGRAVITY_CSRF_TOKEN")
-        a = env.get("ANTIGRAVITY_LS_ADDRESS")
-        if t:
-            port = _provider_integer(a.split(":")[-1]) if a and ":" in a else None
-            discovered[proc["pid"]] = (t, port)
-            continue
-        if proc.get("kind") != "cli":
-            continue
-        for child_pid in _antigravity_cli_child_pids(proc.get("pid")):
-            child_env = _antigravity_proc_env(child_pid)
-            t = child_env.get("ANTIGRAVITY_CSRF_TOKEN")
-            a = child_env.get("ANTIGRAVITY_LS_ADDRESS")
-            if t:
-                port = _provider_integer(a.split(":")[-1]) if a and ":" in a else None
-                discovered[proc["pid"]] = (t, port)
-                break
-
-    # 3. 当前进程环境变量仅作未命中进程的兜底，不能短路缓存与进程扫描：
-    #    GUI 应用若由旧 agy 会话拉起，会永久继承已退出会话的过期 token/端口。
-    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-    if token:
-        port = _provider_integer(addr.split(":")[-1]) if addr and ":" in addr else None
-        if not processes:
-            discovered[0] = (token, port)
-        else:
-            for proc in processes:
-                if proc.get("csrf_token") or proc["pid"] in discovered:
-                    continue
-                discovered[proc["pid"]] = (token, port)
-
-    return discovered
+        pid = proc["pid"]
+        prior = cached.get(str(pid)) if isinstance(cached, dict) else None
+        pair = _antigravity_local_credential(_antigravity_proc_env(pid))
+        if not pair and isinstance(prior, dict):
+            pair = _antigravity_local_credential({
+                "ANTIGRAVITY_CSRF_TOKEN": prior.get("token"),
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:" + str(prior.get("port")),
+            })
+        if pair or inherited:
+            found[pid] = pair or inherited
+    return found
 
 
 def _antigravity_pid_alive(pid):
@@ -11566,28 +11523,19 @@ def _antigravity_pid_alive(pid):
     return True
 
 
-def _antigravity_port_open(port):
-    """端口上有没有活着的进程在听。只用来否掉过期 LS 地址,不做服务识别。"""
-    import socket
-    try:
-        port = int(port)
-    except (TypeError, ValueError):
-        return False
-    if not 0 < port <= 65535:
-        return False
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
-            return True
-    except OSError:
-        return False
-
-
 def _load_antigravity_hub_daemon(path):
     max_bytes = 64 * 1024
-    if os.path.islink(path) or not os.path.isfile(path):
-        return {}
+    import stat
     try:
-        with open(path, "rb") as handle:
+        before = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > max_bytes:
+            return {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info)
+                    or hasattr(os, "getuid") and info.st_uid != os.getuid()):
+                return {}
             data = handle.read(max_bytes + 1)
         if len(data) <= max_bytes:
             return json.loads(data)
@@ -11606,14 +11554,14 @@ def _antigravity_daemon_credentials():
             name = os.path.basename(path)
             is_hub = name.startswith("hub_")
             is_cli = name.startswith("cli_")
-            data = _load_antigravity_hub_daemon(path) if (is_hub or is_cli) else _load_json(path, {})
+            data = _load_antigravity_hub_daemon(path)
             if not isinstance(data, dict):
                 continue
             pid = _provider_integer(data.get("pid"))
             token = data.get("csrfToken")
             if not pid or not isinstance(token, str) or not token:
                 continue
-            if (is_hub or is_cli) and (len(token) > 1024 or not token.isascii() or not token.isprintable()):
+            if len(token) > 1024 or not token.isascii() or not token.isprintable():
                 continue
             if not _antigravity_pid_alive(pid):
                 continue
@@ -11676,92 +11624,27 @@ def _antigravity_merge_daemon_processes(processes, daemons):
 
 
 def _antigravity_attach_credentials(processes, discovered):
-    """把发现的 token 挂到进程上;LS 端口已经没了或归属其他进程的旧 token 直接丢弃。"""
-    candidates = {}
+    """Bind only the precise, unambiguously owned listener. A reachable port proves nothing."""
+    if not discovered:
+        return {}
+    owners = {}
     for proc in processes:
-        token, port = discovered.get(proc["pid"], discovered.get(0, (None, None)))
-        if token and not proc.get("csrf_token"):
-            candidates[proc["pid"]] = (token, port)
-    # 没有候选 token 就不必为每个进程跑一次 lsof;端点那边用到时会自己补。
-    if candidates:
-        for proc in processes:
-            if proc.get("ports") is None:
-                proc["ports"] = _antigravity_listening_ports(proc["pid"])
-        live_ports = set()
-        port_owners = {}
-        for proc in processes:
-            for listen_port in proc.get("ports") or []:
-                live_ports.add(listen_port)
-                port_owners.setdefault(listen_port, set()).add(proc["pid"])
-        for proc in processes:
-            token, port = candidates.get(proc["pid"], (None, None))
-            if not token:
-                continue
-            stale = bool(port) and port not in live_ports and not _antigravity_port_open(port)
-            if stale:
-                continue
-            owners = port_owners.get(port) if port else None
-            if owners and proc["pid"] not in owners:
-                continue
-            proc["csrf_token"] = token
-            if port:
-                proc["ls_port"] = port
-    saved = {}
+        if proc.get("ports") is None:
+            proc["ports"] = _antigravity_listening_ports(proc["pid"])
+        for port in proc["ports"] or ():
+            owners.setdefault(port, set()).add(proc["pid"])
+    bound = {}
     for proc in processes:
-        if proc.get("csrf_token"):
-            saved[str(proc["pid"])] = {
-                "token": proc["csrf_token"], "port": proc.get("ls_port")}
-    return saved
-
-
-def record_antigravity_credentials(env=None):
-    """将当前环境（如 agy SessionStart/PreToolUse hook）中的 Antigravity CLI 凭据写入本机缓存。"""
-    source = os.environ if env is None else env
-    token = str(source.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    if not token:
-        return False
-    addr = str(source.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
-    port = _provider_integer(addr.split(":")[-1]) if addr and ":" in addr else None
-    target_pid = None
-    if port and 0 < port <= 65535:
-        try:
-            output = _windows_powershell(
-                "Get-CimInstance Win32_Process | Where-Object CommandLine | "
-                "ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }"
-            ) if _IS_WINDOWS else subprocess.run(
-                ["/bin/ps", "-ax", "-o", "pid=,command="],
-                capture_output=True, text=True, timeout=2, check=False).stdout
-        except (OSError, subprocess.SubprocessError):
-            output = ""
-        for proc in _antigravity_process_infos(output):
-            if proc.get("kind") != "cli":
-                continue
-            if port in _antigravity_listening_ports(proc["pid"]):
-                target_pid = proc["pid"]
-                break
-    if target_pid is None and not _IS_WINDOWS:
-        ppid = os.getppid()
-        if ppid and ppid > 1 and _antigravity_pid_alive(ppid):
-            target_pid = ppid
-    if target_pid is None:
-        return False
-    root = _load_json(ANTIGRAVITY_CREDENTIALS_CACHE, {})
-    existing = root.get("credentials") if isinstance(root, dict) and isinstance(root.get("credentials"), dict) else {}
-    credentials = {
-        pid_str: entry for pid_str, entry in existing.items()
-        if isinstance(entry, dict) and entry.get("token") and _antigravity_pid_alive(pid_str)
-    }
-    credentials[str(target_pid)] = {"token": token, "port": port}
-    try:
-        _atomic_write_json(ANTIGRAVITY_CREDENTIALS_CACHE, {
-            "credentials": credentials,
-            "updated": int(datetime.now().timestamp()),
-        })
-        if not _IS_WINDOWS:
-            os.chmod(ANTIGRAVITY_CREDENTIALS_CACHE, 0o600)
-        return True
-    except OSError:
-        return False
+        pid = proc["pid"]
+        token, port = discovered.get(pid, (None, None))
+        if (proc.get("csrf_token") or not isinstance(token, str) or not token
+                or not token.isascii() or not token.isprintable() or len(token) > 1024
+                or type(port) is not int or not 0 < port <= 65535 or owners.get(port) != {pid}):
+            continue
+        proc["csrf_token"] = token
+        proc["ls_port"] = port
+        bound[str(pid)] = {"token": token, "port": port}
+    return bound
 
 
 def _antigravity_drop_credentials(pid):
@@ -11833,7 +11716,11 @@ def _antigravity_running_processes(now_epoch=None):
         if legacy_processes:
             discovered = _discover_antigravity_credentials(legacy_processes)
             credentials_to_save = _antigravity_attach_credentials(legacy_processes, discovered)
-        # 每次扫描都整份重写,顺手把已经退出的进程凭据清掉。
+        # Only retain still-bound legacy entries. Newly discovered tokens stay in memory.
+        previous = _load_json(ANTIGRAVITY_CREDENTIALS_CACHE, {})
+        previous = previous.get("credentials") if isinstance(previous, dict) else {}
+        credentials_to_save = {k: v for k, v in credentials_to_save.items()
+                               if isinstance(previous, dict) and previous.get(k) == v}
         try:
             _atomic_write_json(ANTIGRAVITY_CREDENTIALS_CACHE, {
                 "credentials": credentials_to_save,
@@ -11877,6 +11764,12 @@ def _antigravity_endpoints(process):
         if ports is None:
             ports = _antigravity_listening_ports(process["pid"])
         return [("https", port, csrf, True) for port in ports if hub_port in (0, port)]
+    if csrf and process.get("ls_port"):
+        port = process["ls_port"]
+        ports = process.get("ports")
+        if ports is None:
+            ports = _antigravity_listening_ports(process["pid"])
+        return [(scheme, port, csrf, True) for scheme in ("http", "https") if port in ports]
     requires_csrf = bool(csrf)
     extension_port = process.get("extension_port")
     if extension_port:
@@ -11888,11 +11781,6 @@ def _antigravity_endpoints(process):
     for port in process.get("daemon_ports") or []:
         if port not in ports:
             ports.insert(0, port)
-    ls_port = process.get("ls_port")
-    # 拿不到监听表(Windows / 没有 lsof)时保留旧行为;拿到了就只信真实在听的端口,
-    # 否则环境里残留的旧 LS 地址会被一遍遍重试,真正的 401 反而被 SSL 错误盖住。
-    if ls_port and ls_port not in ports and not ports:
-        ports.insert(0, ls_port)
     for port in ports:
         endpoints.append(("http", port, csrf, requires_csrf))
         endpoints.append(("https", port, csrf, requires_csrf))
@@ -12013,41 +11901,40 @@ def _antigravity_user_identity(payload):
     return {"plan": plan, "account": account or None}
 
 
-def _antigravity_accounts_cache_path():
-    if ANTIGRAVITY_ACCOUNTS_CACHE != _DEFAULT_ANTIGRAVITY_ACCOUNTS_CACHE:
-        return ANTIGRAVITY_ACCOUNTS_CACHE
-    return os.path.join(_USER_DIR, "antigravity_accounts_cache.json")
-
-
-def _with_antigravity_accounts_lock(fn):
-    cache_path = _antigravity_accounts_cache_path()
-    lock_path = f"{cache_path}.lock"
-    lock_dir = os.path.dirname(lock_path)
-    if lock_dir:
-        os.makedirs(lock_dir, exist_ok=True)
-    with _ANTIGRAVITY_ACCOUNTS_CACHE_LOCK:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
+def _with_antigravity_accounts_lock(fn, fallback=False):
+    # Optional history must never block a live refresh or bypass a failed lock.
+    cache_path = ANTIGRAVITY_ACCOUNTS_CACHE
+    try:
+        os.makedirs(os.path.dirname(cache_path) or ".", mode=0o700, exist_ok=True)
+        with _ANTIGRAVITY_ACCOUNTS_CACHE_LOCK:
+            fd = os.open(cache_path + ".lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
-                _lock_file(lock_fd)
-            except OSError:
-                return fn(cache_path)
-            try:
-                return fn(cache_path)
-            finally:
+                if _IS_WINDOWS:
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 try:
-                    _unlock_file(lock_fd)
-                except OSError:
-                    pass
-        finally:
-            os.close(lock_fd)
+                    return fn(cache_path)
+                finally:
+                    _unlock_file(fd)
+            finally:
+                os.close(fd)
+    except OSError:
+        return fallback
+
+
+def _antigravity_history_enabled():
+    return os.environ.get("TOKEI_ANTIGRAVITY_HISTORY") == "1"
 
 
 def _antigravity_snapshot_window(window):
     if not isinstance(window, dict):
         return None
     window_id = str(window.get("id") or "").strip()
-    if not window_id:
+    if window_id not in ("antigravity-gemini-5h", "antigravity-gemini-weekly", "antigravity-3p-5h",
+                         "antigravity-3p-weekly", "antigravity-gemini-argon-weekly"):
         return None
     used_pct = _provider_percent(window.get("used_pct"))
     remaining_pct = _provider_percent(window.get("remaining_pct"))
@@ -12066,11 +11953,8 @@ def _antigravity_snapshot_window(window):
         "remaining_pct": remaining_pct,
         "reset": _provider_epoch(window.get("reset")),
         "window_minutes": _provider_integer(window.get("window_minutes")),
-        "detail": window.get("detail") if isinstance(window.get("detail"), str) else None,
         "usage_known": usage_known,
     }
-    if isinstance(window.get("scope"), str) and window["scope"].strip():
-        out["scope"] = window["scope"].strip()
     return out
 
 
@@ -12081,19 +11965,26 @@ def _normalize_antigravity_account_snapshot(entry):
     if not isinstance(raw_account, str) or not raw_account.strip():
         return None
     account = raw_account.strip()
+    if len(account) > 320 or not account.isprintable():
+        return None
     raw_plan = entry.get("plan")
     plan = raw_plan.strip() if isinstance(raw_plan, str) and raw_plan.strip() else None
     windows = []
-    for item in entry.get("windows") or []:
+    raw_windows = entry.get("windows")
+    if not isinstance(raw_windows, list):
+        return None
+    seen = set()
+    for item in raw_windows[:32]:
         normalized = _antigravity_snapshot_window(item)
-        if normalized is not None:
-            windows.append(normalized)
+        if not normalized or normalized["id"] in seen:
+            continue
+        seen.add(normalized["id"])
+        windows.append(normalized)
     if not windows:
         return None
     updated = _provider_integer(entry.get("updated"))
-    if updated is None:
-        number = _provider_number(entry.get("updated"))
-        updated = int(number) if number is not None else int(datetime.now().timestamp())
+    if not updated or not -300 <= int(_time.time()) - updated <= 30 * 86400:
+        return None
     return {
         "account": account,
         "plan": plan,
@@ -12116,19 +12007,23 @@ def _load_antigravity_accounts_unlocked(cache_path):
         existing = accounts.get(norm_key)
         if existing is None or snapshot["updated"] >= existing["updated"]:
             accounts[norm_key] = snapshot
+    if len(accounts) < len(raw_accounts):
+        _write_antigravity_accounts_unlocked(cache_path, accounts)
     return accounts
 
 
 def _write_antigravity_accounts_unlocked(cache_path, accounts):
     _atomic_write_json(cache_path, {
         "version": 1,
-        "accounts": accounts,
+        "accounts": dict(sorted(accounts.items(), key=lambda row: row[1]["updated"], reverse=True)[:32]),
     })
     if not _IS_WINDOWS:
         os.chmod(cache_path, 0o600)
 
 
-def _save_antigravity_account_snapshot(quota, *, only_if_newer=False):
+def _save_antigravity_account_snapshot(quota):
+    if not _antigravity_history_enabled():
+        return False
     if not isinstance(quota, dict) or not quota.get("available") or quota.get("stale"):
         return False
     snapshot = _normalize_antigravity_account_snapshot(quota)
@@ -12139,7 +12034,7 @@ def _save_antigravity_account_snapshot(quota, *, only_if_newer=False):
     def write_snapshot(cache_path):
         accounts = _load_antigravity_accounts_unlocked(cache_path)
         existing = accounts.get(key)
-        if only_if_newer and existing is not None and snapshot["updated"] <= existing["updated"]:
+        if existing is not None and snapshot["updated"] <= existing["updated"]:
             return False
         accounts[key] = snapshot
         try:
@@ -12152,10 +12047,9 @@ def _save_antigravity_account_snapshot(quota, *, only_if_newer=False):
 
 
 def _antigravity_other_accounts(current_account=None, *, quota_available=True, exclude_accounts=None):
-    def read_others(cache_path):
-        return _load_antigravity_accounts_unlocked(cache_path)
-
-    accounts = _with_antigravity_accounts_lock(read_others)
+    if not _antigravity_history_enabled():
+        return []
+    accounts = _with_antigravity_accounts_lock(_load_antigravity_accounts_unlocked, fallback={})
     if not accounts:
         return []
     excluded = set()
@@ -12178,7 +12072,7 @@ def _antigravity_other_accounts(current_account=None, *, quota_available=True, e
     return others
 
 
-def remove_antigravity_account(account):
+def remove_antigravity_account(account, *, digest=False):
     """移除本机缓存中指定 Antigravity 账号的历史快照（仅操作本机文件）。"""
     target = account.strip().lower() if isinstance(account, str) else ""
     if not target:
@@ -12189,7 +12083,8 @@ def remove_antigravity_account(account):
         removed = False
         for key in list(accounts.keys()):
             snap_account = str(accounts[key].get("account") or "").strip().lower()
-            if key == target or snap_account == target:
+            identity = hashlib.sha256(snap_account.encode()).hexdigest() if digest else snap_account
+            if identity == target:
                 accounts.pop(key, None)
                 removed = True
         if not removed:
@@ -12261,7 +12156,7 @@ def _antigravity_instance_quota(process, saved, retries, now, force=False):
                 identity = {}  # Older endpoints only implement the quota method.
             if (fresh and (identity.get("account") or "").casefold() ==
                     (cached.get("account") or "").casefold()):
-                _save_antigravity_account_snapshot(cached, only_if_newer=True)
+                _save_antigravity_account_snapshot(cached)
                 return entry, None
             # 首次刷新需要等待 Hub 向上游查额度。仅在无缓存且只有一个已核验的
             # Hub 地址时放宽等待，保留账号检查和其他端口的短超时。
@@ -12315,7 +12210,7 @@ def fetch_antigravity_quota(on_update=None, force=False):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     now = int(_time.time())
-    legacy_latest = _latest_cached_provider_quota("antigravity", max_age=None, stale=True)
+    legacy_latest = _latest_cached_provider_quota("antigravity", max_age=3600, stale=True)
     if not (isinstance(legacy_latest, dict) and legacy_latest.get("available") and legacy_latest.get("windows")):
         legacy_latest = None
     # Cache identities for a weekly window, but never extend fresh quota or offline TTLs.
@@ -12400,14 +12295,15 @@ def fetch_antigravity_quota(on_update=None, force=False):
     state = {"available": True, "entries": entries, "retries": retries,
              "last_account": next(iter(live)) if len(live) == 1 else previous,
              "mixed_since": mixed_since, "mixed_until": mixed_until}
-    if processes and not any(quota.get("available") for quota in accounts) and legacy_latest is not None:
+    if state != bundle and (state["entries"] or retries or bundle):
+        _save_provider_quota_cache("antigravity", _ANTIGRAVITY_ACCOUNT_CACHE, state)
+    if (processes and not any(quota.get("available") for quota in accounts)
+            and legacy_latest is not None and not mixed_since):
         # 运行中的 IDE/CLI 重启换 PID 或刚启动尚未拿到 CSRF 时，marker 会变化；
         # 回退到最近一次成功的本机快照（标记 stale），保持菜单栏与卡片降级一致。
         legacy_latest["other_accounts"] = _antigravity_other_accounts(
             legacy_latest.get("account"), quota_available=True)
         return legacy_latest
-    if state != bundle and (state["entries"] or retries or bundle):
-        _save_provider_quota_cache("antigravity", _ANTIGRAVITY_ACCOUNT_CACHE, state)
     if errors and not any(quota.get("available") for quota in accounts):
         raise max(errors, key=_antigravity_error_priority)
     if not accounts:
@@ -25499,16 +25395,18 @@ if __name__ == "__main__":
         daily_costs()
     elif "--write-sync" in sys.argv:
         sys.exit(write_sync_snapshot())
+    elif "--clear-antigravity-history" in sys.argv:
+        def clear_history(path):
+            if os.path.exists(path):
+                os.unlink(path)
+            return True
+        sys.exit(0 if _with_antigravity_accounts_lock(clear_history) else 1)
     elif "--remove-antigravity-account" in sys.argv:
         idx = sys.argv.index("--remove-antigravity-account")
         account = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
-        removed = remove_antigravity_account(account)
-        print(json.dumps({"ok": removed, "account": account.strip()}, ensure_ascii=False))
+        removed = bool(re.fullmatch(r"[a-f0-9]{64}", account)) and remove_antigravity_account(account, digest=True)
+        print(json.dumps({"ok": removed}))
         sys.exit(0 if removed else 1)
-    elif "--record-antigravity-credentials" in sys.argv:
-        recorded = record_antigravity_credentials()
-        print(json.dumps({"ok": recorded}, ensure_ascii=False))
-        sys.exit(0 if recorded else 1)
     elif "--projects" in sys.argv:
         projects(prefer_cache="--prefer-cache" in sys.argv, stream_ports="--stream-ports" in sys.argv)
     elif "--wrapped" in sys.argv:

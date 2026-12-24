@@ -1,4 +1,6 @@
 import json
+import hashlib
+import time
 import os
 import subprocess
 import sys
@@ -82,6 +84,7 @@ class AntigravityMultiAccountTests(unittest.TestCase):
         USAGE.os.environ.update(self.old_env)
 
     def isolate(self, root: Path):
+        os.environ["TOKEI_ANTIGRAVITY_HISTORY"] = "1"
         USAGE._USER_DIR = str(root)
         USAGE.PROVIDER_QUOTA_CACHE = str(root / "provider_quota_cache.json")
         USAGE.ANTIGRAVITY_SCAN_CACHE = str(root / "antigravity_scan_cache.json")
@@ -276,6 +279,29 @@ class AntigravityMultiAccountTests(unittest.TestCase):
                 {"exhausted@gmail.com", "healthy@gmail.com"},
             )
 
+    def test_account_history_opt_in_expiry_and_failed_lock_do_not_affect_live_quota(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate(Path(tmp))
+            history = Path(USAGE.ANTIGRAVITY_ACCOUNTS_CACHE)
+            sample = {"available": True, "account": "fixture@example.com",
+                      "windows": [{"id": "antigravity-gemini-weekly", "title": "Gemini", "used_pct": 60}],
+                      "updated": int(time.time())}
+            os.environ.pop("TOKEI_ANTIGRAVITY_HISTORY")
+            self.assertFalse(USAGE._save_antigravity_account_snapshot(sample))
+            self.assertFalse(history.exists())
+            os.environ["TOKEI_ANTIGRAVITY_HISTORY"] = "1"
+            with mock.patch.object(USAGE.os, "open", side_effect=PermissionError):
+                self.assertFalse(USAGE._save_antigravity_account_snapshot(sample))
+                self.assertEqual(USAGE._antigravity_other_accounts("other@example.com"), [])
+            self.assertTrue(USAGE._save_antigravity_account_snapshot(sample))
+            self.assertFalse(USAGE._save_antigravity_account_snapshot(sample))
+            self.assertFalse(USAGE._save_antigravity_account_snapshot(dict(sample, updated=1)))
+            self.assertFalse(USAGE._save_antigravity_account_snapshot(dict(sample, stale=True)))
+            self.assertFalse(USAGE._save_antigravity_account_snapshot(dict(sample, windows=1)))
+            self.assertEqual(len(USAGE._antigravity_other_accounts("other@example.com")), 1)
+            os.environ["TOKEI_ANTIGRAVITY_HISTORY"] = "0"
+            self.assertEqual(USAGE._antigravity_other_accounts("other@example.com"), [])
+
     def test_remove_antigravity_account_api_and_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -285,14 +311,14 @@ class AntigravityMultiAccountTests(unittest.TestCase):
                 "account": "Alpha@Gmail.com",
                 "plan": "Google AI Pro",
                 "windows": [{"id": "antigravity-gemini-5h", "title": "Gemini 5h", "used_pct": 100.0}],
-                "updated": 1800000000,
+                "updated": int(time.time()) - 100,
             })
             USAGE._save_antigravity_account_snapshot({
                 "available": True,
                 "account": "beta@gmail.com",
                 "plan": "Google AI Pro",
                 "windows": [{"id": "antigravity-gemini-5h", "title": "Gemini 5h", "used_pct": 10.0}],
-                "updated": 1800000100,
+                "updated": int(time.time()),
             })
 
             self.assertFalse(USAGE.remove_antigravity_account("   "))
@@ -313,22 +339,24 @@ class AntigravityMultiAccountTests(unittest.TestCase):
                         "account": "one@gmail.com",
                         "plan": "Google AI Pro",
                         "windows": [{"id": "antigravity-gemini-5h", "title": "Gemini 5h", "used_pct": 100}],
-                        "updated": 1800000000,
+                        "updated": int(time.time()) - 100,
                     },
                     "two@gmail.com": {
                         "account": "two@gmail.com",
                         "plan": "Google AI Pro",
                         "windows": [{"id": "antigravity-gemini-5h", "title": "Gemini 5h", "used_pct": 0}],
-                        "updated": 1800000100,
+                        "updated": int(time.time()),
                     },
                 },
             }), encoding="utf-8")
             env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
             proc = subprocess.run(
-                [sys.executable, str(ROOT / "usage.30s.py"), "--remove-antigravity-account", "ONE@GMAIL.COM"],
+                [sys.executable, str(ROOT / "usage.30s.py"), "--remove-antigravity-account",
+                 hashlib.sha256(b"one@gmail.com").hexdigest()],
                 capture_output=True, text=True, env=env, check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertNotIn("gmail.com", proc.stdout + proc.stderr)
             after = json.loads((tokei_dir / "antigravity_accounts_cache.json").read_text(encoding="utf-8"))
             self.assertEqual(list(after["accounts"].keys()), ["two@gmail.com"])
 

@@ -1033,11 +1033,8 @@
 
 /* Antigravity multi-account monitor */
 "%@ · %@ 重置" = "%@ · resets %@";
-"%@ 个可切回" = "%@ ready";
 "%@ 到点通知" = "Alert at %@";
-"%@ 的 %@ 额度已重置，可切换账号使用。" = "%@ %@ quota has reset. Ready to switch back.";
 "Antigravity 额度恢复通知" = "Antigravity Recovery Alerts";
-"Tokei · Antigravity 额度已恢复" = "Tokei · Antigravity Quota Ready";
 "上次记录 %@" = "Recorded %@";
 "从本机快照移除此账号" = "Remove this account from local snapshots";
 "其他账号（本机快照）" = "Other accounts (local)";
@@ -1045,13 +1042,9 @@
 "到点通知已关" = "Alerts off";
 "到点通知已开" = "Alerts on";
 "受周额度限制" = "Blocked by weekly limit";
-"可用" = "Available";
 "周耗尽" = "Weekly out";
 "周耗尽 · %@" = "Weekly out · %@";
 "周重置时通知" = "Alert on weekly reset";
-"已切走的其他账号 5h 冷却或周额度到达重置时间时弹窗提醒；仅读本机快照，不联网轮询。" = "Show an alert when another cached account finishes its 5h cooldown or weekly reset. Reads local snapshots only; never polls online.";
-"已恢复" = "Ready";
-"已重置（%@）" = "Reset (%@)";
 "当前" = "Current";
 "收起多余账号" = "Show fewer accounts";
 "显示账号" = "Show account";
@@ -1059,3 +1052,11 @@
 "还有 %@ 个账号 · 展开全部" = "%@ more · Show all";
 "隐藏账号" = "Hide account";
 "额度恢复通知" = "Quota Recovery Alerts";
+"保存 Antigravity 离线账号额度" = "Save offline Antigravity quotas";
+"默认关闭。开启后仅在本机保留账号邮箱、套餐和额度快照，最多 30 天。关闭后清除离线记录。重置时间为估计值。" = "Off by default. Email, plan and quota snapshots stay on this device for up to 30 days. Turning this off clears offline history. Reset times are estimates.";
+"%@ 个预计可用" = "%@ likely available";
+"预计已恢复" = "Likely reset";
+"上次可用" = "Available at last check";
+"预计已重置（%@）" = "Estimated reset (%@)";
+"Tokei · Antigravity 预计重置" = "Tokei · Expected Antigravity reset";
+"%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ may have reset. Switch back to confirm.";

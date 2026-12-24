@@ -139,8 +139,8 @@ struct AntigravityAccountMonitorCheck {
             ],
             "sorted order must be recovered -> available -> fastest cooling -> slowest cooling -> weekly exhausted, got \(sorted.map(\.snapshot.account))"
         )
-        try expect(sorted[0].badgeText == "已恢复", "recovered badge: \(sorted[0].badgeText)")
-        try expect(sorted[1].badgeText == "可用", "available badge: \(sorted[1].badgeText)")
+        try expect(sorted[0].badgeText == "预计已恢复", "recovered badge: \(sorted[0].badgeText)")
+        try expect(sorted[1].badgeText == "上次可用", "available badge: \(sorted[1].badgeText)")
         try expect(sorted[2].badgeText == "1h 21m", "cooling countdown: \(sorted[2].badgeText)")
         try expect(sorted[2].detailRows.contains(where: { $0.id == "antigravity-3p-5h" }),
                    "depleted Claude/GPT 5h must appear in expanded details")
@@ -169,6 +169,10 @@ struct AntigravityAccountMonitorCheck {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        var noReading = recoveredSnap
+        noReading.windows = []
+        try expect(AntigravityAccountMonitor.evaluate(noReading, now: now).status == .unknown,
+                   "absent readings cannot be labeled available")
         var delivered: [AntigravityRecoveryNotice] = []
         let dualRecoveredSnap = AntigravityAccountSnapshot(
             account: "ka_demo_3@gmail.com",
@@ -194,14 +198,20 @@ struct AntigravityAccountMonitorCheck {
         )
         try expect(suppressed.isEmpty && delivered.isEmpty, "disabled toggle must suppress notifications")
 
-        // Default ON (unset in UserDefaults) triggers once per account+window+reset
+        // Both history and notifications require separate opt-in.
         defaults.removeObject(forKey: AntigravityRecoveryNotifier.enabledKey)
         let notifier = AntigravityRecoveryNotifier(
             stateURL: stateURL,
             defaults: defaults,
             deliver: { delivered.append($0) }
         )
-        try expect(notifier.enabled, "recovery notification defaults to enabled")
+        try expect(!notifier.enabled, "recovery notifications default to off")
+        defaults.set(true, forKey: AntigravityRecoveryNotifier.enabledKey)
+        try expect(!notifier.enabled, "no notices without history")
+        defaults.set(true, forKey: AntigravityRecoveryNotifier.historyKey)
+        try expect(notifier.enabled, "explicit opt-in enables notifications")
+        let outdated = notifier.process(otherAccounts: [dualRecoveredSnap], now: now.addingTimeInterval(3600))
+        try expect(outdated.isEmpty, "no stale reminders after waking")
         let firstBatch = notifier.process(
             otherAccounts: [dualRecoveredSnap, availableSnap, weeklyExhaustedSnap],
             now: now
@@ -209,7 +219,9 @@ struct AntigravityAccountMonitorCheck {
         try expect(firstBatch.count == 1 && delivered.count == 1,
                    "only dualRecoveredSnap should trigger (available & weeklyExhausted must not)")
         let notice = firstBatch[0]
-        try expect(notice.title == "Tokei · Antigravity 额度已恢复", "notice title: \(notice.title)")
+        let state = try String(contentsOf: stateURL, encoding: .utf8)
+        try expect(!state.contains("@gmail.com"), "dedupe state must not contain email")
+        try expect(notice.title == "Tokei · Antigravity 预计重置", "notice title: \(notice.title)")
         try expect(notice.body.contains("ka•••_3@gmail.com") && !notice.body.contains("ka_demo_3@gmail.com"),
                    "notice body must use masked email: \(notice.body)")
         try expect(notice.body.contains("Gemini 5h") && notice.body.contains("Claude/GPT 5h"),

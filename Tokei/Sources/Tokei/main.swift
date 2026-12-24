@@ -169,6 +169,11 @@ final class Store: ObservableObject {
                 return
             }
             var filteredLocal = local
+            if !filteredLocal.antigravity.other_accounts.isEmpty &&
+                !UserDefaults.standard.bool(forKey: AntigravityRecoveryNotifier.historyKey) {
+                filteredLocal.antigravity.other_accounts.removeAll()
+                DataLoader.clearAntigravityHistory()
+            }
             if !self.removedAntigravityAccounts.isEmpty {
                 filteredLocal.antigravity.other_accounts.removeAll { snapshot in
                     guard let removedAt = self.removedAntigravityAccounts[snapshot.id] else { return false }
@@ -325,8 +330,20 @@ final class Store: ObservableObject {
         guard !offline else { return }
         let accounts = localUsage?.antigravity.other_accounts ?? []
         guard !accounts.isEmpty else { return }
-        antigravityClockNow = now
-        antigravityNotifier.process(otherAccounts: accounts, now: now)
+        if popoverVisible && now.timeIntervalSince(antigravityClockNow) >= 60 {
+            antigravityClockNow = now
+        }
+        if antigravityNotifier.enabled {
+            antigravityNotifier.process(otherAccounts: accounts, now: now)
+        }
+    }
+
+    func clearAntigravityHistory() {
+        guard !offline else { return }
+        localUsage?.antigravity.other_accounts.removeAll()
+        allDevicesUsage?.antigravity.other_accounts.removeAll()
+        usage?.antigravity.other_accounts.removeAll()
+        DataLoader.clearAntigravityHistory()
     }
 
     func removeAntigravityAccount(_ account: String) {
@@ -803,7 +820,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidShow(_ notification: Notification) {
         store.popoverVisible = true
-        store.antigravityClockNow = Date()
+        if store.localUsage?.antigravity.other_accounts.isEmpty == false {
+            store.antigravityClockNow = Date()
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {

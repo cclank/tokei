@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -13,6 +14,7 @@ enum AntigravityAccountStatus: Equatable {
     case available
     case cooling(nextResetAt: Int?)
     case weeklyExhausted(resetAt: Int?)
+    case unknown
 
     var priorityRank: Int {
         switch self {
@@ -20,13 +22,14 @@ enum AntigravityAccountStatus: Equatable {
         case .available: return 1
         case .cooling: return 2
         case .weeklyExhausted: return 3
+        case .unknown: return 4
         }
     }
 
     var tone: AntigravityAccountStatusTone {
         switch self {
         case .recovered, .available: return .ready
-        case .cooling: return .cooling
+        case .cooling, .unknown: return .cooling
         case .weeklyExhausted: return .exhausted
         }
     }
@@ -124,8 +127,8 @@ enum AntigravityAccountMonitor {
     }
 
     static func isDepleted(_ window: ProviderQuotaWindow?) -> Bool {
-        guard let remaining = window?.resolvedRemainingPct else { return false }
-        return remaining < 0.5
+        guard let window, window.usage_known, let remaining = window.resolvedRemainingPct else { return false }
+        return remaining <= 0
     }
 
     static func hasReset(_ window: ProviderQuotaWindow?, nowEpoch: Int) -> Bool {
@@ -156,7 +159,12 @@ enum AntigravityAccountMonitor {
         let status: AntigravityAccountStatus
         let nextNotificationReset: Int?
 
-        if geminiWeeklyBlocking {
+        let hasReading = [geminiWeekly, gemini5h, thirdPartyWeekly, thirdParty5h]
+            .compactMap { $0 }.contains { $0.usage_known && $0.resolvedRemainingPct != nil }
+        if !hasReading {
+            status = .unknown
+            nextNotificationReset = nil
+        } else if geminiWeeklyBlocking {
             status = .weeklyExhausted(resetAt: geminiWeekly?.reset)
             nextNotificationReset = geminiWeekly?.reset.flatMap { $0 > nowEpoch ? $0 : nil }
         } else if geminiWeekly == nil && gemini5h == nil && thirdPartyWeeklyBlocking {
@@ -208,10 +216,12 @@ enum AntigravityAccountMonitor {
 
         let badgeText: String = {
             switch status {
+            case .unknown:
+                return L("未知")
             case .recovered:
-                return L("已恢复")
+                return L("预计已恢复")
             case .available:
-                return L("可用")
+                return L("上次可用")
             case .cooling(let nextResetAt):
                 if let nextResetAt {
                     return shortCountdown(to: nextResetAt, now: now)
@@ -281,7 +291,7 @@ enum AntigravityAccountMonitor {
             return AntigravityAccountDetailRow(
                 id: window.id,
                 title: window.title,
-                value: L("已重置（%@）", stamp),
+                value: L("预计已重置（%@）", stamp),
                 tone: .ready
             )
         }
@@ -354,11 +364,12 @@ struct AntigravityRecoveryNotice: Equatable {
 }
 
 final class AntigravityRecoveryNotifier {
+    static let historyKey = "antigravityOfflineHistoryOn"
     static let enabledKey = "antigravityRecoveryNotificationOn"
     static let defaultStateURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".tokei/antigravity_recovery_notifications.json")
 
-    private static let maxNoticeAgeSeconds = 7 * 86400
+    private static let maxNoticeAgeSeconds = 15 * 60
     private static let retentionSeconds = 30 * 86400
 
     private struct PersistedState: Codable {
@@ -373,7 +384,7 @@ final class AntigravityRecoveryNotifier {
     private var notifiedCache: [String: Int]?
 
     var enabled: Bool {
-        defaults.object(forKey: Self.enabledKey) as? Bool ?? true
+        defaults.bool(forKey: Self.historyKey) && defaults.bool(forKey: Self.enabledKey)
     }
 
     init(
@@ -385,7 +396,7 @@ final class AntigravityRecoveryNotifier {
         self.defaults = defaults
         self.deliver = deliver ?? { notice in
             DispatchQueue.main.async {
-                NSSound(named: "Glass")?.play()
+                guard defaults.bool(forKey: Self.historyKey), defaults.bool(forKey: Self.enabledKey) else { return }
                 ReminderHUD.enqueue(
                     title: notice.title,
                     body: notice.body,
@@ -396,14 +407,19 @@ final class AntigravityRecoveryNotifier {
         }
     }
 
-    static func dedupeKey(account: String, windowId: String, reset: Int) -> String {
+    static func accountKey(_ account: String) -> String {
         let normalized = account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "\(normalized)|\(windowId)|\(reset)"
+        return SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func dedupeKey(account: String, windowId: String, reset: Int) -> String {
+        "\(accountKey(account))|\(windowId)|\(reset)"
     }
 
     func testNotification() {
-        let title = L("Tokei · Antigravity 额度已恢复")
-        let body = L("%@ 的 %@ 额度已重置，可切换账号使用。", "ka•••3@gmail.com", "Gemini 5h")
+        guard enabled else { return }
+        let title = L("Tokei · Antigravity 预计重置")
+        let body = L("%@ 的 %@ 已到预计重置时间，请切回账号确认。", "ka•••3@gmail.com", "Gemini 5h")
         DispatchQueue.main.async {
             NSSound(named: "Glass")?.play()
             ReminderHUD.show(title: title, body: body, tint: Theme.gemini, duration: 5.0)
@@ -431,7 +447,8 @@ final class AntigravityRecoveryNotifier {
             var pendingKeys: [String] = []
             for window in resetWindows {
                 guard let reset = window.reset, reset > 0 else { continue }
-                guard nowEpoch - reset <= Self.maxNoticeAgeSeconds else { continue }
+                guard let observed = snapshot.updated, observed < reset,
+                      reset <= nowEpoch, nowEpoch - reset <= Self.maxNoticeAgeSeconds else { continue }
                 let key = Self.dedupeKey(account: snapshot.account, windowId: window.id, reset: reset)
                 guard records[key] == nil else { continue }
                 records[key] = nowEpoch
@@ -448,8 +465,8 @@ final class AntigravityRecoveryNotifier {
                 account: snapshot.account,
                 maskedAccount: masked,
                 windowTitles: pendingTitles,
-                title: L("Tokei · Antigravity 额度已恢复"),
-                body: L("%@ 的 %@ 额度已重置，可切换账号使用。", masked, windowsText),
+                title: L("Tokei · Antigravity 预计重置"),
+                body: L("%@ 的 %@ 已到预计重置时间，请切回账号确认。", masked, windowsText),
                 dedupeKeys: pendingKeys
             )
             notices.append(notice)

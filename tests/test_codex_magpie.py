@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -233,3 +234,95 @@ class CodexMagpieTests(unittest.TestCase):
         result = self.scan()
         self.assertEqual(set(result["models"]), {"openai/gpt-6-astra"})
         self.assert_tokens(result, 1)
+
+    def test_direct_and_unchanged_sessions_do_not_read_gateway_contents(self):
+        self.records.append(self.response("private-id"))
+        self.write_rollout()
+        self.write_gateway(self.gateway_record("private-id"))
+        self.scan()
+        sidecar = Path(USAGE._codex_event_cache_path(str(self.rollout)))
+        self.assertNotIn(b"private-id", sidecar.read_bytes())
+        self.assertNotIn("private-id", json.dumps(self.cache, default=str))
+        with mock.patch.object(USAGE, "_magpie_served_models", side_effect=AssertionError):
+            self.scan()
+            self.records[1]["payload"]["model"] = "gpt-6-astra"
+            self.write_rollout()
+            self.write_gateway(self.gateway_record("new"))
+            self.scan()
+
+    def test_route_and_session_conflicts_do_not_get_an_invented_price(self):
+        self.records.append(self.response("id"))
+        self.write_rollout()
+        good = self.gateway_record("id")
+        other = self.gateway_record("id", "gpt-6.1-terra")
+        for rows in ([dict(good, req="group/another")], [good, other], [other, good],
+                     [dict(good, native_session=None), dict(other, native_session="other")],
+                     [dict(good, served="sk-fixture-only")], [dict(good, native_session=["session"])], [dict(good, served="invalid\nname")]):
+            with self.subTest(rows=rows):
+                self.write_gateway(*rows)
+                result = self.scan()
+                self.assert_tokens(result, 1)
+                self.assertEqual(set(result["models"]), {"group/smart-split"})
+                self.assertEqual(result["cost"], 0)
+                row = USAGE._format_codex_models(result)[0]
+                self.assertEqual((row["pin"], row["pout"], row["pref"]), (0, 0, None))
+        self.write_gateway(dict(other, native_session="other"), good)
+        self.assertEqual(set(self.scan()["models"]), {"openai/gpt-6-astra"})
+        self.write_gateway(good, other)
+        self.assertEqual(self.scan()["cost"], 0)
+
+    def test_corrupt_lines_are_skipped_and_a_complete_tail_can_be_used(self):
+        self.records.append(self.response("id"))
+        self.write_rollout()
+        data = json.dumps(self.gateway_record("id")).encode()
+        with mock.patch.object(USAGE, "_MAGPIE_MAX_BYTES", 4096), \
+                mock.patch.object(USAGE, "_MAGPIE_MAX_LINE", 512):
+            self.gateway.write_bytes(b"x" * 9000 + b"\n\xff\xff\n" + b" " * 800 + data + b"\n")
+            self.assertEqual(set(self.scan()["models"]), {"group/smart-split"})
+            with self.gateway.open("ab") as handle:
+                handle.write(data + b"\n")
+            self.assertEqual(set(self.scan()["models"]), {"openai/gpt-6-astra"})
+
+    @unittest.skipIf(os.name == "nt", "symlink creation requires Windows privileges")
+    def test_symlinked_gateway_is_ignored(self):
+        self.records.append(self.response("id"))
+        self.write_rollout()
+        self.write_gateway(self.gateway_record("id"))
+        target = self.gateway.rename(self.root / "other.jsonl")
+        self.gateway.symlink_to(target)
+        self.assertEqual(set(self.scan()["models"]), {"group/smart-split"})
+
+    def test_log_append_scans_only_the_tail_and_rechecks_a_new_response(self):
+        self.records.append(self.response("first"))
+        self.write_rollout()
+        self.write_gateway(*(self.gateway_record(str(i)) for i in range(200)),
+                           self.gateway_record("first"))
+        with mock.patch.object(USAGE, "_MAGPIE_MAX_LINE", 512):
+            self.scan()
+            self.records.append(self.response("next", 200))
+            self.write_rollout()
+            with self.gateway.open("a") as handle:
+                handle.write(json.dumps(self.gateway_record("next", "gpt-6.1-terra")) + "\n")
+            with mock.patch.object(USAGE.json, "loads", wraps=json.loads) as loads:
+                result = self.scan()
+            parsed = [c for c in loads.call_args_list if isinstance(c.args[0], bytes)
+                      and b'"agent": "codex"' in c.args[0]]
+            self.assertGreater(len(parsed), 0)
+            self.assertLess(len(parsed), 12)
+            self.assert_tokens(result, 2)
+            self.assertEqual(set(result["models"]), {"openai/gpt-6-astra", "openai/gpt-6.1-terra"})
+
+    def test_reused_filename_does_not_carry_a_model_to_another_session(self):
+        self.records.append(self.response("id"))
+        self.write_rollout()
+        self.write_gateway(self.gateway_record("id"))
+        self.scan()
+        self.gateway.unlink()
+        self.records[0]["payload"]["id"] = "new"
+        self.records[-1]["payload"]["thread_id"] = "new"
+        self.write_rollout()
+        result = self.scan()
+        self.assert_tokens(result, 2)  # old session retained in the ledger
+        self.assertEqual(set(result["models"]), {"openai/gpt-6-astra", "group/smart-split"})
+        events = list(USAGE._iter_codex_cached_events(str(self.rollout)))
+        self.assertEqual([event[11] for event in events], ["group/smart-split"])

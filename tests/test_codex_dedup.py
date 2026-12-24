@@ -879,6 +879,125 @@ class CodexScanDedupTests(unittest.TestCase):
         self.assertEqual(all_usage["reason"], 3)
         self.assertEqual(len(all_usage["sessions"]), 2)
 
+    def review_record(self, ts, sid, rid, total, last):
+        info = json.loads(self.token_count(ts, total, last))["payload"]["info"]
+        return json.dumps({"timestamp": ts, "type": "token_usage_record", "payload": {
+            "thread_id": sid, "response_id": rid, "model": "codex-auto-review",
+            "usage": info["last_token_usage"], "thread_token_usage": info["total_token_usage"],
+        }})
+
+    def test_scan_review_sibling_replay_keeps_only_new_usage(self):
+        a, b, ab = (100, 80, 10, 2), (50, 40, 5, 1), (150, 120, 15, 3)
+        t1, t2, t3 = (f"2024-01-08T01:00:0{i}Z" for i in (1, 2, 3))
+        context = self.turn_context(t1, "codex-auto-review")
+        for case, expected in (("replay", 165), ("different-parent", 275),
+                               ("own-response", 275), ("unrelated-total", 275),
+                               ("legacy-only", 275), ("continuation", 275),
+                               ("no-response-id", 275), ("started-task", 275),
+                               ("model-change", 165), ("later-sibling", 275)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp):
+                first = [self.session_meta("a", "parent")]
+                if case != "model-change":
+                    first.append(context)
+                if case != "legacy-only":
+                    first.append(self.review_record(t3 if case == "later-sibling" else t1,
+                                                    "a", "r1", a, a))
+                first.append(self.token_count(t1, a, a))
+                parent = "other" if case == "different-parent" else "parent"
+                base = {"ordinal": 7} if case == "continuation" else None
+                second = [self.session_meta("b", parent, base), context]
+                if case in ("own-response", "no-response-id"):
+                    rid = "r3" if case == "own-response" else None
+                    second.append(self.review_record(t2, "b", rid, a, a))
+                if case == "started-task":
+                    second.append(json.dumps({"timestamp": t1, "type": "event_msg",
+                                              "payload": {"type": "task_started"}}))
+                total = b if case == "unrelated-total" else ab
+                second.extend([self.token_count(t2, a, a), self.review_record(t3, "b", "r2", total, b),
+                               self.token_count(t3, total, b)])
+                if case == "model-change":
+                    second.append(self.turn_context(t3, "gpt-5.5"))
+                for name, rows in (("a", first), ("b", second)):
+                    (Path(tmp) / f"rollout-{name}.jsonl").write_text("\n".join(rows) + "\n")
+                cache = {}
+                for _ in range(2):
+                    data = USAGE.scan_codex(self.bounds(), cache, local_only=True)["ranges"]["all"]
+                    self.assertEqual(data["in"] + data["out"], expected)
+                    self.assertEqual((data["cached"], data["reason"]),
+                                     (120, 3) if expected == 165 else (200, 5))
+                    days, _ = USAGE._codex_accounted_day_pools(cache)
+                    self.assertEqual(sum(sum(day["hours"]) for day in days.values()), expected)
+                    rows = USAGE._quota_codex_events([(0, 2**31)], cache)
+                    self.assertEqual(sum(row[2] for row in rows), expected)
+                    self.assertAlmostEqual(sum(row[3] for row in rows), data["cost"])
+
+    def test_review_replay_only_ledger_is_corrected_when_sibling_arrives(self):
+        prior, a, b = (300, 170, 28, 3), (100, 80, 10, 2), (50, 40, 5, 1)
+        ab = tuple(x + y for x, y in zip(prior, b))
+        # Yesterday's ledger is flushed immediately, while today's is throttled.
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
+        t1, t2, t3 = ((now - timedelta(seconds=i)).isoformat() for i in (3, 2, 1))
+        context = self.turn_context(t1, "codex-auto-review")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
+            cache = {}
+
+            def tokens():
+                data = USAGE.scan_codex(USAGE.range_bounds(), cache, local_only=True)["ranges"]["all"]
+                return data["in"] + data["out"]
+
+            child = Path(tmp) / "rollout-child.jsonl"
+            child.write_text("\n".join([self.session_meta("b", "parent"), context,
+                                        self.token_count(t2, prior, a)]) + "\n")
+            self.assertEqual(tokens(), 110)
+            USAGE.ledger_flush()
+            sibling = Path(tmp) / "rollout-sibling.jsonl"
+            sibling.write_text("\n".join([self.session_meta("a", "parent"), context,
+                                          self.review_record(t1, "a", "r1", prior, a)]) + "\n")
+            self.assertEqual(tokens(), 110)
+            USAGE.ledger_flush()
+            USAGE._LEDGER_CACHE["data"] = None
+            sibling.unlink()  # The ledger still owns the identified response.
+            with child.open("a") as handle:
+                handle.write(self.review_record(t3, "b", "r2", ab, b) + "\n")
+            self.assertEqual(tokens(), 165)
+            self.assertEqual(tokens(), 165)
+
+    def test_review_replay_does_not_clear_a_missing_page_or_own_response(self):
+        total, a, b = (300, 170, 28, 3), (100, 80, 10, 2), (50, 40, 5, 1)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        t1, t2, t3 = ((now - timedelta(seconds=i)).isoformat() for i in (3, 2, 1))
+        ctx = self.turn_context(t1, "codex-auto-review")
+        for case in ("missing-page", "late-id"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "_LEDGER_CACHE", {"data": None, "dirty": False}):
+                cache = {}
+
+                def tokens():
+                    data = USAGE.scan_codex(USAGE.range_bounds(), cache, local_only=True)["ranges"]["all"]
+                    return data["in"] + data["out"]
+
+                (Path(tmp) / "rollout-a.jsonl").write_text("\n".join([
+                    self.session_meta("a", "parent"), ctx, self.review_record(t1, "a", "r1", total, a),
+                ]) + "\n")
+                child = Path(tmp) / "rollout-b.jsonl"
+                child.write_text("\n".join([self.session_meta("b", "parent"), ctx,
+                                            self.token_count(t2, total, a)]) + "\n")
+                if case == "missing-page":
+                    page = Path(tmp) / "rollout-page.jsonl"
+                    page.write_text("\n".join([self.session_meta("b", "parent", {"ordinal": 7}), ctx,
+                                               self.review_record(t3, "b", "r2", b, b)]) + "\n")
+                    self.assertEqual(tokens(), 165)
+                    page.unlink()
+                    self.assertEqual(tokens(), 165)
+                else:
+                    self.assertEqual(tokens(), 110)
+                    with child.open("a") as handle:
+                        handle.write(self.review_record(t3, "b", "r2", total, a) + "\n")
+                    self.assertEqual(tokens(), 220)
+
     def test_scan_keeps_independent_sessions_with_same_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

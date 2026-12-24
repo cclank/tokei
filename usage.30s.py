@@ -4931,6 +4931,97 @@ def _codex_cached_burst_count(file_path, start_index, event_count):
     return count if count >= 5 else 0
 
 
+def _codex_review_head(path, entry):
+    """Return a possible inherited review snapshot, never a continuation page."""
+    if not entry.get("first_keys") or entry.get("history_base") is not None:
+        return None
+    prefix = list(_iter_codex_cached_events(path, limit=2))
+    if not prefix:
+        return None
+    first = prefix[0]
+    if (len(first) < 13 or first[12] or first[11] != "codex-auto-review"
+            or not _codex_event_key(first) or _codex_page_key(path, entry) is not None):
+        return None
+    if len(prefix) == 2:
+        # The next identified request must extend all four counters.
+        nxt = prefix[1]
+        if (len(nxt) < 13 or not nxt[12] or nxt[11] != first[11] or not _codex_event_key(nxt)
+                or any(nxt[i] - nxt[i + 4] != first[i] for i in range(2, 6))):
+            return None
+    elif first[2:6] == first[6:10]:
+        return None  # A single independent call may have exactly the same usage.
+    return first
+
+
+def _codex_initial_notification(path, first):
+    # Even an authoritative token_usage_record may lack a response ID. Only
+    # probe a matching file's header, up to its first token or task boundary.
+    try:
+        for kind, raw in _iter_codex_usage_records(path):
+            if kind in ("trigger", "item"):
+                return False
+            if kind == "token":
+                record = json.loads(raw)
+                return (record.get("type") == "event_msg"
+                        and (record.get("payload") or {}).get("type") == "token_count"
+                        and parse_ts(record.get("timestamp")) == parse_ts(first[0]))
+    except (OSError, TypeError, ValueError):
+        pass
+    return False
+
+
+def _codex_review_replays(file_cache, dedupe_paths):
+    """A new review thread can open with an earlier sibling's token_count."""
+    families = {}
+    for path, entry in file_cache.items():
+        parent = entry.get("forked_from_id")
+        if parent and entry.get("session_id") and entry.get("event_count"):
+            families.setdefault(parent, {})[path] = entry
+
+    changed = False
+    for siblings in families.values():
+        # Appending or reparsing replaces the entry. Remember negative matches too.
+        if all("review_replay_day" in e and p not in dedupe_paths for p, e in siblings.items()):
+            continue
+        if len(siblings) == 1 and not next(iter(siblings.values())).get("review_replay_day"):
+            continue
+        heads, wanted = {}, {}
+        for path, entry in siblings.items():
+            first = _codex_review_head(path, entry)
+            if first:
+                heads[path] = first
+                if not entry.get("review_replay_day"):
+                    wanted.setdefault(_codex_event_key(first), []).append(path)
+
+        matches = set()
+        if wanted:
+            for path, entry in siblings.items():
+                if not entry.get("response_ids"):
+                    continue
+                for row in _iter_codex_cached_events(path, limit=entry["event_count"]):
+                    if len(row) < 13 or not row[12] or row[11] != "codex-auto-review":
+                        continue
+                    for child in wanted.get(_codex_event_key(row), ()):
+                        if siblings[child]["session_id"] == entry["session_id"]:
+                            continue
+                        earlier, start = parse_ts(row[0]), parse_ts(heads[child][0])
+                        if earlier and start and earlier.timestamp() < start.timestamp():
+                            matches.add(child)
+
+        for path, entry in siblings.items():
+            first = heads.get(path)
+            day = None
+            if first and (entry.get("review_replay_day") or
+                          (path in matches and _codex_initial_notification(path, first))):
+                day = first[1]
+            if "review_replay_day" not in entry or entry["review_replay_day"] != day:
+                if day or entry.get("drop_count"):
+                    dedupe_paths.add(path)
+                entry["review_replay_day"] = day
+                changed = True
+    return changed
+
+
 def _codex_cached_drop_count(file_path, entry, file_cache):
     by_sid = {
         candidate.get("session_id"): (path, candidate)
@@ -4962,6 +5053,10 @@ def _codex_cached_drop_count(file_path, entry, file_cache):
         if best >= 2:
             drop_count = best
             prefix_open = drop_count == event_count
+
+    if entry.get("review_replay_day") and not drop_count:
+        drop_count = 1
+        prefix_open = event_count == 1
 
     burst_count = _codex_cached_burst_count(file_path, drop_count, event_count)
     if burst_count:
@@ -5326,6 +5421,20 @@ def _codex_split_sources(file_cache):
                 snapshot["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
                 snapshot["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
                 source_days[dk] = snapshot
+        # If the only event on this day was inherited, a previously counted
+        # source needs an explicit zero. Missing sources are otherwise retained.
+        dk = entry.get("review_replay_day")
+        if dk and dk not in main_sources.get(identity, {}):
+            kept = _load_ledger()["tools"].get("codex", {}).get(dk, {})
+            source = (kept.get("_sources") or {}).get(hashlib.sha256(identity.encode()).hexdigest(), {})
+            counts = [source.get(k, 0) for k in ("in", "cached", "out", "reason")]
+            # A missing page of the same session can own real usage on this day.
+            if (set(source.get("models") or {}) == {"codex-auto-review"}
+                    and counts == entry["first_keys"][0][4:]):
+                main_sources.setdefault(identity, {})[dk] = {
+                    "_accounting_version": _CODEX_ACCOUNTING_VERSION,
+                    "_ledger_version": _CODEX_ACCOUNTING_VERSION,
+                }
     return main_sources, reserve_sources, main_sessions, reserve_sessions
 
 
@@ -6584,6 +6693,10 @@ def scan_codex(bounds, cache, local_only=False):
                 "canonical": was_canonical,
                 "dedupe_peers": entry.get("dedupe_peers") if isinstance(entry, dict) else None,
             }
+            # A confirmed prefix survives append even after its sibling is archived
+            # or removed. Recheck the head if the next record adds an identity.
+            if append_from is not None and entry.get("review_replay_day"):
+                fc[f]["review_replay_day"] = entry["review_replay_day"]
             if "quota_index" in metadata:
                 fc[f]["quota_index"] = metadata["quota_index"]
             if history_base is not _CODEX_UNKNOWN:
@@ -6637,6 +6750,14 @@ def scan_codex(bounds, cache, local_only=False):
         if entry.get("canonical") != is_canonical:
             entry["canonical"] = is_canonical
             cache["_dirty"] = True
+
+    try:
+        if _codex_review_replays(canonical_fc, dedupe_paths):
+            cache["_dirty"] = True
+    except OSError:
+        _codex_clear_event_cache(fc)
+        cache["_dirty"] = True
+        raise
 
     # Different runtime segments can overlap responses while sharing a thread ID.
     # Rebuild these groups together so a warm scan cannot retain a stale duplicate.

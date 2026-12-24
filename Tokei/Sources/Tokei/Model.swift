@@ -1105,24 +1105,91 @@ struct QwenWorkQuota: Codable {
     }
 }
 
-struct ProviderQuotaWindow: Codable, Identifiable {
+struct ProviderQuotaWindow: Codable, Identifiable, Equatable {
     var id = ""
     var title = ""
     var used_pct: Double?
+    var remaining_pct: Double?
     var reset: Int?
     var window_minutes: Int?
     var detail: String?
     var usage_known = true
+    var scope: String?
+
+    var resolvedRemainingPct: Double? {
+        if let remaining = remaining_pct, remaining.isFinite {
+            return max(0, min(100, remaining))
+        }
+        guard usage_known, let used = used_pct, used.isFinite else { return nil }
+        return max(0, min(100, 100 - used))
+    }
+
+    init(
+        id: String = "",
+        title: String = "",
+        used_pct: Double? = nil,
+        remaining_pct: Double? = nil,
+        reset: Int? = nil,
+        window_minutes: Int? = nil,
+        detail: String? = nil,
+        usage_known: Bool = true,
+        scope: String? = nil
+    ) {
+        self.id = id
+        self.title = title.isEmpty ? id : title
+        self.used_pct = used_pct
+        self.remaining_pct = remaining_pct
+        self.reset = reset
+        self.window_minutes = window_minutes
+        self.detail = detail
+        self.usage_known = usage_known
+        self.scope = scope
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
         used_pct = try? c.decodeIfPresent(Double.self, forKey: .used_pct)
+        remaining_pct = try? c.decodeIfPresent(Double.self, forKey: .remaining_pct)
         reset = try? c.decodeIfPresent(Int.self, forKey: .reset)
         window_minutes = try? c.decodeIfPresent(Int.self, forKey: .window_minutes)
         detail = try? c.decodeIfPresent(String.self, forKey: .detail)
         usage_known = (try? c.decodeIfPresent(Bool.self, forKey: .usage_known)) ?? true
+        scope = try? c.decodeIfPresent(String.self, forKey: .scope)
+    }
+}
+
+struct AntigravityAccountSnapshot: Codable, Identifiable, Equatable {
+    var account: String = ""
+    var plan: String?
+    var windows: [ProviderQuotaWindow] = []
+    var updated: Int?
+
+    var id: String { account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+
+    init(
+        account: String = "",
+        plan: String? = nil,
+        windows: [ProviderQuotaWindow] = [],
+        updated: Int? = nil
+    ) {
+        self.account = account
+        self.plan = plan
+        self.windows = windows
+        self.updated = updated
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        account = (try? c.decodeIfPresent(String.self, forKey: .account)) ?? ""
+        plan = try? c.decodeIfPresent(String.self, forKey: .plan)
+        windows = (try? c.decodeIfPresent([ProviderQuotaWindow].self, forKey: .windows)) ?? []
+        updated = try? c.decodeIfPresent(Int.self, forKey: .updated)
+    }
+
+    func window(id: String) -> ProviderQuotaWindow? {
+        windows.first { $0.id == id }
     }
 }
 
@@ -1185,6 +1252,7 @@ struct ProviderQuotaStat: Codable {
     var source: String?
     var updated: Int?
     var stale = false
+    var other_accounts: [AntigravityAccountSnapshot] = []
 
     /// Only current, known quota readings may become history points.
     func remainingByWindow(at date: Date = Date()) -> [String: Double] {
@@ -1216,6 +1284,7 @@ struct ProviderQuotaStat: Codable {
         source = try? c.decodeIfPresent(String.self, forKey: .source)
         updated = try? c.decodeIfPresent(Int.self, forKey: .updated)
         stale = (try? c.decodeIfPresent(Bool.self, forKey: .stale)) ?? false
+        other_accounts = (try? c.decodeIfPresent([AntigravityAccountSnapshot].self, forKey: .other_accounts)) ?? []
     }
 }
 

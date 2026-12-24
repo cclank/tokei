@@ -907,3 +907,33 @@
 
 /* Codex Magpie routing */
 "路由模型未识别" = "Modèle de routage non identifié";
+
+/* Antigravity multi-account monitor */
+"%@ · %@ 重置" = "%@ · réinit. %@";
+"%@ 到点通知" = "Alerte à %@";
+"Antigravity 额度恢复通知" = "Alertes de reprise Antigravity";
+"上次记录 %@" = "Enregistré à %@";
+"从本机快照移除此账号" = "Supprimer ce compte des instantanés locaux";
+"其他账号（本机快照）" = "Autres comptes (local)";
+"冷却中" = "En pause";
+"到点通知已关" = "Alertes coupées";
+"到点通知已开" = "Alertes activées";
+"受周额度限制" = "Limité par le quota hebdo";
+"周耗尽" = "Hebdo épuisé";
+"周耗尽 · %@" = "Hebdo épuisé · %@";
+"周重置时通知" = "Alerte au renouvellement hebdo";
+"当前" = "Actuel";
+"收起多余账号" = "Réduire les comptes";
+"显示账号" = "Afficher le compte";
+"移除" = "Supprimer";
+"还有 %@ 个账号 · 展开全部" = "%@ de plus · Tout afficher";
+"隐藏账号" = "Masquer le compte";
+"额度恢复通知" = "Alertes de reprise du quota";
+"保存 Antigravity 离线账号额度" = "Conserver les quotas Antigravity hors ligne";
+"默认关闭。开启后仅在本机保留账号邮箱、套餐和额度快照，最多 30 天。关闭后清除离线记录。重置时间为估计值。" = "Désactivé par défaut. E-mail, forfait et quotas restent sur cet appareil jusqu’à 30 jours. Désactiver efface l’historique hors ligne. Horaires estimés.";
+"%@ 个预计可用" = "%@ probablement disponibles";
+"预计已恢复" = "Rétabli (est.)";
+"上次可用" = "Disponible au dernier relevé";
+"预计已重置（%@）" = "Réinitialisation estimée (%@)";
+"Tokei · Antigravity 预计重置" = "Tokei · Réinitialisation Antigravity prévue";
+"%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ a peut-être été réinitialisé. Vérifiez dans ce compte.";

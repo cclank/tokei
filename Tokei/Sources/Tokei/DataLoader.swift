@@ -29,6 +29,7 @@ final class DataLoader {
 
     private static let lastUsageURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".tokei/last_usage.json")
+    private static let lastUsageLock = NSLock()
 
     private static func syncToUserDir(from resourceDir: String) {
         let dest = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tokei")
@@ -543,14 +544,25 @@ final class DataLoader {
                   var usage = try? Usage.decode(from: cleaned)
             else { continue }
             if url != lastUsageURL { usage.opencode.quota = nil }
+            if url != lastUsageURL || !UserDefaults.standard.bool(forKey: AntigravityRecoveryNotifier.historyKey) {
+                usage.antigravity.other_accounts = []
+            }
             return usage
         }
         return nil
     }
 
-    static func load(onAntigravity: @escaping (ProviderQuotaStat) -> Void, _ completion: @escaping (Usage?) -> Void) {
+    static func load(
+        forceAntigravityQuota: Bool = false,
+        onAntigravity: @escaping (ProviderQuotaStat) -> Void = { _ in },
+        _ completion: @escaping (Usage?) -> Void
+    ) {
         DispatchQueue.global(qos: .utility).async {
-            let usage = runScript(args: ["--json", "--no-sync-snapshot", "--stream-antigravity"]) { pipe in
+            var args = ["--json", "--no-sync-snapshot", "--stream-antigravity"]
+            if forceAntigravityQuota {
+                args.append("--force-antigravity-quota")
+            }
+            let usage = runScript(args: args) { pipe in
                 UsageRefreshOutput.read(from: pipe) { data in
                     guard let quota = try? JSONDecoder().decode(ProviderQuotaStat.self, from: data),
                           quota.available, quota.accounts?.isEmpty == false else { return }
@@ -610,6 +622,8 @@ final class DataLoader {
     }
 
     private static func persistCachedUsage(_ data: Data) {
+        lastUsageLock.lock()
+        defer { lastUsageLock.unlock() }
         do {
             try FileManager.default.createDirectory(
                 at: lastUsageURL.deletingLastPathComponent(),
@@ -622,6 +636,56 @@ final class DataLoader {
             )
         } catch {
             fputs("Tokei usage cache write failed: \(error)\n", stderr)
+        }
+    }
+
+    static func clearAntigravityHistory() {
+        DispatchQueue.global(qos: .utility).async {
+            removeAntigravityAccountFromCachedUsage(nil)
+            _ = runScriptRaw(args: ["--clear-antigravity-history"], timeout: 10)
+        }
+    }
+
+    static func removeAntigravityAccount(_ account: String, completion: ((Bool) -> Void)? = nil) {
+        let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            removeAntigravityAccountFromCachedUsage(trimmed.lowercased())
+            let key = AntigravityRecoveryNotifier.accountKey(trimmed)
+            let result = runScriptRaw(args: ["--remove-antigravity-account", key], timeout: 15)
+            let ok = !result.timedOut && result.exitCode == 0
+            if !ok {
+                fputs("Tokei remove antigravity account failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n", stderr)
+            }
+            DispatchQueue.main.async { completion?(ok) }
+        }
+    }
+
+    private static func removeAntigravityAccountFromCachedUsage(_ lowercasedAccount: String?) {
+        lastUsageLock.lock()
+        defer { lastUsageLock.unlock() }
+        guard let data = try? Data(contentsOf: lastUsageURL),
+              var raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var antigravity = raw["antigravity"] as? [String: Any],
+              let others = antigravity["other_accounts"] as? [[String: Any]] else { return }
+        let filtered = others.filter { item in
+            let acct = (item["account"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return lowercasedAccount != nil && acct != lowercasedAccount
+        }
+        guard filtered.count != others.count else { return }
+        antigravity["other_accounts"] = filtered
+        raw["antigravity"] = antigravity
+        if let updated = try? JSONSerialization.data(withJSONObject: raw) {
+            try? updated.write(to: lastUsageURL, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: lastUsageURL.path
+            )
         }
     }
 
@@ -775,7 +839,8 @@ final class DataLoader {
         let projectsOnly = args.first == "--projects"
         let yearReview = args.first == "--dashboard" && args.count == 3 && args[1] == "--period"
             && args[2].count == 4 && args[2].allSatisfy(\.isNumber)
-        let ledgerOnly = args.contains("--date-range") || yearReview
+        let historyOnly = args.first == "--remove-antigravity-account" || args.first == "--clear-antigravity-history"
+        let ledgerOnly = args.contains("--date-range") || yearReview || historyOnly
         if ledgerOnly {
             // The date picker and year review only read local history. No credential helpers or quota queries.
             environment = environment.filter { ["HOME", "PATH", "LANG", "LC_ALL", "TMPDIR"].contains($0.key) }
@@ -795,7 +860,8 @@ final class DataLoader {
         }
         let localOnly = ledgerOnly || args.contains("--local-only")
         let openCodeGoLookup = args.contains("--json") &&
-            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity" }
+            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity"
+                || $0 == "--force-antigravity-quota" }
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_QUOTA")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE")
@@ -807,6 +873,10 @@ final class DataLoader {
             for (key, value) in ProviderCredentialStore.environmentOverrides() {
                 environment[key] = value
             }
+        }
+        if !localOnly && !projectsOnly {
+            environment["TOKEI_ANTIGRAVITY_HISTORY"] = UserDefaults.standard.bool(
+                forKey: AntigravityRecoveryNotifier.historyKey) ? "1" : "0"
         }
         proc.environment = environment
         let outPipe = Pipe()

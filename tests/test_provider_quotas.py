@@ -1476,7 +1476,8 @@ class ProviderQuotaTests(unittest.TestCase):
             "ANTIGRAVITY_CSRF_TOKEN": "env-token",
             "ANTIGRAVITY_LS_ADDRESS": "localhost:63041",
         }):
-            creds = USAGE._discover_antigravity_credentials([{"pid": 12345}])
+            with mock.patch.object(USAGE, "_antigravity_proc_env", return_value={}):
+                creds = USAGE._discover_antigravity_credentials([{"pid": 12345}])
             self.assertEqual(creds[12345], ("env-token", 63041))
 
     def test_antigravity_discover_credentials_from_cache_and_proc_env(self):
@@ -1498,12 +1499,26 @@ class ProviderQuotaTests(unittest.TestCase):
                 creds = USAGE._discover_antigravity_credentials([{"pid": 456}])
                 self.assertEqual(creds[456], ("proc-token", 50002))
 
+    def test_antigravity_missing_credentials_only_checks_identified_process(self):
+        processes = [{"pid": 123, "csrf_token": "daemon-token"}, {"pid": 456}]
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform), mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(USAGE.sys, "platform", platform), \
+                    mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+                    mock.patch.object(USAGE, "_load_json", return_value={}), \
+                    mock.patch.object(USAGE, "_antigravity_proc_env", return_value={}) as proc_env, \
+                    mock.patch("subprocess.run") as run, mock.patch("glob.glob") as glob:
+                self.assertEqual(USAGE._discover_antigravity_credentials(processes), {})
+                proc_env.assert_called_once_with(456)
+                run.assert_not_called()
+                glob.assert_not_called()
+
     def test_antigravity_endpoints_dual_protocol_and_csrf(self):
         process = {"pid": 999, "csrf_token": "token-xyz", "ls_port": 63041}
         with mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[63040, 63041]):
             endpoints = USAGE._antigravity_endpoints(process)
-            self.assertIn(("http", 63040, "token-xyz", True), endpoints)
-            self.assertIn(("https", 63040, "token-xyz", True), endpoints)
+            self.assertNotIn(("http", 63040, "token-xyz", True), endpoints)
+            self.assertNotIn(("https", 63040, "token-xyz", True), endpoints)
             self.assertIn(("http", 63041, "token-xyz", True), endpoints)
             self.assertIn(("https", 63041, "token-xyz", True), endpoints)
 
@@ -1516,14 +1531,12 @@ class ProviderQuotaTests(unittest.TestCase):
     def test_antigravity_rejects_stale_token_whose_ls_port_is_dead(self):
         process = {"pid": 321, "kind": "cli", "csrf_token": "",
                    "extension_port": None, "extension_csrf_token": None}
-        with mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[51213]), \
-                mock.patch.object(USAGE, "_antigravity_port_open", return_value=False):
+        with mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[51213]):
             saved = USAGE._antigravity_attach_credentials([process], {321: ("stale-token", 54570)})
         self.assertEqual(process["csrf_token"], "")
         self.assertEqual(saved, {})
 
-        with mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[51213]), \
-                mock.patch.object(USAGE, "_antigravity_port_open", return_value=True):
+        with mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[51213]):
             saved = USAGE._antigravity_attach_credentials([process], {321: ("fresh-token", 51213)})
         self.assertEqual(process["csrf_token"], "fresh-token")
         self.assertEqual(process["ls_port"], 51213)
@@ -1562,6 +1575,68 @@ class ProviderQuotaTests(unittest.TestCase):
             ("http", 63042, "daemon-token", True),
         ])
 
+    def test_antigravity_cli_daemon_file_matches_cli_process_and_keeps_token_in_memory(self):
+        self.assertIn(
+            os.path.join(USAGE.HOME, ".gemini", "antigravity-cli", "daemon"),
+            USAGE.ANTIGRAVITY_DAEMON_DIRS,
+        )
+        output = ("5321 /Users/tester/.local/bin/agy\n"
+                  "5322 /usr/bin/unrelated-local-service\n"
+                  "5323 /Applications/Antigravity.app/Contents/Resources/bin/language_server\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            daemon = Path(tmp, "daemon")
+            daemon.mkdir()
+            Path(daemon, "cli_61149.json").write_text(json.dumps({
+                "pid": 5321, "httpsPort": 0, "httpPort": 61149,
+                "lsVersion": "1.6.0", "csrfToken": "cli-daemon-token",
+                "subclientType": "cli",
+            }), encoding="utf-8")
+            Path(daemon, "cli_61150.json").write_text(json.dumps({
+                "pid": 5322, "httpsPort": 0, "httpPort": 61150,
+                "csrfToken": "unrelated-cli-fixture", "subclientType": "cli",
+            }), encoding="utf-8")
+            Path(daemon, "cli_61151.json").write_text(json.dumps({
+                "pid": 5323, "httpsPort": 0, "httpPort": 61151,
+                "csrfToken": "ide-mismatch-fixture", "subclientType": "cli",
+            }), encoding="utf-8")
+            with mock.patch.object(USAGE, "ANTIGRAVITY_DAEMON_DIRS", (str(daemon),)), \
+                    mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+                    mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(stdout=output)), \
+                    mock.patch.object(USAGE, "_antigravity_pid_alive", return_value=True), \
+                    mock.patch.object(USAGE, "_antigravity_listening_ports",
+                                      return_value=[61149, 61150, 61151]), \
+                    mock.patch.object(USAGE, "_discover_antigravity_credentials") as legacy:
+                processes = USAGE._antigravity_running_processes()
+                self.assertEqual([proc["pid"] for proc in processes], [5321])
+                endpoints = USAGE._antigravity_endpoints(processes[0])
+            legacy.assert_not_called()
+            saved = json.loads(Path(USAGE.ANTIGRAVITY_CREDENTIALS_CACHE).read_text())
+            self.assertEqual(saved["credentials"], {})
+
+        self.assertEqual(endpoints, [("http", 61149, "cli-daemon-token", True)])
+
+    def test_antigravity_cli_daemon_file_ignores_dead_pid_or_unlisted_port(self):
+        output = "5321 /Users/tester/.local/bin/agy\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            daemon = Path(tmp, "daemon")
+            daemon.mkdir()
+            Path(daemon, "cli_61149.json").write_text(json.dumps({
+                "pid": 5321, "httpsPort": 0, "httpPort": 61149,
+                "csrfToken": "cli-daemon-token", "subclientType": "cli",
+            }), encoding="utf-8")
+            with mock.patch.object(USAGE, "ANTIGRAVITY_DAEMON_DIRS", (str(daemon),)), \
+                    mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+                    mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(stdout=output)), \
+                    mock.patch.object(USAGE, "_antigravity_pid_alive", return_value=True), \
+                    mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[69999]), \
+                    mock.patch.object(USAGE, "_discover_antigravity_credentials", return_value={}):
+                processes = USAGE._antigravity_running_processes()
+                self.assertEqual(len(processes), 1)
+                self.assertEqual(processes[0]["csrf_token"], "")
+                self.assertNotIn("daemon_cli_endpoints", processes[0])
+
     def test_antigravity_daemon_file_with_dead_pid_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             daemon = Path(tmp, "daemon")
@@ -1581,12 +1656,11 @@ class ProviderQuotaTests(unittest.TestCase):
         process = {"pid": 9, "csrf_token": "token", "ls_port": 54570,
                    "ports": [51213], "daemon_ports": []}
         endpoints = USAGE._antigravity_endpoints(process)
-        self.assertEqual({port for _scheme, port, _csrf, _required in endpoints}, {51213})
-        self.assertIn(("https", 51213, "token", True), endpoints)
+        self.assertEqual(endpoints, [], "Do not send a stale credential to a different listener")
 
         unknown = {"pid": 9, "csrf_token": "token", "ls_port": 54570, "ports": []}
         endpoints = USAGE._antigravity_endpoints(unknown)
-        self.assertIn(54570, {port for _scheme, port, _csrf, _required in endpoints})
+        self.assertEqual(endpoints, [], "Missing ownership information must fail closed")
 
     def test_antigravity_fetch_keeps_other_processes_after_csrf_rejection(self):
         process = {"pid": 777, "csrf_token": "bad-token", "ports": [63040]}
@@ -1667,7 +1741,7 @@ class ProviderQuotaTests(unittest.TestCase):
         proxy, target = servers
         proxy_url = f"http://127.0.0.1:{proxy.server_port}"
         process = {"pid": 0, "csrf_token": token, "ls_port": target.server_port}
-        with mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[]):
+        with mock.patch.object(USAGE, "_antigravity_listening_ports", return_value=[target.server_port]):
             endpoint = next(e for e in USAGE._antigravity_endpoints(process) if e[0] == "http")
         for source in ("environment", "system"):
             with self.subTest(source=source):
@@ -1812,6 +1886,162 @@ class ProviderQuotaTests(unittest.TestCase):
             # 超过 reset 之后，正常过期返回 None
             expired = USAGE._cached_provider_quota("antigravity", marker, max_age=60, now_epoch=1800002000)
             self.assertIsNone(expired)
+
+    def test_antigravity_cli_never_reads_children_or_other_processes(self):
+        processes = [{"pid": 9001, "kind": "cli"}]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_antigravity_proc_env", return_value={}) as proc_env, \
+                    mock.patch.object(USAGE.subprocess, "run", side_effect=AssertionError):
+                self.assertEqual(USAGE._discover_antigravity_credentials(processes), {})
+            proc_env.assert_called_once_with(9001)
+
+    def test_antigravity_rejects_unowned_shared_and_missing_ports(self):
+        for ports, claimed in (([], 61300), ([61301], 61300), ([61300], None), ([61300], 61300)):
+            procs = [{"pid": 1, "ports": ports}, {"pid": 2, "ports": [61300]}]
+            self.assertEqual(USAGE._antigravity_attach_credentials(procs, {1: ("fixture", claimed)}), {})
+            self.assertNotIn("csrf_token", procs[0])
+        for address in ("remote.invalid:61300", "127.0.0.1:65536", "localhost:0", "", "file:///x"):
+            self.assertIsNone(USAGE._antigravity_local_credential({
+                "ANTIGRAVITY_CSRF_TOKEN": "fixture", "ANTIGRAVITY_LS_ADDRESS": address,
+            }))
+
+    def test_antigravity_known_listener_only_and_no_new_credential_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            proc = {"pid": 313, "kind": "cli", "ports": [5001, 5002], "csrf_token": ""}
+            with mock.patch.object(USAGE, "_antigravity_process_infos", return_value=[proc]), \
+                    mock.patch.object(USAGE, "_antigravity_daemon_credentials", return_value=[]), \
+                    mock.patch.object(USAGE, "_antigravity_proc_env", return_value={
+                        "ANTIGRAVITY_CSRF_TOKEN": "private-fixture", "ANTIGRAVITY_LS_ADDRESS": "localhost:5001",
+                    }), mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(stdout="")), \
+                    mock.patch.object(USAGE, "_windows_powershell", return_value=""):
+                active = USAGE._antigravity_running_processes()
+            self.assertEqual({p for _, p, _, _ in USAGE._antigravity_endpoints(active[0])}, {5001})
+            for path in Path(tmp).glob("*.json"):
+                self.assertNotIn("private-fixture", path.read_text())
+            self.assertFalse(hasattr(USAGE, "record_antigravity_credentials"))
+
+    def test_antigravity_attach_credentials_does_not_cross_assign_port_owner(self):
+        proc_a = {"pid": 3609, "kind": "cli", "csrf_token": "", "ports": [54937, 54938]}
+        proc_b = {"pid": 9881, "kind": "cli", "csrf_token": "", "ports": [57439, 57440]}
+        discovered = {
+            3609: ("token-b", 57440),
+            9881: ("token-b", 57440),
+        }
+        saved = USAGE._antigravity_attach_credentials([proc_a, proc_b], discovered)
+        self.assertEqual(proc_a["csrf_token"], "")
+        self.assertEqual(proc_b["csrf_token"], "token-b")
+        self.assertEqual(proc_b["ls_port"], 57440)
+        self.assertEqual(saved, {"9881": {"token": "token-b", "port": 57440}})
+
+    def test_antigravity_running_cli_auth_failure_falls_back_to_latest_cached_snapshot(self):
+        now = int(USAGE.datetime.now().timestamp())
+        new_proc = {"pid": 9999, "kind": "cli", "csrf_token": "", "ports": [57440]}
+        endpoints = [("http", 57440, "", False)]
+        cached_quota = {
+            "available": True,
+            "plan": "Google AI Pro",
+            "account": "cached@example.com",
+            "windows": [
+                {"id": "antigravity-gemini-weekly", "title": "Gemini 周", "used_pct": 12.0,
+                 "reset": now + 500000, "window_minutes": 10080, "detail": None, "usage_known": True},
+                {"id": "antigravity-gemini-5h", "title": "Gemini 5h", "used_pct": 25.0,
+                 "reset": now + 10000, "window_minutes": 300, "detail": None, "usage_known": True},
+            ],
+            "details": [],
+            "source": "antigravity-local",
+            "updated": now - 600,
+            "stale": False,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            USAGE._save_provider_quota_cache("antigravity", "old-pid-marker", cached_quota, fetched_at=now - 600)
+            with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=[new_proc]), \
+                    mock.patch.object(USAGE, "_antigravity_endpoints", return_value=endpoints), \
+                    mock.patch.object(USAGE, "_antigravity_request", side_effect=RuntimeError("HTTP 401")):
+                fallback = USAGE.fetch_antigravity_quota()
+        self.assertTrue(fallback["available"])
+        self.assertTrue(fallback["stale"])
+        self.assertEqual(fallback["source"], "cache")
+        self.assertEqual(fallback["account"], "cached@example.com")
+        self.assertEqual([w["used_pct"] for w in fallback["windows"]], [12.0, 25.0])
+
+    def test_antigravity_stale_inherited_environ_does_not_shadow_live_credentials(self):
+        procs = [{"pid": 3609, "kind": "cli", "ports": [54938]},
+                 {"pid": 9881, "kind": "cli", "ports": [57440]}]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+            "ANTIGRAVITY_CSRF_TOKEN": "stale", "ANTIGRAVITY_LS_ADDRESS": "localhost:56275",
+        }):
+            self.isolate_cache(Path(tmp))
+            Path(USAGE.ANTIGRAVITY_CREDENTIALS_CACHE).write_text(json.dumps({
+                "credentials": {"3609": {"token": "cached-live", "port": 54938}}
+            }), encoding="utf-8")
+            with mock.patch.object(USAGE, "_antigravity_proc_env", side_effect=lambda pid: {} if pid == 3609 else {
+                "ANTIGRAVITY_CSRF_TOKEN": "own-live", "ANTIGRAVITY_LS_ADDRESS": "localhost:57440",
+            }):
+                discovered = USAGE._discover_antigravity_credentials(procs)
+                USAGE._antigravity_attach_credentials(procs, discovered)
+        self.assertEqual([p.get("csrf_token") for p in procs], ["cached-live", "own-live"])
+
+    def test_antigravity_fetch_tries_remaining_live_process_before_returning_stale_fallback(self):
+        now = int(USAGE.datetime.now().timestamp())
+        proc_no_csrf = {"pid": 1001, "kind": "cli", "csrf_token": "", "ports": [50001]}
+        proc_live = {"pid": 1002, "kind": "cli", "csrf_token": "live-token", "ports": [50002]}
+        ep_no_csrf = [("http", 50001, "", False)]
+        ep_live = [("http", 50002, "live-token", True)]
+        stale_cached = {
+            "available": True,
+            "plan": "Google AI Pro",
+            "account": "old@example.com",
+            "windows": [
+                {"id": "antigravity-gemini-5h", "title": "Gemini 5h", "used_pct": 8.0,
+                 "reset": now + 3600, "window_minutes": 300, "detail": None, "usage_known": True},
+            ],
+            "details": [],
+            "source": "antigravity-local",
+            "updated": now - 600,
+            "stale": False,
+        }
+        live_summary = {
+            "groups": [{
+                "displayName": "Gemini",
+                "buckets": [{
+                    "bucketId": "5h",
+                    "remainingFraction": 0.92,
+                    "resetTime": "2026-12-16T17:25:00Z",
+                }],
+            }]
+        }
+        live_status = {"userStatus": {"email": "new@example.com", "userTier": {"name": "Google AI Pro"}}}
+
+        def fake_endpoints(proc):
+            return ep_no_csrf if proc["pid"] == 1001 else ep_live
+
+        called_ports = []
+
+        def fake_request(ep, path, body, **_kwargs):
+            called_ports.append(ep[1])
+            if ep[1] == 50001:
+                raise RuntimeError("HTTP 401")
+            if path.endswith("RetrieveUserQuotaSummary"):
+                return live_summary
+            return live_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            marker_1001 = USAGE._provider_credential_marker(
+                "antigravity", "quota-summary-v4", 1001, "", ep_no_csrf)
+            USAGE._save_provider_quota_cache("antigravity", marker_1001, stale_cached, fetched_at=now - 600)
+            with mock.patch.object(USAGE, "_antigravity_running_processes", return_value=[proc_no_csrf, proc_live]), \
+                    mock.patch.object(USAGE, "_antigravity_endpoints", side_effect=fake_endpoints), \
+                    mock.patch.object(USAGE, "_antigravity_request", side_effect=fake_request):
+                quota = USAGE.fetch_antigravity_quota(force=True)
+        self.assertTrue(quota["available"])
+        self.assertFalse(quota["stale"])
+        self.assertEqual(quota["account"], "new@example.com")
+        # 有 csrf_token 的进程应优先被请求，无需先撞无凭据进程的 401
+        self.assertEqual(called_ports[0], 50002)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
+import { compactStrings } from "./scripts/compact-strings.mjs";
 
 const host = process.env.TAURI_DEV_HOST;
 const repoRoot = path.resolve(__dirname, "..");
@@ -54,9 +55,25 @@ function devCollector(): Plugin {
   };
 }
 
+// Preserve the same lazy, one-file-per-language imports used in development.
+function compactDictionaries(): Plugin {
+  return {
+    name: "tokei-compact-dictionaries",
+    apply: "build",
+    enforce: "pre",
+    load(id) {
+      if (!id.endsWith(".lproj/Localizable.strings?raw")) return;
+      const file = id.slice(0, -"?raw".length);
+      this.addWatchFile(file);
+      const text = compactStrings(fs.readFileSync(file, "utf8"));
+      return "export default " + JSON.stringify(text);
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [react(), devCollector()],
+  plugins: [react(), compactDictionaries(), devCollector()],
   clearScreen: false,
   build: { manifest: true },
   server: {

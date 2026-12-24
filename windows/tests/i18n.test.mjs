@@ -2,6 +2,25 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 import { testRuntime } from "./runtime.mjs";
+import { compactStrings } from "../scripts/compact-strings.mjs";
+
+test("compacted startup dictionaries preserve every key, translation and escape", async () => {
+  const runtime = await testRuntime();
+  try {
+    const { parseStrings } = await runtime.load("src/lib/i18n.ts");
+    const root = new URL("../../Tokei/Localization/", import.meta.url);
+    for (const folder of readdirSync(root).filter(name => name.endsWith(".lproj"))) {
+      const source = readFileSync(new URL(folder + "/Localizable.strings", root), "utf8");
+      const minified = compactStrings(source);
+      assert.ok(minified.length < source.length);
+      assert.deepEqual(parseStrings(minified), parseStrings(source), folder);
+    }
+    const text = '/* "note" */\n" a b " = " https://host/a /* text */ \\"hi\\" \\n "; // end\n';
+    assert.deepEqual(parseStrings(compactStrings(text)), parseStrings(text));
+  } finally {
+    await runtime.close();
+  }
+});
 
 test("raw localization imports do not add CRLF escapes to startup bundles", () => {
   const root = new URL("../../Tokei/Localization/", import.meta.url);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=45
+# TOKEI_COLLECTOR_REVISION=46
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -1082,6 +1082,8 @@ def _nice_model_label(m):
         return "合成"
     if m == "unknown":
         return "未知"
+    if m.startswith("group/"):
+        return "路由模型未识别"
     import re
     s = m.lower()
     for key, disp in (("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"),
@@ -5106,6 +5108,8 @@ def _codex_price_model(model):
     if _codex_is_reserve_model(model):
         # Reserve 单独计量,按 Luna 级别计价,不吃 gpt-5.5 兜底。
         return _CODEX_RESERVE_PRICE_MODEL
+    if isinstance(model, str) and model.startswith("group/"):
+        return None  # unknown gateway route: preserve tokens, never guess a GPT price
     # 没有公开价的（如自动审批用的 codex-auto-review）按 gpt-5.5 估算
     return model if _has_known_price(model) else "openai/gpt-5.5"
 
@@ -5192,7 +5196,7 @@ def _format_codex_models(bucket):
         grouped[mid] = _ledger_values(grouped.get(mid, {}), stats)
     for row in rows:
         mid = row["model_id"]
-        if _codex_is_reserve_model(mid):
+        if _codex_is_reserve_model(mid) or str(mid).startswith("group/"):
             continue
         tiers = []
         tokens = 0
@@ -5607,6 +5611,13 @@ def _codex_link_segment_mirrors(file_cache):
                 changed_paths.add(path)
                 if len(response_event) > 15 and response_event[15]:
                     _codex_set_event_tier(event, response_event[15])
+                if (len(response_event) > 16 and response_event[16]
+                        and event[11] == response_event[16]):
+                    event.extend([None] * max(0, 17 - len(event)))
+                    event[16] = response_event[16]
+                    event[11] = response_event[11]
+                    event[10] = response_event[10]
+                    file_cache[path].pop("route_log_sig", None)
                 if (_codex_is_reserve_model(event[11])
                         or _codex_is_reserve_model(response_event[11])):
                     if _codex_reclassify_reserve_event(event):
@@ -6211,6 +6222,177 @@ def _codex_rollout_files():
 _CODEX_UNKNOWN = object()
 
 
+# The optional gateway is a local hint. Never save its raw response IDs or
+# requests. Limit a cold lookup to recent history and resume append-only logs.
+_MAGPIE_USAGE_FILE = os.path.join(HOME, ".config", "magpie", "usage.jsonl")
+_MAGPIE_MAX_BYTES = 16 * 1024 * 1024
+_MAGPIE_MAX_LINE = 128 * 1024
+
+
+def _magpie_signature(info):
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size]
+
+
+def _magpie_served_models(signature, previous, wanted):
+    """Join only Codex routing groups. A sessionless ID must be unambiguous."""
+    import stat
+
+    def guard(file, size):
+        file.seek(max(size - 512, 0))
+        return hashlib.sha256(file.read(min(size, 512))).hexdigest()
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    matches = {}
+    with os.fdopen(os.open(_MAGPIE_USAGE_FILE, flags), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or _magpie_signature(info) != signature:
+            return None
+        size = info.st_size
+        start = max(0, size - _MAGPIE_MAX_BYTES)
+        if (previous and previous[:2] == signature[:2] and previous[3] < size
+                and guard(file, previous[3]) == previous[4]):
+            # Include overlap for a partially written line or a slightly earlier
+            # reply logged by the gateway before Codex flushed its rollout.
+            start = max(start, previous[3] - 2 * _MAGPIE_MAX_LINE)
+        file.seek(max(0, start - 1))
+        discard = start > 0 and file.read(1) != b"\n"
+        while file.tell() < size:
+            line = file.readline(min(_MAGPIE_MAX_LINE, size - file.tell()))
+            if not line:
+                break
+            oversize = not line.endswith(b"\n") and file.tell() < size
+            if discard or oversize:
+                discard = oversize
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            if not isinstance(record, dict) or record.get("agent") != "codex":
+                continue
+            group, raw_id = record.get("req"), record.get("response_id")
+            if (not isinstance(group, str) or not group.startswith("group/")
+                    or not isinstance(raw_id, str) or not raw_id or len(raw_id) > 1024):
+                continue
+            key = (group, hashlib.sha256(raw_id.encode("utf-8", "surrogatepass")).hexdigest())
+            if key[1] not in wanted:
+                continue
+            session = record.get("native_session") or record.get("session")
+            if session is not None and (not isinstance(session, str) or not session.strip()):
+                continue
+            model = record.get("served") or record.get("model")
+            if (not isinstance(model, str) or not _names_model(model)
+                    or not re.fullmatch(r"[\w.-]+(?:/[\w.:-]+)*", model)
+                    or len(model) > 160 or _codex_is_reserve_model(model)):
+                continue
+            # The gateway is not a source of free-form labels for sync/export.
+            resolved = _exact_pricing_id(_model_identity_id(model))
+            if not resolved:
+                continue
+            by_session = matches.setdefault(key, {})
+            if session in by_session and by_session[session] != resolved:
+                resolved = None  # conflicting answers never become last-row-wins
+            by_session[session] = resolved
+        if _magpie_signature(os.fstat(file.fileno())) != signature:
+            return None
+        return matches, signature + [guard(file, size)]
+
+
+def _codex_route_backfill_needed(entry):
+    if not isinstance(entry, dict) or entry.get("routing_v") == 2:
+        return False
+    if entry.get("has_routes") or str(entry.get("active_model") or "").startswith("group/"):
+        return True
+    return any(
+        model.startswith("group/")
+        for field in ("days", "deduped_days")
+        for day in (entry.get(field) or {}).values()
+        for model in (day.get("models") or {})
+    )
+
+
+def _codex_tag_route(event, group, prior):
+    # [12] is already the digest used by dedup. Keep the original group at
+    # [16] so a rotated log or a tier/pricing reparse does not lose the join.
+    if not event[12] or _codex_is_reserve_model(event[11]):
+        return
+    event.extend([None] * max(0, 17 - len(event)))
+    event[16] = group
+    model = prior.get((group, event[12]))
+    if model:
+        event[11] = model
+        event[10] = _codex_estimated_cost(model, *event[6:9], event[15])
+
+
+def _codex_backfill_routed_events(cache):
+    import stat
+    candidates = {p: e for p, e in cache["codex"].items() if e.get("has_routes")}
+    if not candidates:
+        return set()
+    try:
+        info = os.stat(_MAGPIE_USAGE_FILE, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            return set()
+        signature = _magpie_signature(info)
+        pending = {p: e for p, e in candidates.items()
+                   if e.get("route_pending") or (e.get("route_log_sig") or [])[:4] != signature}
+        if not pending:
+            return set()
+        # Filter on digests already held for dedup. An unrelated log append
+        # should not load every historical event sidecar into memory.
+        wanted = {}
+        for entry in candidates.values():
+            for digest in entry.get("response_ids", ()):
+                wanted.setdefault(digest, set()).add(entry.get("session_id"))
+        if not wanted:
+            return set()
+        previous = next(iter(pending.values())).get("route_log_sig")
+        if any(e.get("route_log_sig") != previous for e in pending.values()):
+            previous = None
+        result = _magpie_served_models(signature, previous, wanted)
+        if result is None:
+            return set()
+        models, stamp = result
+    except OSError:
+        return set()
+
+    changed = set()
+    sessions = {session for _, digest in models for session in wanted[digest]}
+    for path, entry in pending.items():
+        session = entry.get("session_id")
+        if session in sessions:
+            try:
+                events = list(_iter_codex_cached_events(path))
+            except OSError:
+                continue
+            for event in events:
+                if len(event) <= 16 or not event[16] or _codex_is_reserve_model(event[11]):
+                    continue
+                answers = models.get((event[16], event[12]))
+                if not answers:
+                    continue  # preserve earlier confirmed attribution after rotation
+                if session and session in answers:
+                    resolved = answers[session]
+                elif None in answers and len(answers) == 1 and len(wanted[event[12]]) == 1:
+                    resolved = answers[None]
+                else:
+                    continue
+                model = resolved or event[16]
+                if (previous and previous[3] < signature[3] and _names_model(event[11])
+                        and resolved and event[11] != resolved):
+                    model = event[16]  # conflicting append outside the overlap
+                if event[11] != model:
+                    event[11] = model
+                    event[10] = _codex_estimated_cost(model, *event[6:9], event[15])
+                    changed.add(path)
+            if path in changed:
+                entry["event_cache_size"] = _codex_write_event_cache(path, events, index_entry=entry)
+        entry["route_log_sig"] = stamp
+        entry.pop("route_pending", None)
+        cache["_dirty"] = True
+    return changed
+
+
 def _codex_page_key(path, entry):
     """同一会话里「这是哪一页」。
 
@@ -6388,6 +6570,10 @@ def scan_codex(bounds, cache, local_only=False):
             cur_file = f
         sig = f"{st.st_mtime_ns}:{size}"
         entry = fc.get(f)
+        route_backfill = _codex_route_backfill_needed(entry)
+        if isinstance(entry, dict) and not route_backfill and "routing_v" not in entry:
+            entry["routing_v"] = 2  # avoid walking every historical day on warm scans
+            cache["_dirty"] = True
         previous_event_cache_size = (
             entry.get("event_cache_size") if isinstance(entry, dict) else None
         )
@@ -6398,13 +6584,13 @@ def scan_codex(bounds, cache, local_only=False):
         if (not entry or entry.get("sig") != sig
                 or entry.get("parser_version") != _CODEX_PARSER_VERSION
                 or entry.get("accounting_version") != _CODEX_ACCOUNTING_VERSION
-                or not event_cache_ready or f in perf_backfill):
+                or not event_cache_ready or f in perf_backfill or route_backfill):
             # Compressed rollouts are immutable snapshots: always parse them whole
             # (offsets would refer to compressed bytes, not records).
             complete_offset = None if is_zst else _codex_complete_offset(f, size)
             file_id = f"{st.st_dev}:{st.st_ino}"
             append_from = None
-            if (isinstance(entry, dict) and f not in perf_backfill and not is_zst
+            if (isinstance(entry, dict) and f not in perf_backfill and not route_backfill and not is_zst
                     and entry.get("parser_version") == _CODEX_PARSER_VERSION
                     and entry.get("accounting_version") == _CODEX_ACCOUNTING_VERSION):
                 old_offset = int(entry.get("parsed_size", 0) or 0)
@@ -6413,9 +6599,17 @@ def scan_codex(bounds, cache, local_only=False):
                         and event_cache_ready):
                     append_from = old_offset
 
+            prior_routes = {}
             if append_from is None:
-                events = []
                 session_id, forked_from_id, history_base = _codex_session_meta(f)
+                if (event_cache_ready and entry.get("has_routes") and entry.get("routing_v") == 2
+                        and session_id == entry.get("session_id")):
+                    for prior_event in _iter_codex_cached_events(f):
+                        if (len(prior_event) > 16 and prior_event[16]
+                                and _names_model(prior_event[11])
+                                and not _codex_is_reserve_model(prior_event[11])):
+                            prior_routes[prior_event[16], prior_event[12]] = prior_event[11]
+                events = []
                 file_limits = None; file_limits_ts = None; file_plan = None
                 week_since = None
                 file_g_limits = None; file_g_ts = None; file_g_plan = None
@@ -6423,6 +6617,7 @@ def scan_codex(bounds, cache, local_only=False):
                 file_last_total = None
                 prev_total_key = None
                 file_model = None
+                has_routes = False
                 file_tier = None
                 tier_changes = []
                 response_ids = set()
@@ -6446,6 +6641,7 @@ def scan_codex(bounds, cache, local_only=False):
                 previous = entry.get("prev_total_key")
                 prev_total_key = tuple(previous) if isinstance(previous, (list, tuple)) else None
                 file_model = entry.get("active_model")
+                has_routes = bool(entry.get("has_routes"))
                 file_tier = entry.get("active_tier")
                 tier_changes = list(entry.get("tier_changes") or [])
                 response_ids = set(entry.get("response_ids") or [])
@@ -6460,6 +6656,7 @@ def scan_codex(bounds, cache, local_only=False):
                         f, start_offset=parse_start, end_offset=complete_offset):
                     if record_kind == "model":
                         file_model = record
+                        has_routes |= record.startswith("group/")
                         continue
                     if record_kind == "trigger":
                         # 工具结果 / 用户消息写入：下一个请求从这一刻开始
@@ -6535,6 +6732,9 @@ def scan_codex(bounds, cache, local_only=False):
                                 prior_events[-1][12] = response_id
                                 if "service_tier" in payload:
                                     _codex_set_event_tier(prior_events[-1], speed)
+                                if str(file_model or "").startswith("group/"):
+                                    _codex_tag_route(
+                                        prior_events[-1], file_model, prior_routes)
                                 if prior_events is not events:
                                     entry["event_cache_size"] = _codex_write_event_cache(f, prior_events, index_entry=entry)
                                     dedupe_paths.add(f)
@@ -6619,8 +6819,11 @@ def scan_codex(bounds, cache, local_only=False):
                         # timestamp, local day, cumulative usage, incremental usage, cost,
                         # model, response id, generation seconds, time to first token, selected tier
                         if li or lc or lo or lr:
-                            events.append([ts.isoformat(), dk, *totals, li, lc, lo, lr, cost, model,
-                                           response_id, gen, ttft, speed])
+                            event = [ts.isoformat(), dk, *totals, li, lc, lo, lr, cost, model,
+                                     response_id, gen, ttft, speed]
+                            if str(file_model or "").startswith("group/"):
+                                _codex_tag_route(event, file_model, prior_routes)
+                            events.append(event)
                             perf_trigger = perf_first = None
             except OSError:
                 continue
@@ -6675,6 +6878,7 @@ def scan_codex(bounds, cache, local_only=False):
                 "active_model": file_model, "parser_version": _CODEX_PARSER_VERSION,
                 "active_tier": file_tier, "tier_changes": tier_changes,
                 "accounting_version": _CODEX_ACCOUNTING_VERSION,
+                "routing_v": 2, "has_routes": has_routes,
                 "response_ids": sorted(response_ids), "pending_responses": pending_responses,
                 "last_legacy_snapshot": last_legacy_snapshot,
                 "perf_state": [perf_trigger, perf_first],
@@ -6697,6 +6901,10 @@ def scan_codex(bounds, cache, local_only=False):
             # or removed. Recheck the head if the next record adds an identity.
             if append_from is not None and entry.get("review_replay_day"):
                 fc[f]["review_replay_day"] = entry["review_replay_day"]
+            if has_routes and append_from is not None and entry.get("route_log_sig"):
+                fc[f]["route_log_sig"] = entry["route_log_sig"]
+                if entry.get("route_pending") or len(response_ids) != len(entry.get("response_ids", ())):
+                    fc[f]["route_pending"] = True
             if "quota_index" in metadata:
                 fc[f]["quota_index"] = metadata["quota_index"]
             if history_base is not _CODEX_UNKNOWN:
@@ -6714,6 +6922,10 @@ def scan_codex(bounds, cache, local_only=False):
     linked_paths = _codex_link_segment_mirrors(fc)
     if linked_paths:
         dedupe_paths.update(linked_paths)
+    routed_paths = _codex_backfill_routed_events(cache)
+    if routed_paths:
+        dedupe_paths.update(routed_paths)
+        cache["_dirty"] = True
     # 项目路径按需补齐,让 Codex 参与项目足迹与回顾页。没读到也写空串占位,
     # 免得每轮扫描都为同一批读不出 cwd 的会话重复开文件。
     horizon = (datetime.now() - timedelta(days=_CODEX_PROJECT_BACKFILL_DAYS)).isoformat()

@@ -904,3 +904,6 @@
 "%@ 亿 token" = "%@ × 100 M tokens";
 "%@ 万亿 token" = "%@ × 1 000 Md tokens";
 "单日 %@ 亿 token" = "%@ × 100 M en un jour";
+
+/* Codex Magpie routing */
+"路由模型未识别" = "Modèle de routage non identifié";

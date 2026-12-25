@@ -36,6 +36,10 @@ struct SessionDirectorySettings: View {
     @State private var directories: [String: [String]] = [:]
     @State private var issue: String?
 
+    init(refresh: @escaping () -> Void) {
+        self.refresh = refresh
+    }
+
     private var current: [String] { directories[tool] ?? [] }
 
     var body: some View {

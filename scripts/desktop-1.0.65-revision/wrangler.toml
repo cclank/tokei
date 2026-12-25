@@ -1,0 +1,12 @@
+name = "tokei-desktop-1065-revision"
+main = "index.js"
+compatibility_date = "2025-09-15"
+workers_dev = false
+preview_urls = false
+routes = [
+  { pattern = "https://dl.lanshuagent.com/tokei/Tokei-v1.0.65.dmg*", zone_name = "lanshuagent.com" },
+  { pattern = "https://dl.lanshuagent.com/tokei/Tokei_1.0.65_x64-setup.exe*", zone_name = "lanshuagent.com" },
+  { pattern = "https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.65_amd64.deb*", zone_name = "lanshuagent.com" }
+]
+[observability]
+enabled = false

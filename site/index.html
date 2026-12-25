@@ -507,6 +507,9 @@ nav .container{display:flex;align-items:center;justify-content:space-between}
   letter-spacing:-.02em;margin-bottom:14px;line-height:1.2;
 }
 .vault p{font-size:clamp(14px,1.5vw,17px);color:var(--t2);max-width:460px;margin:0 auto;line-height:1.6}
+.install-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:48px}
+.install-grid .vault{width:100%;overflow-wrap:anywhere}
+@media(max-width:720px){.install-grid{grid-template-columns:minmax(0,1fr)}}
 .pills{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:28px}
 .pill{
   padding:7px 16px;font-size:12.5px;font-weight:500;
@@ -665,14 +668,14 @@ body::after{
     </p>
 
     <div class="hero-btns rv rv-d4">
-      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.65.dmg?build=20261225" class="btn-p">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.66.dmg?build=20261226" class="btn-p">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 1v10M4 7l4 4 4-4M2 14h12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span class="en">Download for Mac</span><span class="zh">下载 macOS 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.65_x64-setup.exe?build=20261225" class="btn-s">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.66_x64-setup.exe?build=20261226" class="btn-s">
         <span class="en">Download for Windows</span><span class="zh">下载 Windows 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.65_amd64.deb?build=20261225" class="btn-s">
+      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.66_amd64.deb?build=20261226" class="btn-s">
         <span class="en">Linux (.deb)</span><span class="zh">下载 Linux 版</span>
       </a>
       <a href="https://github.com/cclank/tokei" class="btn-s" target="_blank" rel="noopener">
@@ -1270,7 +1273,7 @@ body::after{
       </h2>
     </div>
 
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:48px">
+    <div class="install-grid">
       <!-- 安装说明 -->
       <div class="vault rv" style="text-align:left;max-width:none;padding:36px 32px">
         <h3 style="font-size:20px;font-weight:700;margin-bottom:18px;display:flex;align-items:center;gap:10px">
@@ -1371,14 +1374,14 @@ body::after{
       <span class="zh">免费、开源，为在意自己工具的开发者而建。</span>
     </p>
     <div class="hero-btns" style="margin-top:44px">
-      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.65.dmg?build=20261225" class="btn-p" target="_blank" rel="noopener">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.66.dmg?build=20261226" class="btn-p" target="_blank" rel="noopener">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 1v10M4 7l4 4 4-4M2 14h12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span class="en">Download for macOS</span><span class="zh">下载 macOS 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.65_x64-setup.exe?build=20261225" class="btn-s" target="_blank" rel="noopener">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.66_x64-setup.exe?build=20261226" class="btn-s" target="_blank" rel="noopener">
         <span class="en">Download for Windows</span><span class="zh">下载 Windows 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.65_amd64.deb?build=20261225" class="btn-s" target="_blank" rel="noopener">
+      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.66_amd64.deb?build=20261226" class="btn-s" target="_blank" rel="noopener">
         <span class="en">Linux (.deb)</span><span class="zh">下载 Linux 版</span>
       </a>
       <a href="https://github.com/cclank/tokei" class="btn-s" target="_blank" rel="noopener">

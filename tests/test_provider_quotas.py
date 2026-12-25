@@ -1052,6 +1052,38 @@ class ProviderQuotaTests(unittest.TestCase):
         self.assertEqual(quota["windows"][0]["window_minutes"], 10080)
         self.assertEqual(quota["windows"][1]["window_minutes"], 300)
 
+    def test_antigravity_cli_match_ignores_arguments_and_directories(self):
+        output = "\n".join((
+            "11 node /srv/host/main.js serve --agy /Users/tester/.local/bin/agy",
+            "12 python3 /Users/tester/.gemini/antigravity-cli/brain/run/script.py",
+            '13 python3 -c "import time; time.sleep(300)" --bin /usr/local/bin/agy',
+            '14 "C:\\Program Files\\nodejs\\node.exe" serve --agy C:\\tools\\agy.exe',
+            "15 /opt/antigravity-cli/helper --watch",
+            "16 /usr/bin/tail -f /tmp/agy",
+            "17 vim agy",
+        ))
+        self.assertEqual(USAGE._antigravity_process_infos(output), [])
+
+    def test_antigravity_cli_match_accepts_executable_forms(self):
+        for command in (
+                "agy", "agy --resume", "/Users/tester/.local/bin/agy",
+                "/usr/local/bin/antigravity-cli chat", "/usr/local/bin/antigravity_cli",
+                "/Users/tester/.gemini/antigravity-cli/bin/agy --resume",
+                "C:\\tools\\AGY.EXE chat",
+                '"C:\\Users\\Test User\\bin\\agy.exe" --resume'):
+            with self.subTest(command=command):
+                processes = USAGE._antigravity_process_infos("21 " + command)
+                self.assertEqual([(p["pid"], p["kind"]) for p in processes], [(21, "cli")])
+
+    def test_antigravity_cli_match_checks_unquoted_path_with_spaces_on_disk(self):
+        path = "/Users/tester/Library/Application Support/Tool/bin/agy"
+        output = f"31 {path} --resume\n32 /usr/bin/python3 /tmp/agy"
+        with mock.patch.object(USAGE.os.path, "isfile", side_effect=lambda p: p == path):
+            processes = USAGE._antigravity_process_infos(output)
+        self.assertEqual([p["pid"] for p in processes], [31])
+        with mock.patch.object(USAGE.os.path, "isfile", return_value=False):
+            self.assertEqual(USAGE._antigravity_process_infos(output), [])
+
     def test_antigravity_hub_process_without_argv_csrf_is_discovered(self):
         for executable in (
                 "/Applications/Antigravity.app/Contents/Resources/bin/language_server",

@@ -11917,6 +11917,24 @@ def _antigravity_extract_flag(command, flag):
     return match.group(1) if match else None
 
 
+_ANTIGRAVITY_CLI_NAME = r"(?:antigravity-cli|antigravity_cli|agy)(?:\.exe)?"
+
+
+def _antigravity_is_cli_command(command):
+    """只看可执行文件名。参数或目录名里出现 agy、antigravity-cli 的是无关进程。"""
+    command = command.strip()
+    quoted = re.match(r'"([^"]+)"', command)
+    executable = quoted.group(1) if quoted else command.split(None, 1)[0] if command else ""
+    if re.fullmatch(_ANTIGRAVITY_CLI_NAME, re.split(r"[/\\]", executable)[-1], re.I):
+        return True
+    # ps 不给路径加引号,「Application Support/…/agy」会在空格处断开。
+    # 命令行本身分不清这是路径还是参数,只认磁盘上确实存在的文件。
+    if quoted or not re.match(r"/|[a-z]:[/\\]", command, re.I):
+        return False
+    return any(os.path.isfile(command[:match.end()]) for match in
+               re.finditer(r"[/\\]" + _ANTIGRAVITY_CLI_NAME + r"(?=\s|$)", command, re.I))
+
+
 def _antigravity_process_kind(command):
     lower = command.lower()
     # Windows 的命令行常带引号："C:\…\language_server_windows_x64.exe" --csrf_token …
@@ -11927,7 +11945,7 @@ def _antigravity_process_kind(command):
                                        "antigravity ide.app/"))
     if language_server and app_match:
         return "ide"
-    if re.search(r"(^|[/\\])(antigravity-cli|antigravity_cli|agy)(?:\.exe)?\"?(?:\s|[/\\]|$)", lower):
+    if _antigravity_is_cli_command(command):
         return "cli"
     return None
 

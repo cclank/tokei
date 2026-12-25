@@ -262,6 +262,7 @@ struct PanelView: View {
     @AppStorage("showDoubaoWork") private var showDoubaoWork = true
     @AppStorage("showQoderIde") private var showQoder = true
     @AppStorage("showQoderWork") private var showQoderWork = true
+    private var sessionNames = LocalSessionCardNames()
     @AppStorage("showQoderCli") private var showQoderCli = true
     @AppStorage("showQoderCliCN") private var showQoderCliCN = true
     @AppStorage("showHermes") private var showHermes = true
@@ -845,12 +846,14 @@ struct PanelView: View {
             ToolCardItem(id: "qodercli", name: "Qoder CLI", visible: showQoderCli,
                          active: qclir.calls > 0 || qclir.totalTokens > 0,
                          tint: Theme.qodercli, content: AnyView(qodercliBlock(
-                            u.qodercli, qclir, name: "Qoder CLI", toolID: "qodercli",
+                            u.qodercli, qclir, name: sessionNames.title(for: "qodercli", fallback: "Qoder CLI"),
+                            toolID: "qodercli",
                             tint: Theme.qodercli, modelsOpen: $qoderCliModelsOpen))),
             ToolCardItem(id: "qodercli_cn", name: "Qoder CN", visible: showQoderCliCN,
                          active: qclicnr.calls > 0 || qclicnr.totalTokens > 0,
                          tint: Theme.qodercliCN, content: AnyView(qodercliBlock(
-                            u.qodercliCN, qclicnr, name: "Qoder CN", toolID: "qodercli_cn",
+                            u.qodercliCN, qclicnr, name: sessionNames.title(for: "qodercli_cn", fallback: "Qoder CN"),
+                            toolID: "qodercli_cn",
                             tint: Theme.qodercliCN, modelsOpen: $qoderCliCNModelsOpen))),
             ToolCardItem(id: "hermes", name: "Hermes", visible: showHermes, active: hr.sessions > 0,
                          tint: Theme.hermes, content: AnyView(hermesBlock(hr, modelsOpen: $hermesModelsOpen))),
@@ -864,7 +867,9 @@ struct PanelView: View {
                          active: lr.tasks > 0 || lr.in + lr.out + lr.cr + lr.cw + lr.reason > 0,
                          tint: Theme.openclaw, content: AnyView(openclawBlock(lr, modelsOpen: $openClawModelsOpen))),
             ToolCardItem(id: "pi", name: "Pi", visible: showPi, active: pr.sessions > 0,
-                         tint: Theme.pi, content: AnyView(tokenUsageBlock(title: "Pi Coding Agent", pr, tint: Theme.pi, modelsOpen: $piModelsOpen, toolID: "pi"))),
+                         tint: Theme.pi, content: AnyView(tokenUsageBlock(
+                            title: sessionNames.title(for: "pi", fallback: "Pi Coding Agent"), pr,
+                            tint: Theme.pi, modelsOpen: $piModelsOpen, toolID: "pi"))),
             ToolCardItem(id: "prime_agent", name: "Prime Agent", visible: showPrimeAgent, active: par.sessions > 0,
                          tint: Theme.primeAgent, content: AnyView(tokenUsageBlock(title: "Prime Agent", par, tint: Theme.primeAgent, modelsOpen: $primeAgentModelsOpen, toolID: "prime_agent"))),
             ToolCardItem(id: "workbuddy", name: "WorkBuddy", visible: showWorkBuddy, active: wr.sessions > 0,

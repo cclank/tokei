@@ -1071,3 +1071,4 @@
 "额外读取本机的会话日志，计入对应卡片。移除目录会保留历史统计。" = "Read extra local sessions on the matching card. Removing a folder keeps past usage.";
 "请选择未添加过的会话子目录。" = "Choose a session subfolder that has not been added yet.";
 "无法保存日志目录，请检查本机配置文件。" = "Could not save folders. Check your local configuration.";
+"本机卡片别名（可选，最多 12 字）" = "Local card name (optional, up to 12 characters)";

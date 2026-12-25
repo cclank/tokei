@@ -945,3 +945,4 @@
 "额外读取本机的会话日志，计入对应卡片。移除目录会保留历史统计。" = "Les sessions locales sont ajoutées à la carte correspondante. Retirer un dossier conserve l’historique.";
 "请选择未添加过的会话子目录。" = "Choisissez un sous-dossier de sessions qui n’a pas encore été ajouté.";
 "无法保存日志目录，请检查本机配置文件。" = "Impossible d’enregistrer les dossiers. Vérifiez la configuration locale.";
+"本机卡片别名（可选，最多 12 字）" = "Nom local de la carte (facultatif, 12 caractères max.)";

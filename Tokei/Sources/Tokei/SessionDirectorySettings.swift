@@ -1,7 +1,35 @@
 import AppKit
 import SwiftUI
 
+/// Only the local card header uses these names. Keep the tool ID, ledger and exports stable.
+struct LocalSessionCardNames: DynamicProperty {
+    @AppStorage("piCardAlias") private var pi = ""
+    @AppStorage("qoderCliCardAlias") private var qoder = ""
+    @AppStorage("qoderCliCNCardAlias") private var qoderCN = ""
+
+    private func field(_ tool: String) -> Binding<String> {
+        switch tool {
+        case "pi": return $pi
+        case "qodercli": return $qoder
+        case "qodercli_cn": return $qoderCN
+        default: return .constant("")
+        }
+    }
+
+    func binding(for tool: String) -> Binding<String> {
+        let field = field(tool)
+        return Binding(get: { field.wrappedValue },
+                       set: { field.wrappedValue = String($0.prefix(12)) })
+    }
+
+    func title(for tool: String, fallback: String) -> String {
+        let name = field(tool).wrappedValue.prefix(12).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return name.isEmpty ? fallback : name
+    }
+}
+
 struct SessionDirectorySettings: View {
+    private var names = LocalSessionCardNames()
     let refresh: () -> Void
     @State private var expanded = false
     @State private var tool = "pi"
@@ -25,6 +53,9 @@ struct SessionDirectorySettings: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .onChange(of: tool) { _ in issue = nil }
+                TextField(L("本机卡片别名（可选，最多 12 字）"), text: names.binding(for: tool))
+                    .textFieldStyle(.roundedBorder)
+                    .id(tool)
                 ForEach(current, id: \.self) { path in
                     HStack(spacing: 6) {
                         Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)

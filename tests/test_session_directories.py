@@ -130,6 +130,17 @@ class LocalSessionDirectoriesTests(unittest.TestCase):
             result = U.scan_qodercli(U.range_bounds(), self.cache, tool)["ranges"]["all"]
             self.assertEqual(U.token_total(result), 0)
 
+    def test_mac_card_aliases_stay_out_of_sync_and_sharing(self):
+        src = Path(__file__).resolve().parents[1] / "Tokei" / "Sources" / "Tokei"
+        panel = (src / "PanelView.swift").read_text(encoding="utf-8")
+        settings = (src / "SessionDirectorySettings.swift").read_text(encoding="utf-8")
+        for tool in ("pi", "qodercli", "qodercli_cn"):
+            self.assertIn(f'sessionNames.title(for: "{tool}"', panel)
+        for key in ("piCardAlias", "qoderCliCardAlias", "qoderCliCNCardAlias"):
+            self.assertIn(f'@AppStorage("{key}")', settings)
+        for file in ("UsageSummaryBuilder.swift", "UsageShareImage.swift", "SyncManager.swift"):
+            self.assertNotRegex((src / file).read_text(encoding="utf-8"), r"CardAlias|LocalSessionCardNames")
+
     def test_qoder_cn_keeps_its_own_requests_including_subagents(self):
         def reply(rid):
             return {"type": "assistant", "timestamp": self.now,

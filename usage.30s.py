@@ -14480,7 +14480,12 @@ def scan_qodercli(bounds, cache, tool="qodercli"):
             projects = _qoder_projects_root(directory)
             if os.path.normcase(projects) not in excluded:
                 roots.append(projects)
-    paths = sorted(set(_session_jsonl_paths(_existing_dirs(roots), qoder=True)))
+    # Preserve the spelling of the original cache key (notably Windows short paths).
+    # Canonicalize only for comparison, so aliases do not create duplicate sessions.
+    distinct = {}
+    for root in roots:
+        distinct.setdefault(os.path.normcase(os.path.realpath(root)), root)
+    paths = sorted(set(_session_jsonl_paths(distinct.values(), qoder=True)))
 
     stale = set(fc)
     for internal_key in ("_model", "_parser", "_requests", "_usage_days"):

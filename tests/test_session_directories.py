@@ -105,6 +105,21 @@ class LocalSessionDirectoriesTests(unittest.TestCase):
         self.assertEqual(list(U._session_jsonl_paths([str(self.other)])), [])
         self.assertEqual(self.scan_pi(), 0)
 
+    def test_qoder_alias_keeps_its_cache_key_after_canonical_comparison(self):
+        alias = self.home / "qoder"
+        self.write(self.other / "p" / "session.jsonl", [{
+            "type": "assistant", "timestamp": self.now,
+            "message": {"usage": {"request_id": "one", "output_tokens": 100}}}])
+        try:
+            alias.symlink_to(self.other, target_is_directory=True)
+        except OSError:
+            self.skipTest("creating symlinks is not allowed")
+        self.set_config(qodercli_session_dirs=[str(self.other)])
+        result = U.scan_qodercli(U.range_bounds(), self.cache)["ranges"]["all"]
+        self.assertEqual((U.token_total(result), result["sessions"]), (100, 1))
+        paths = [p for p in self.cache["qodercli"] if not p.startswith("_")]
+        self.assertEqual(paths, [str(alias / "p" / "session.jsonl")])
+
     def test_an_ambiguous_custom_qoder_root_is_not_counted_twice(self):
         self.set_config(qodercli_session_dirs=[str(self.other)],
                         qodercli_cn_session_dirs=[str(self.other / "projects")])

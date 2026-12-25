@@ -693,7 +693,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         statusItem?.isVisible = true
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.popover.isShown,
+            guard let self else { return }
+            if self.resumeAnnualReview() { return }
+            guard !self.popover.isShown,
                   let button = self.statusItem?.button, button.window != nil else { return }
             self.popoverAnchorButton = button
             self.togglePopover(anchorButton: button)
@@ -750,13 +752,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         togglePopover(anchorButton: b)
     }
 
+    // A menu-bar app has no Dock window to switch back to after pasting.
+    // Keep the current reader, including its page, artwork and paused playback.
+    @MainActor private func resumeAnnualReview() -> Bool {
+        guard let annualPanel else { return false }
+        annualPanel.present()
+        return true
+    }
+
     // Never resize or move the menu-bar anchor for an animated page. The
     // existing popover keeps its tab, scroll position and screen for Back.
     @MainActor private func presentAnnualReview(_ year: Int) {
-        if let annualPanel {
-            annualPanel.makeKeyAndOrderFront(nil)
-            return
-        }
+        if resumeAnnualReview() { return }
         guard let screen = popover.contentViewController?.view.window?.screen
                 ?? popoverAnchorButton?.window?.screen ?? NSScreen.main else { return }
         let panel = AnnualReviewPanel(on: screen, year: year, store: store) { [weak self] back in
@@ -770,13 +777,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @MainActor private func togglePopover(anchorButton b: NSStatusBarButton) {
+        if resumeAnnualReview() { return }
         if startsInReview {
             startsInReview = false
             presentAnnualReview(WrappedStory.year())
-            return
-        }
-        if let annualPanel {
-            annualPanel.dismiss(back: false)
             return
         }
         if popover.isShown {

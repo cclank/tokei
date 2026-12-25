@@ -41,7 +41,12 @@ final class AnnualReviewPanel: NSPanel, NSWindowDelegate {
     }
 
     func present() {
+        // Closing releases the host on the next run-loop turn. Do not raise
+        // a closing window if a second menu-bar click arrives in that gap.
+        guard finish != nil else { return }
+        if NSApp.isHidden { NSApp.unhide(nil) }
         NSApp.activate(ignoringOtherApps: true)
+        if isMiniaturized { deminiaturize(nil) }
         makeKeyAndOrderFront(nil)
     }
 

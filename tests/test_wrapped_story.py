@@ -118,7 +118,7 @@ class WrappedStoryTests(unittest.TestCase):
         self.assertNotIn("mode = .wrappedStory", panel)
         main = (SOURCE / "main.swift").read_text()
         presenter = main[main.index("private func presentAnnualReview"):main.index("private func togglePopover(anchorButton")]
-        self.assertIn("if let annualPanel", presenter)
+        self.assertIn("if resumeAnnualReview() { return }", presenter)
         self.assertIn("popover.performClose(nil)", presenter)
         self.assertNotIn("contentSize =", presenter)
         host = (SOURCE / "AnnualReviewPanel.swift").read_text()
@@ -142,6 +142,26 @@ class WrappedStoryTests(unittest.TestCase):
         self.assertIn("Resources/AnnualPosters", (ROOT / "Tokei/package.sh").read_text())
         self.assertTrue((SOURCE / "Resources/AnnualPosters/voyage.jpg").is_file())
         self.assertNotIn("NSWindow(", (SOURCE / "WrappedStoryView.swift").read_text())
+
+    def test_return_after_pasting_raises_the_existing_review(self):
+        main = (SOURCE / "main.swift").read_text()
+        reopen = main[main.index("func applicationShouldHandleReopen"):main.index("func autoFetchPricing")]
+        toggle = main[main.index("private func togglePopover(anchorButton"):main.index("private func refitPanelForPage")]
+        resume = main[main.index("private func resumeAnnualReview"):main.index("private func presentAnnualReview")]
+        # Reopening from Finder must also work when macOS has hidden the status item.
+        self.assertLess(reopen.index("self.resumeAnnualReview()"), reopen.index("button.window"))
+        self.assertLess(toggle.index("resumeAnnualReview()"), toggle.index("store.refreshForPanel()"))
+        self.assertNotIn("annualPanel.dismiss", main)
+        self.assertIn("annualPanel.present()", resume)
+        self.assertNotIn("AnnualReviewPanel(", resume)
+        host = (SOURCE / "AnnualReviewPanel.swift").read_text()
+        present = host[host.index("func present()"):host.index("func dismiss(back:")]
+        self.assertIn("hidesOnDeactivate = false", host)
+        self.assertIn("guard finish != nil", present)
+        self.assertIn("NSApp.activate", present)
+        self.assertIn("makeKeyAndOrderFront", present)
+        self.assertNotIn("contentView =", present)
+        self.assertNotIn("model.load", present)
 
 
 if __name__ == "__main__":

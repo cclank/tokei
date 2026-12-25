@@ -359,6 +359,14 @@ class AntigravityMultiAccountTests(unittest.TestCase):
             self.assertNotIn("gmail.com", proc.stdout + proc.stderr)
             after = json.loads((tokei_dir / "antigravity_accounts_cache.json").read_text(encoding="utf-8"))
             self.assertEqual(list(after["accounts"].keys()), ["two@gmail.com"])
+            for _ in range(2):
+                clear = subprocess.run(
+                    [sys.executable, str(ROOT / "usage.30s.py"), "--clear-antigravity-history"],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(clear.returncode, 0, clear.stderr + clear.stdout)
+                self.assertNotIn("gmail.com", clear.stdout + clear.stderr)
+                self.assertFalse((tokei_dir / "antigravity_accounts_cache.json").exists())
 
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_swift_antigravity_account_monitor(self):

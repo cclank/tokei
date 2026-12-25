@@ -96,7 +96,7 @@ class CodexResetCardsTests(unittest.TestCase):
     def test_restart_reads_persistent_cache_without_another_request(self):
         now = 1_785_000_000
         opener = mock.Mock(return_value=_Response(self.payload()))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             first = USAGE.fetch_codex_reset_cards(now_epoch=now)
             second = USAGE.fetch_codex_reset_cards(now_epoch=now + 60)
 
@@ -114,7 +114,7 @@ class CodexResetCardsTests(unittest.TestCase):
         now = 1_785_000_000
         payload = {"credits": [], "available_count": 0}
         opener = mock.Mock(return_value=_Response(payload))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             first = USAGE.fetch_codex_reset_cards(now_epoch=now)
             second = USAGE.fetch_codex_reset_cards(now_epoch=now + 3600)
 
@@ -146,7 +146,7 @@ class CodexResetCardsTests(unittest.TestCase):
         })
         opener = mock.Mock(return_value=_Response(payload))
 
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             result = USAGE.fetch_codex_reset_cards(
                 now_epoch=now + USAGE._CODEX_RESET_CARDS_REFRESH_INTERVAL + 1,
             )
@@ -174,7 +174,7 @@ class CodexResetCardsTests(unittest.TestCase):
             "next_attempt_at": now,
         }))
         opener = mock.Mock(side_effect=OSError("offline"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             first = USAGE.fetch_codex_reset_cards(now_epoch=now)
             second = USAGE.fetch_codex_reset_cards(now_epoch=now + 60)
 
@@ -196,7 +196,7 @@ class CodexResetCardsTests(unittest.TestCase):
             "cards": {"count": 1, "expires": [now - 1], "updated": now - 100},
             "next_attempt_at": now,
         }))
-        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("offline")):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now)
 
         self.assertEqual(cards, {"count": 0, "expires": [], "updated": now - 100})
@@ -209,7 +209,7 @@ class CodexResetCardsTests(unittest.TestCase):
             "next_attempt_at": now + 5000,
         }))
         opener = mock.Mock(side_effect=OSError("offline"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now)
 
         self.assertEqual(cards, {})
@@ -218,7 +218,7 @@ class CodexResetCardsTests(unittest.TestCase):
     def test_missing_auth_does_not_request(self):
         self.auth_path.write_text(json.dumps({"OPENAI_API_KEY": "api-key-only"}))
         opener = mock.Mock()
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=1_785_000_000)
 
         self.assertEqual(cards, {})
@@ -228,7 +228,7 @@ class CodexResetCardsTests(unittest.TestCase):
         now = 1_785_000_000
         error = urllib.error.HTTPError(
             USAGE._CODEX_RESET_CARDS_URL, 401, "Unauthorized", {}, None)
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=error):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now)
 
         self.assertEqual(cards, {})
@@ -255,7 +255,7 @@ class CodexResetCardsTests(unittest.TestCase):
             }
         }))
         opener = mock.Mock(return_value=_Response(self.payload()))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now + 60)
 
         self.assertEqual(cards["count"], 1)
@@ -284,7 +284,7 @@ class CodexResetCardsTests(unittest.TestCase):
             self.payload(),
             url="https://example.com/rate-limit-reset-credits",
         ))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now)
 
         self.assertEqual(cards, {})

@@ -4385,10 +4385,13 @@ def _codex_verified_get(url, auth, maximum):
     for name, value in headers.items():
         req.add_unredirected_header(name, value)
     try:
-        with urllib.request.urlopen(req, timeout=3) as response:
+        with _no_redirect_opener().open(req, timeout=3) as response:
             if response.geturl() != url:
                 raise ValueError("unexpected Codex quota redirect")
             raw = response.read(maximum + 1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
     except urllib.error.URLError as error:
         # #189: only OpenSSL X509_V_ERR_CA_CERT_MISSING_KEY_USAGE on macOS.
         # Do not change Python's validation flags or retry any other TLS failure.
@@ -9911,6 +9914,16 @@ def _save_provider_quota_attempt(provider, marker, attempted_at=None, result="fa
             pass
 
 
+def _no_redirect_opener(*handlers):
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, response_headers, new_url):
+            return None
+
+    return urllib.request.build_opener(NoRedirect(), *handlers)
+
+
 def _provider_json_request(url, *, headers=None, method="GET", body=None, timeout=5,
                            max_bytes=_PROVIDER_QUOTA_MAX_RESPONSE_BYTES,
                            allow_insecure_loopback_tls=False, include_http_status=False):
@@ -9933,11 +9946,7 @@ def _provider_json_request(url, *, headers=None, method="GET", body=None, timeou
     if allow_insecure_loopback_tls and parsed.scheme == "https" \
             and parsed.hostname in {"127.0.0.1", "::1", "localhost"}:
         context = ssl._create_unverified_context()
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, response_headers, new_url):
-            return None
-
-    handlers = [NoRedirect()]
+    handlers = []
     # Local capability headers must never be routed through environment/system proxies.
     try:
         loopback = ipaddress.ip_address(parsed.hostname).is_loopback
@@ -9947,7 +9956,7 @@ def _provider_json_request(url, *, headers=None, method="GET", body=None, timeou
         handlers.append(urllib.request.ProxyHandler({}))
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
-    opener = urllib.request.build_opener(*handlers)
+    opener = _no_redirect_opener(*handlers)
     try:
         with opener.open(request, timeout=timeout) as response:
             status = response.status if include_http_status else None

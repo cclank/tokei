@@ -212,7 +212,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             response = _Response(payload, url="https://example.com/usage")
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", return_value=response):
+                    mock.patch("urllib.request.OpenerDirector.open", return_value=response):
                 self.assertIsNone(USAGE.fetch_codex_live_limits())
 
     def test_live_quota_uses_initial_request_only_credentials(self):
@@ -237,7 +237,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, _, _ = USAGE.fetch_codex_live_limits()
 
         request = opener.call_args.args[0]
@@ -277,7 +277,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen") as opener:
+                    mock.patch("urllib.request.OpenerDirector.open") as opener:
                 cached_limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_not_called()
@@ -341,7 +341,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("offline")):
                 self.assertIsNone(USAGE.fetch_codex_live_limits())
 
     def test_newer_local_snapshot_wins_over_stale_official_cache(self):
@@ -386,7 +386,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             }))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen") as opener:
+                    mock.patch("urllib.request.OpenerDirector.open") as opener:
                 cached_limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_not_called()
@@ -469,7 +469,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(fresh_payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_called_once()
@@ -522,7 +522,7 @@ class CodexQuotaValuesTests(unittest.TestCase):
             opener = mock.Mock(return_value=_Response(fresh_payload))
             with mock.patch.object(USAGE, "CODEX_AUTH", str(auth_path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache_path)), \
-                    mock.patch("urllib.request.urlopen", opener):
+                    mock.patch("urllib.request.OpenerDirector.open", opener):
                 limits, plan, fetched_at = USAGE.fetch_codex_live_limits()
 
         opener.assert_called_once()
@@ -803,7 +803,7 @@ class CodexCustomProviderTests(unittest.TestCase):
             "plan": "pro",
         }))
         opener = mock.Mock(side_effect=AssertionError("should not call API"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             self.assertIsNone(USAGE.fetch_codex_live_limits())
         self.assertFalse(self.quota_cache_path.exists())
 
@@ -820,7 +820,7 @@ class CodexCustomProviderTests(unittest.TestCase):
             "cards": {"count": 1, "expires": [now + 86400], "updated": now - 60},
         }))
         opener = mock.Mock(side_effect=AssertionError("should not call API"))
-        with mock.patch("urllib.request.urlopen", opener):
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
             cards = USAGE.fetch_codex_reset_cards(now_epoch=now)
         self.assertEqual(cards["count"], 1)
         self.assertEqual(cards["expires"], [now + 86400])

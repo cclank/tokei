@@ -1,4 +1,5 @@
 """Codex #189. No user credentials, network requests or OS trust changes."""
+import io
 import json
 import os
 import ssl
@@ -7,6 +8,8 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+import urllib.response
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +25,29 @@ def certificate_error(code):
 class CodexSystemTLSTests(unittest.TestCase):
     auth = {"access_token": "fixture-bearer", "account_id": "fixture-account"}
 
+    def test_never_contacts_redirect_destination_for_quota_or_reset_cards(self):
+        requests = []
+
+        def redirect(handler, request):
+            requests.append(request.full_url)
+            headers = Message()
+            headers["Location"] = "https://example.invalid/redirected"
+            response = urllib.response.addinfourl(io.BytesIO(), headers, request.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        endpoints = [USAGE._CODEX_USAGE_URL, USAGE._CODEX_RESET_CARDS_URL]
+        with mock.patch.object(urllib.request.HTTPSHandler, "https_open", redirect), \
+                mock.patch.object(urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(USAGE.subprocess, "run") as run:
+            for url in endpoints:
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    USAGE._codex_verified_get(url, self.auth, 128)
+                self.assertEqual(caught.exception.code, 302)
+                self.assertTrue(caught.exception.closed)
+        self.assertEqual(requests, endpoints)
+        run.assert_not_called()
+
     def test_only_missing_ca_key_usage_retries_and_the_result_is_cached(self):
         payload = {"rate_limit": {"secondary_window": {
             "used_percent": 6, "limit_window_seconds": 604800, "reset_at": 2147483647,
@@ -35,10 +61,10 @@ class CodexSystemTLSTests(unittest.TestCase):
                     mock.patch.object(USAGE, "CODEX_AUTH", str(path)), \
                     mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(cache)), \
                     mock.patch.object(USAGE, "_codex_is_custom_provider", return_value=False), \
-                    mock.patch.object(USAGE.sys, "platform", "darwin"), \
+                    mock.patch.object(USAGE, "sys", platform="darwin"), \
                     mock.patch("urllib.request.getproxies", return_value={"https": "https://proxy.invalid"}), \
                     mock.patch("urllib.request.proxy_bypass", return_value=False), \
-                    mock.patch("urllib.request.urlopen", side_effect=certificate_error(92)) as opener, \
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=certificate_error(92)) as opener, \
                     mock.patch.object(USAGE.subprocess, "run", return_value=reply) as run:
                 limits, plan, _ = USAGE.fetch_codex_live_limits()
                 self.assertEqual((100 - limits["secondary"]["used_percent"], plan), (94, "pro"))
@@ -65,15 +91,15 @@ class CodexSystemTLSTests(unittest.TestCase):
         for platform, error in [("darwin", e) for e in errors] + [
                 ("linux", certificate_error(92)), ("win32", certificate_error(92))]:
             with self.subTest(platform=platform, error=error), \
-                    mock.patch.object(USAGE.sys, "platform", platform), \
-                    mock.patch("urllib.request.urlopen", side_effect=error), \
+                    mock.patch.object(USAGE, "sys", platform=platform), \
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=error), \
                     mock.patch.object(USAGE.subprocess, "run") as run:
                 with self.assertRaises(urllib.error.URLError):
                     USAGE._codex_verified_get(USAGE._CODEX_USAGE_URL, self.auth, 256)
                 run.assert_not_called()
 
     def test_invalid_headers_unexpected_destination_or_response_are_rejected(self):
-        with mock.patch("urllib.request.urlopen") as opener, mock.patch.object(USAGE.subprocess, "run") as run:
+        with mock.patch("urllib.request.OpenerDirector.open") as opener, mock.patch.object(USAGE.subprocess, "run") as run:
             for args in (("https://other.invalid", self.auth),
                          (USAGE._CODEX_USAGE_URL, {"access_token": "bad\r\ninjected"}),
                          (USAGE._CODEX_USAGE_URL, dict(self.auth, account_id="wrong\nheader"))):
@@ -84,9 +110,9 @@ class CodexSystemTLSTests(unittest.TestCase):
         for code, body in [(60, b"{}\n200"), (0, b"{}\n307"), (0, b"malformed"),
                            (0, b" " * 257 + b"\n200"), (0, b"{}\n403")]:
             with self.subTest(code=code, body_length=len(body)), \
-                    mock.patch.object(USAGE.sys, "platform", "darwin"), \
+                    mock.patch.object(USAGE, "sys", platform="darwin"), \
                     mock.patch("urllib.request.getproxies", return_value={}), \
-                    mock.patch("urllib.request.urlopen", side_effect=certificate_error(92)), \
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=certificate_error(92)), \
                     mock.patch.object(USAGE.subprocess, "run", return_value=subprocess.CompletedProcess(
                         [], code, stdout=body)):
                 with self.assertRaises((ValueError, urllib.error.HTTPError)):

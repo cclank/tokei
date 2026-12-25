@@ -1052,6 +1052,77 @@ class ProviderQuotaTests(unittest.TestCase):
         self.assertEqual(quota["windows"][0]["window_minutes"], 10080)
         self.assertEqual(quota["windows"][1]["window_minutes"], 300)
 
+    def test_antigravity_cli_match_ignores_arguments_and_directories(self):
+        output = "\n".join((
+            "11 node /srv/host/main.js serve --agy /Users/tester/.local/bin/agy",
+            "12 python3 /Users/tester/.gemini/antigravity-cli/brain/run/script.py",
+            '13 python3 -c "import time; time.sleep(300)" --bin /usr/local/bin/agy',
+            '14 "C:\\Program Files\\nodejs\\node.exe" serve --agy C:\\tools\\agy.exe',
+            "15 /opt/antigravity-cli/helper --watch",
+            "16 /usr/bin/tail -f /tmp/agy",
+            "17 vim agy",
+        ))
+        self.assertEqual(USAGE._antigravity_process_infos(output), [])
+
+    def test_antigravity_cli_match_accepts_executable_forms(self):
+        for command in (
+                "agy", "agy --resume", "/Users/tester/.local/bin/agy",
+                "/usr/local/bin/antigravity-cli chat", "/usr/local/bin/antigravity_cli",
+                "/Users/tester/.gemini/antigravity-cli/bin/agy --resume",
+                "C:\\tools\\AGY.EXE chat",
+                '"C:\\Users\\Test User\\bin\\agy.exe" --resume'):
+            with self.subTest(command=command):
+                processes = USAGE._antigravity_process_infos("21 " + command)
+                self.assertEqual([(p["pid"], p["kind"]) for p in processes], [(21, "cli")])
+
+    def test_antigravity_cli_match_checks_unquoted_path_with_spaces_by_pid(self):
+        path = "/Users/tester/Library/Application Support/Tool/bin/agy"
+        ide = "/Applications/Antigravity IDE.app/Contents/Resources/bin/language_server"
+        output = (f"31 {path} --resume\n32 /usr/bin/python3 /tmp/agy\n"
+                  f"33 {ide} --csrf_token fake\n34 /bin/tool relative/bin/agy")
+        with mock.patch.object(USAGE, "_antigravity_executable_path",
+                               side_effect={31: path, 33: ide, 34: "/bin/tool"}.get), \
+                mock.patch.object(USAGE.os.path, "isfile") as probe:
+            processes = USAGE._antigravity_process_infos(output)
+            probe.assert_not_called()
+        self.assertEqual([(p["pid"], p["kind"]) for p in processes], [(31, "cli"), (33, "ide")])
+        with mock.patch.object(USAGE, "_antigravity_executable_path", return_value=""):
+            self.assertEqual(USAGE._antigravity_process_infos(output), [])
+
+    def test_antigravity_cli_match_skips_unrelated_processes_before_discovery(self):
+        output = "\n".join((
+            '11 /usr/bin/python3 -c "demo" --bin=/usr/local/bin/agy',
+            '12 /usr/bin/node /Applications/Antigravity.app/Contents/bin/language_server --csrf_token x',
+            '13 "/opt/tools/agy"invalid',
+            '14 /bin/tool --input ' + '/test/agy ' * 1000,
+            '15 /usr/bin/node /Users/test/.gemini/antigravity-cli/brain',
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+                    mock.patch.object(USAGE.subprocess, "run", return_value=mock.Mock(stdout=output)), \
+                    mock.patch.object(USAGE, "_antigravity_daemon_credentials", return_value=[]), \
+                    mock.patch.object(USAGE, "_antigravity_executable_path") as path, \
+                    mock.patch.object(USAGE, "_antigravity_proc_env") as env, \
+                    mock.patch.object(USAGE, "_discover_antigravity_credentials") as discover, \
+                    mock.patch.object(USAGE, "_antigravity_listening_ports") as ports:
+                self.assertEqual(USAGE._antigravity_running_processes(), [])
+                for probe in (path, env, discover, ports):
+                    probe.assert_not_called()
+
+    def test_antigravity_cli_match_windows_uses_process_name(self):
+        output = (r'43 "agy.exe" C:\Program Files\Antigravity\agy.exe --resume' + "\n"
+                  r'44 "node.exe" node --bin C:\tools\agy.exe')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_IS_WINDOWS", True), \
+                    mock.patch.object(USAGE, "_windows_powershell", return_value=output) as ps, \
+                    mock.patch.object(USAGE, "_antigravity_daemon_credentials", return_value=[]), \
+                    mock.patch.object(USAGE, "_discover_antigravity_credentials", return_value={}):
+                processes = USAGE._antigravity_running_processes()
+                self.assertIn("$_.Name -match", ps.call_args.args[0])
+                self.assertEqual([(p["pid"], p["kind"]) for p in processes], [(43, "cli")])
+
     def test_antigravity_hub_process_without_argv_csrf_is_discovered(self):
         for executable in (
                 "/Applications/Antigravity.app/Contents/Resources/bin/language_server",

@@ -11917,18 +11917,51 @@ def _antigravity_extract_flag(command, flag):
     return match.group(1) if match else None
 
 
-def _antigravity_process_kind(command):
+_ANTIGRAVITY_CLI_NAME = r"(?:antigravity[-_]cli|agy)(?:\.exe)?"
+_ANTIGRAVITY_LS_NAME = r"language[_-]server(?:[_-][a-z0-9]+)*(?:\.exe)?"
+
+
+def _antigravity_executable_path(pid):
+    """Resolve an ambiguous unquoted ps path without probing paths taken from arguments."""
+    if not pid or not 0 < pid <= 0x7fffffff:
+        return ""
+    try:
+        if sys.platform == "darwin":
+            import ctypes
+            buf = ctypes.create_string_buffer(4096)
+            if ctypes.CDLL(None).proc_pidpath(pid, buf, len(buf)) > 0:
+                return os.fsdecode(buf.value)
+        elif sys.platform.startswith("linux"):
+            return os.readlink(f"/proc/{pid}/exe")
+    except (AttributeError, OSError):
+        pass
+    return ""
+
+
+def _antigravity_process_kind(command, pid=None):
     lower = command.lower()
-    # Windows 的命令行常带引号："C:\…\language_server_windows_x64.exe" --csrf_token …
-    language_server = re.search(
-        r"(^|[/\\])language(?:_|-)server(?:[_-][a-z0-9]+)*(?:\.exe)?\"?(?:\s|$)", lower)
-    app_match = ("--app_data_dir" in lower and "antigravity" in lower) or any(
-        marker in lower for marker in ("antigravity.app/", "/gemini.app/",
-                                       "antigravity ide.app/"))
-    if language_server and app_match:
-        return "ide"
-    if re.search(r"(^|[/\\])(antigravity-cli|antigravity_cli|agy)(?:\.exe)?\"?(?:\s|[/\\]|$)", lower):
+    if "agy" not in lower and "antigravity" not in lower and "language" not in lower:
+        return None
+    # 只认进程名。参数里的 --agy /path/agy、脚本所在目录和 IDE 参数都不能证明身份。
+    head = re.match(r'^\s*(?:"([^"]+)"|([^\s"]+))(?=\s|$)', lower)
+    if not head:
+        return None
+    executable = head.group(1) or head.group(2)
+    name = executable.replace("\\", "/").rsplit("/", 1)[-1]
+    # ps 不给含空格的路径加引号。只对可能的路径向系统核对 PID，绝不 stat 参数。
+    if head.group(2) and executable.startswith("/") and " " in lower:
+        path = re.search(r"/(?:" + _ANTIGRAVITY_CLI_NAME + "|" + _ANTIGRAVITY_LS_NAME +
+                         r")(?=\s|$)", lower[:4096])
+        if (path and path.start() > head.end() and
+                not re.search(r"\s[-/\\]|\s\S+=", lower[:path.start() + 1])):
+            name = os.path.basename(_antigravity_executable_path(pid)).lower()
+    if re.fullmatch(_ANTIGRAVITY_CLI_NAME, name):
         return "cli"
+    if not re.fullmatch(_ANTIGRAVITY_LS_NAME, name):
+        return None
+    if ("--app_data_dir" in lower and "antigravity" in lower) or any(
+            marker in lower for marker in ("antigravity.app/", "/gemini.app/", "antigravity ide.app/")):
+        return "ide"
     return None
 
 
@@ -11939,7 +11972,7 @@ def _antigravity_process_infos(output, daemon_hub_pids=()):
         if not match:
             continue
         pid, command = int(match.group(1)), match.group(2)
-        kind = _antigravity_process_kind(command)
+        kind = _antigravity_process_kind(command, pid)
         if not kind:
             continue
         csrf = _antigravity_extract_flag(command, "--csrf_token")
@@ -12284,10 +12317,11 @@ def _antigravity_running_processes(now_epoch=None):
     if _antigravity_scan_recently_empty(now_epoch):
         return []
     if _IS_WINDOWS:
-        # Windows 上的 `ps -ax -o pid=,command=`：每行「pid 命令行」。
+        # 用 WMI 的进程名，命令行仅用于提取参数。路径含空格、未加引号也能识别。
         output = _windows_powershell(
-            "Get-CimInstance Win32_Process | Where-Object CommandLine | "
-            "ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }")
+            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and "
+            f"$_.Name -match '^(?:{_ANTIGRAVITY_CLI_NAME}|{_ANTIGRAVITY_LS_NAME})$' "
+            "} | ForEach-Object { '{0} \"{1}\" {2}' -f $_.ProcessId, $_.Name, $_.CommandLine }")
     else:
         try:
             output = subprocess.run(

@@ -375,6 +375,65 @@ class PricingCacheTests(unittest.TestCase):
             self.assertEqual((rows[0]["pin"], rows[0]["pout"]), (0.3, 1.2))
             self.assertEqual(rows[0]["pref"], "MiniMax M3", "借来的单价要标出参照")
 
+    def test_deepseek_flash_gateway_aliases_keep_their_tier_and_reprice_warm_claude(self):
+        base = "deepseek/deepseek-v4.1-flash"
+        snapshot = base + "-1017"
+        logged = "deepseek-v4-1-flash-1214"
+        pro = "deepseek/deepseek-v4-pro"
+        catalog = {
+            base: {"in": 0.15, "out": 0.60},
+            snapshot: {"in": 0.13, "out": 0.50},
+            pro: {"in": 0.9, "out": 1.9},
+            "volcengine/" + logged: {"in": 0.2, "out": 0.7},
+        }
+        with mock.patch.object(USAGE, "_PRICING_DB", catalog), \
+             mock.patch.object(USAGE, "_DEFAULT_PRICES", {}), \
+             mock.patch.object(USAGE, "_OV_MODELS", {}), \
+             mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+            for model in (logged, "DeepSeek-V4.1-Flash-1214", "deepseek/" + logged,
+                          "volcengine/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash"):
+                with self.subTest(model=model):
+                    self.assertEqual(USAGE._pricing_id(model), base)
+                    self.assertEqual(USAGE.price_for(model)["in"], 0.15)
+            self.assertEqual(USAGE._pricing_id("deepseek-v4-1-flash-1017"), snapshot)
+            self.assertEqual(USAGE.price_for("volcengine/" + logged)["in"], 0.2)
+            self.assertEqual(USAGE._pricing_id("deepseek-v4-pro"), pro)
+            row, = USAGE._format_token_models({logged: {"in": 1000}})
+            self.assertEqual((row["pin"], row["pout"]), (0.15, 0.60))
+            self.assertIn("flash", row["pref"].lower())
+
+            effective = USAGE._effective_pricing_map()
+            previous = {m: {k: v for k, v in price.items() if k != "flash_aliases"}
+                        for m, price in effective.items()}
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(USAGE, "_PRICING_EFFECTIVE", effective), \
+                 mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan-cache.json")):
+                Path(USAGE._SCAN_CACHE_FILE).write_text(json.dumps({
+                    "v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": "before-185",
+                    "_pricing_effective": previous, "_pricing_aliases": USAGE._OV_ALIASES,
+                    "claude": {"warm": {"events": [
+                        {"model": logged, "in": 1_000_000, "out": 100_000, "cost": 1.09}
+                    ]}},
+                }), encoding="utf-8")
+                cache = USAGE._load_scan_cache()
+            changed = cache["_pricing_changed_models"]
+            self.assertIn(base, changed)
+            self.assertNotIn(pro, changed)
+            self.assertTrue(USAGE._reprice_claude_events(cache["claude"], changed))
+            event, = cache["claude"]["warm"]["events"]
+            self.assertAlmostEqual(event["cost"], 0.21)
+            self.assertEqual((event["model"], event["in"], event["out"]), (logged, 1_000_000, 100_000))
+            self.assertFalse(USAGE._reprice_claude_events(cache["claude"], changed))
+
+    def test_missing_flash_catalog_never_falls_back_to_pro(self):
+        with mock.patch.object(USAGE, "_PRICING_DB", {}), \
+             mock.patch.object(USAGE, "_OV_MODELS", {}), \
+             mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+            for model in ("deepseek-v4-1-flash-1214", "deepseek-v4.1-flash-1214"):
+                self.assertIsNone(USAGE._pricing_id(model))
+                self.assertIsNone(USAGE._resolve_id(model))
+                self.assertEqual(USAGE._known_id_or_raw(model), model)
+
     def test_new_claude_generation_does_not_borrow_previous_generation_price(self):
         """OpenRouter 还没收录时，Haiku 5.5 用内置官方价，不会按 Haiku 4.5 计成 10 倍。"""
         with mock.patch.object(USAGE, "_PRICING_DB", {}), \

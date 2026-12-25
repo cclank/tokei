@@ -681,6 +681,24 @@ _CLAUDE_FAST_PRICE_MULTIPLIERS = {
 }
 
 
+# Gateway model IDs can spell the decimal as a dash. Limit this rule to
+# versioned DeepSeek Flash names, leaving their original event identities intact.
+_DEEPSEEK_FLASH_RE = re.compile(
+    r"deepseek-v(\d{1,2})(?:[.-](\d{1,2}))?-flash(-\d{4}|-\d{8}|-\d{4}-\d{2}-\d{2})?"
+)
+
+
+def _deepseek_flash_name(normalized):
+    if not normalized or "deepseek-v" not in normalized:
+        return None
+    match = _DEEPSEEK_FLASH_RE.fullmatch(normalized.rsplit("/", 1)[-1])
+    if not match:
+        return None
+    major, minor, date = match.groups()
+    version = f"{major}.{minor}" if minor else major
+    return f"deepseek-v{version}-flash{date or ''}"
+
+
 def _effective_pricing_map(catalog=None, overrides=None, official=None):
     fields = ("in", "out", "cache_read", "cache_write", "write1h")
     catalog = catalog if isinstance(catalog, dict) else _PRICING_DB
@@ -694,6 +712,8 @@ def _effective_pricing_map(catalog=None, overrides=None, official=None):
         value.update(overrides.get(model, {}))
         result[model] = {field: value.get(field, 0.0) for field in fields}
         # 分档规则也算价格的一部分：规则变了，缓存里这个模型的成本要跟着重算。
+        if _deepseek_flash_name(model):
+            result[model]["flash_aliases"] = 1
         tier = _CLAUDE_LONG_PROMPT_TIERS.get(model)
         if tier:
             result[model]["long_prompt"] = list(tier)
@@ -727,6 +747,7 @@ def _make_pricing_fingerprint():
 _PRICING_FINGERPRINT = _make_pricing_fingerprint()
 _BUILTIN_REPRICE_MODELS = (
     set(_BUILTIN_OVERRIDE_MODELS)
+    | {model for model in _PRICING_EFFECTIVE if _deepseek_flash_name(model)}
     | set(_BUILTIN_OVERRIDE_ALIASES)
     | set(_BUILTIN_OVERRIDE_ALIASES.values())
     | set(_CLAUDE_FAST_PRICE_MULTIPLIERS)
@@ -811,6 +832,13 @@ def _predecessor_pricing_id(normalized):
     if not normalized:
         return None
     provider, _, name = normalized.lower().rpartition("/")
+    flash = _deepseek_flash_name(normalized)
+    if flash:
+        # Exact gateway prices have already won. Prefer the matching dated
+        # Flash entry before using the nearest known Flash release.
+        provider, name = "deepseek", flash
+        if _in_catalog("deepseek/" + name):
+            return "deepseek/" + name
     line = _model_line(name)
     if not line:
         return None
@@ -819,7 +847,8 @@ def _predecessor_pricing_id(normalized):
                   if c[1] <= version and (not provider or c[0] == provider)]
     if not provider and len({c[0] for c in candidates}) > 1:
         return None
-    for wanted in dict.fromkeys((tier, "")):
+    tiers = (tier,) if flash else dict.fromkeys((tier, ""))
+    for wanted in tiers:
         same_tier = [c for c in candidates if c[2] == wanted]
         if same_tier:
             return max(same_tier, key=lambda c: (c[1], c[3]))[4]
@@ -902,6 +931,8 @@ def _resolve_id(model: str):
     predecessor = _predecessor_pricing_id(norm)       # 沿用同一版本线上一个版本
     if predecessor:
         return predecessor
+    if _deepseek_flash_name(norm):
+        return None
     low = s.lower()
     if "gemini" in low:                               # gemini 版本繁多,按 pro/flash 粗分回退
         return "google/gemini-3.1-pro-preview" if "pro" in low else "google/gemini-3.5-flash"
@@ -922,6 +953,8 @@ def _known_id_or_raw(model: str):
     norm = _normalize(s)
     if norm and (norm in _OV_MODELS or norm in _PRICING_DB or norm in _DEFAULT_PRICES):
         return norm
+    if _deepseek_flash_name(norm):
+        return s
     low = s.lower()
     if "gemini" in low:
         return "google/gemini-3.1-pro-preview" if "pro" in low else "google/gemini-3.5-flash"

@@ -1,3 +1,5 @@
+import type { Estimate } from "./estimate";
+
 // The same receipt description feeds the on-screen preview and the saved PNG.
 export interface ReceiptRow {
   name: string;
@@ -22,6 +24,7 @@ export interface ReceiptPage {
   heroSize?: number;
   heroKeepCase?: boolean;
   heroSuffix?: string;
+  estimate?: Estimate;
   caption?: string;
   rows: ReceiptRow[];
   chart?: ReceiptChart;
@@ -35,6 +38,7 @@ export interface ReceiptPage {
 
 export interface ReceiptMeta {
   width?: number;
+  includesCursor?: boolean;
   year: number;
   index: number;
   count: number;
@@ -57,6 +61,7 @@ export interface Choice { id: string; label: string }
 
 export interface YearStory {
   pages: ReceiptPage[];
+  notes?: Record<string, [string, string]>;
   caption: string;
   includesCursor: boolean;
   choices: { headlines: Choice[]; stats: Choice[]; badges: Choice[] };

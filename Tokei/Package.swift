@@ -30,7 +30,13 @@ let package = Package(
         .executableTarget(
             name: "Tokei",
             dependencies: ["CZstd", "TokeiUpdateSecurity", "GrokBotBridge"],
-            path: "Sources/Tokei"
+            path: "Sources/Tokei",
+            resources: [.copy("Resources/AnnualPosters"), .copy("Resources/SantaHat.svg")]
+        ),
+        .testTarget(
+            name: "AnnualReviewTests",
+            dependencies: ["Tokei"],
+            path: "Tests/AnnualReviewTests"
         )
     ]
 )

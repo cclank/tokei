@@ -1,0 +1,90 @@
+[
+  {
+    "date": "2026-01-12", "asset": "2026", "crop": [2, 2, 508, 506],
+    "copy": {
+      "zh": ["哭哭马", "嘴缝反了，心情却缝对了。"],
+      "zh-Hant": ["哭哭馬", "嘴縫反了，心情卻縫對了。"],
+      "en": ["The sad pony", "One wrong stitch. Exactly the right mood."],
+      "fr": ["Le poney triste", "Une couture à l’envers et tout est dit."],
+      "ja": ["泣きべそ馬", "口を逆に縫ったら、気分にぴったり。"],
+      "ko": ["울보 말", "거꾸로 꿰맨 입이 딱 내 기분."]
+    }
+  },
+  {
+    "date": "2026-02-27", "asset": "2026", "crop": [514, 2, 508, 506],
+    "copy": {
+      "zh": ["雪山救狐", "来报恩的，竟是那只酱板鸭。"],
+      "zh-Hant": ["雪山救狐", "來報恩的，竟是那隻醬板鴨。"],
+      "en": ["The snow fox", "The grateful visitor? The roast duck."],
+      "fr": ["Le renard des neiges", "C’est le canard laqué qui revient dire merci."],
+      "ja": ["雪山のキツネ", "恩返しに来たのは、あの鴨だった。"],
+      "ko": ["눈산의 여우", "은혜를 갚으러 온 건 바로 그 오리."]
+    }
+  },
+  {
+    "date": "2026-03-06", "asset": "2026", "crop": [1026, 2, 508, 506],
+    "copy": {
+      "zh": ["全民养虾", "带上电脑，排队装一只龙虾。"],
+      "zh-Hant": ["全民養蝦", "帶上電腦，排隊裝一隻龍蝦。"],
+      "en": ["Lobster fever", "Laptops in hand, people lined up for OpenClaw."],
+      "fr": ["Folie du homard", "PC en main, on fait la queue pour OpenClaw."],
+      "ja": ["ロブスターブーム", "PCを手に、OpenClawの導入に行列。"],
+      "ko": ["바닷가재 열풍", "노트북을 들고 OpenClaw 설치 대기 줄에."]
+    }
+  },
+  {
+    "date": "2026-04-21", "asset": "2026", "crop": [2, 514, 508, 508],
+    "copy": {
+      "zh": ["画里的汉字", "Images 2.0 把小字也写清了。"],
+      "zh-Hant": ["畫裡的漢字", "Images 2.0 把小字也寫清了。"],
+      "en": ["In fine print", "Images 2.0 sharpened Chinese lettering."],
+      "fr": ["Les petits caractères", "Images 2.0 affine les caractères chinois."],
+      "ja": ["絵の中の漢字", "Images 2.0で小さな文字もくっきり。"],
+      "ko": ["그림 속 한자", "Images 2.0으로 작은 글자도 또렷하게."]
+    }
+  },
+  {
+    "date": "2026-06-11", "asset": "2026", "crop": [514, 514, 508, 508],
+    "copy": {
+      "zh": ["世界杯开场", "墨西哥城，第一声哨响。"],
+      "zh-Hant": ["世界盃開場", "墨西哥城，第一聲哨響。"],
+      "en": ["World Cup kickoff", "The first whistle blew in Mexico City."],
+      "fr": ["Coup d’envoi", "Premier coup de sifflet à Mexico."],
+      "ja": ["ワールドカップ開幕", "最初の笛はメキシコシティで。"],
+      "ko": ["월드컵 개막", "멕시코시티에서 울린 첫 휘슬."]
+    }
+  },
+  {
+    "date": "2026-08-05", "asset": "golden", "crop": [146, 8, 907, 653],
+    "copy": {
+      "zh": ["《牛来》", "两个人，五年，手搓一部电影。"],
+      "zh-Hant": ["《牛來》", "兩個人，五年，手作一部電影。"],
+      "en": ["Niu Lai", "Two people. Five years. One handmade film."],
+      "fr": ["Niu Lai", "Deux personnes, cinq ans, un film fait main."],
+      "ja": ["『牛来』", "ふたりで5年、手作りの映画。"],
+      "ko": ["〈뉴라이〉", "두 사람이 5년간 손수 만든 영화."]
+    }
+  },
+  {
+    "date": "2026-11-10", "asset": "2026", "crop": [1026, 514, 508, 508],
+    "copy": {
+      "zh": ["大肥鱼", "评论区里，AI 们聊上了。"],
+      "zh-Hant": ["大肥魚", "留言區裡，AI 們聊起來了。"],
+      "en": ["Big Blue", "AI agents struck up a chat in the comments."],
+      "fr": ["La baleine bleue", "Les IA discutent dans les commentaires."],
+      "ja": ["ぽっちゃりクジラ", "コメント欄でAI同士がおしゃべり。"],
+      "ko": ["통통한 고래", "댓글에서 수다를 떨기 시작한 AI들."]
+    }
+  },
+  {
+    "date": "2026-12-14", "asset": "sakura", "crop": [626, 0, 447, 594],
+    "copy": {
+      "zh": ["豆姐换头像", "换了新头像，还是那头短发。"],
+      "zh-Hant": ["豆姐換頭像", "換了新頭像，還是那頭短髮。"],
+      "en": ["Doubao’s new look", "A new avatar, the same familiar bob."],
+      "fr": ["Doubao se refait une tête", "Nouvel avatar, même coupe au carré."],
+      "ja": ["豆包の新しい顔", "アイコンが変わっても、おなじみのボブ。"],
+      "ko": ["더우바오의 새 얼굴", "새 프로필에도 익숙한 단발머리."]
+    }
+  }
+]

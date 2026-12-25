@@ -92,6 +92,26 @@ class KimiQuotaParseTests(unittest.TestCase):
         limits = USAGE._kimi_live_to_limits(data)
         self.assertAlmostEqual(limits["subscription"]["used_percent"], 75.0)
 
+    def test_named_week_and_month_are_independent_and_never_inferred_from_reset(self):
+        now = datetime.now(timezone.utc)
+        data = current_sample(now)
+        week_reset = now + timedelta(days=6)
+        data["usages"]["limit_7d"] = {"used_ratio": 0.4, "reset_time": iso(week_reset)}
+        limits = USAGE._kimi_live_to_limits(data)
+        values = USAGE._kimi_quota_values(limits, now.timestamp())
+        self.assertEqual((values["p5"], values["p7"], values["pw"]), (25, 40, 75))
+        self.assertEqual(values["subscription_period"], "month")
+        self.assertEqual(values["r7"], int(week_reset.timestamp()))
+        stale = USAGE._kimi_quota_values(limits, values["r7"])
+        self.assertTrue(stale["p7_stale"])
+        self.assertFalse(stale["pw_stale"])
+        del data["usages"]["limit_month_total"]
+        week = USAGE._kimi_quota_values(USAGE._kimi_live_to_limits(data))
+        self.assertEqual((week["subscription_period"], week["pw"], week["p7"]), ("week", 40, None))
+        unnamed = USAGE._kimi_quota_values(USAGE._kimi_live_to_limits(sample(now)))
+        self.assertIsNone(unnamed["subscription_period"])
+        self.assertIsNone(unnamed["p7"])
+
     def test_non_five_hour_windows_are_ignored(self):
         data = sample()
         data["limits"][0]["window"] = {"duration": 1, "timeUnit": "TIME_UNIT_HOUR"}
@@ -406,6 +426,10 @@ class KimiQuotaSyncTests(unittest.TestCase):
                 "q_updated": 300,
                 "p5_stale": False,
                 "pw_stale": False,
+                "p7": 34,
+                "r7": 500,
+                "p7_stale": False,
+                "subscription_period": "month",
                 "plan": "LEVEL_ADVANCED",
             },
             "claude": {"ranges": {}},

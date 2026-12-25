@@ -5,8 +5,9 @@ import Foundation
 /// without SwiftUI. Every string that can reach a picture or a caption is produced here, which
 /// is what lets the tests prove that hidden names and costs do not leak.
 enum WrappedStory {
-    /// Set to "1" to offer the story outside December and January (for testing and screenshots).
+    /// Opt-in preview for tests and screenshots, independent of the year picker.
     static let seasonOverrideKey = "TOKEI_WRAPPED_STORY"
+    static let dismissedYearKey = "wrappedStoryBannerDismissedYear"
 
     /// The year the story covers. January still belongs to the year that just ended.
     static func year(on date: Date = Date(), calendar: Calendar = Calendar(identifier: .gregorian)) -> Int {
@@ -15,12 +16,22 @@ enum WrappedStory {
         return parts.month == 1 ? year - 1 : year
     }
 
-    /// The story is offered in December and through January.
+    /// Local calendar days, including January 7. The permanent entry has no cutoff.
     static func isInSeason(on date: Date = Date(), calendar: Calendar = Calendar(identifier: .gregorian),
                            environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        if environment[seasonOverrideKey] == "1" { return true }
-        let month = calendar.component(.month, from: date)
-        return month == 12 || month == 1
+        let parts = calendar.dateComponents([.month, .day], from: date)
+        return parts.month == 12 || (parts.month == 1 && (parts.day ?? 8) <= 7)
+            || environment[seasonOverrideKey] == "1"
+    }
+
+    /// Opening or dismissing a review acknowledges that review year, including
+    /// on a January relaunch. Browsing an archive must not silence another year.
+    static func reminderYear(dismissedYear: Int, on date: Date = Date(),
+                             calendar: Calendar = Calendar(identifier: .gregorian),
+                             environment: [String: String] = ProcessInfo.processInfo.environment) -> Int? {
+        guard isInSeason(on: date, calendar: calendar, environment: environment) else { return nil }
+        let current = year(on: date, calendar: calendar)
+        return current > dismissedYear ? current : nil
     }
 
     /// True once the story's year is over, which decides the stamp on the cover.
@@ -45,6 +56,7 @@ enum WrappedStory {
 struct WrappedStoryModelRow: Decodable {
     var name: String? = nil
     var cost: Double? = nil
+    var cost_unverified: Bool? = nil
     var cost_cny: Double? = nil
     var tool: String
     var `in`: Int? = nil
@@ -61,10 +73,11 @@ struct WrappedStoryModelRow: Decodable {
     }
 }
 
-/// One day of the selected year. Only the date and the reconciled token total are read.
+/// The dashboard counts cost-only dates as active, even without a token breakdown.
 struct WrappedStoryDay: Decodable, Equatable {
     var date: String
     var tokens: Int? = nil
+    var total: Double? = nil
 }
 
 /// Last year's totals: for the whole year, and through the same local month and day as today.
@@ -110,6 +123,7 @@ struct WrappedStoryPayload: Decodable {
     var tool_months: [String: [Int]]? = nil
     var story: WrappedStoryContext? = nil
     var wrapped_years: [Int]? = nil
+    var cursor_account_tokens: Int? = nil
 }
 
 enum WrappedStorySlide: String, CaseIterable, Identifiable {
@@ -143,6 +157,13 @@ struct WrappedSharingState {
     var options = WrappedStoryOptions()
     var revealed = false
     var captionDraft: String?
+    // The first local look can include a clearly marked, non-printing estimate.
+    // An explicit request for the sharing preview must show only shared pixels.
+    var showLocalEstimate = true
+
+    // Looking at a private project name must not mark an already shareable
+    // dollar amount as private.
+    var showsPrivatePrice: Bool { options.hideCosts && (revealed || showLocalEstimate) }
 
     var shown: WrappedStoryOptions {
         revealed ? WrappedStoryOptions(hideProjects: false, hideCosts: false, format: options.format) : options
@@ -155,6 +176,7 @@ struct WrappedSharingState {
     mutating func changePrivacy(_ key: WritableKeyPath<WrappedStoryOptions, Bool>) {
         revealed = false
         captionDraft = nil
+        if key == \.hideCosts { showLocalEstimate = false }
         options[keyPath: key].toggle()
     }
 }
@@ -164,6 +186,15 @@ struct WrappedStoryPlayback {
     private(set) var index = 0
     private(set) var finished = false
     var playing = true
+
+    /// Return from the posters by slip identity. The privacy defaults can
+    /// remove a money-only page, so an old numerical index is not sufficient.
+    static func opening(resume: WrappedStorySlide?, slides: [WrappedStorySlide]) -> Self {
+        var state = Self(playing: resume == nil)
+        guard let resume, let position = slides.firstIndex(of: resume) else { return state }
+        state.jump(to: position, count: slides.count)
+        return state
+    }
 
     mutating func move(_ step: Int, count: Int) {
         guard count > 0 else { return }
@@ -192,6 +223,7 @@ struct WrappedStoryPlayback {
     }
 
     mutating func advance(count: Int) {
+        guard count > 0, playing else { return }
         if index < count - 1 {
             move(1, count: count)
         } else {
@@ -385,6 +417,34 @@ struct WrappedSummarySelection: Codable, Hashable {
     }
 }
 
+/// Annual prices and coffee comparisons use the USD subtotal exclusively.
+/// Non-USD entries only affect the label and the scope of shared comparisons.
+struct AnnualEstimate: Equatable {
+    let label: String
+    let amount: String
+    let comparison: String?
+    var lines: [String] { [label, amount, comparison].compactMap { $0 } }
+
+    init?(usd value: Double, partial: Bool = false, forSharing: Bool = false) {
+        guard value.isFinite, value > 0 else { return nil }
+        let dollars = WrappedStoryData.roundedUSD(value)
+        amount = WrappedStoryData.usd(dollars)
+        if partial {
+            label = forSharing ? L("API 估算小计（部分）") : L("API 美元估价")
+        } else {
+            label = L("API 估价")
+        }
+        guard !(forSharing && partial),
+              let count = Int(exactly: (dollars / WrappedStoryData.coffeePrice).rounded()) else {
+            comparison = nil
+            return
+        }
+        let cups = dollars < WrappedStoryData.coffeePrice ? L("不到 1 杯咖啡")
+            : count == 1 ? L("≈ 1 杯咖啡") : L("≈ %@ 杯咖啡", WrappedStoryData.grouped(count))
+        comparison = cups + " · " + L("US$4/杯")
+    }
+}
+
 /// One receipt, as text. The view lays this out for either picture format; nothing else is
 /// drawn, so `allText` is everything a viewer of the picture can read.
 struct WrappedReceiptPage: Equatable {
@@ -418,11 +478,12 @@ struct WrappedReceiptPage: Equatable {
     var heroKeepCase = false
     /// Small text set beside the hero, e.g. "/ 13".
     var heroSuffix: String? = nil
+    var estimate: AnnualEstimate? = nil
     /// The printed sentence under the hero that says what the number is.
     var caption: String? = nil
     var rows: [Row] = []
     var chart: Chart? = nil
-    /// The blue handwritten remark.
+    /// The blue margin note.
     var note: String? = nil
     /// Supporting rows under a second rule. The 4:5 picture drops these first.
     var extra: [Row] = []
@@ -435,8 +496,17 @@ struct WrappedReceiptPage: Equatable {
 
     var allText: [String] {
         [label, hero, heroSuffix, caption, note, stamp, footer].compactMap { $0 }
-            + (rows + extra).flatMap { [$0.name, $0.value] } + caveats + (chart?.tickLabels ?? [])
+            + (estimate?.lines ?? []) + (rows + extra).flatMap { [$0.name, $0.value] } + caveats + (chart?.tickLabels ?? [])
     }
+}
+
+/// Derived from the active dashboard snapshot. This context is never persisted or synced.
+struct WrappedStoryScope {
+    var devices = 1
+    var split: (input: Int, output: Int, read: Int, write: Int)?
+    var partialProjects = false
+    var cursorAccount = 0
+    var partialDays = false
 }
 
 struct WrappedStoryData {
@@ -455,6 +525,7 @@ struct WrappedStoryData {
 
     let year: Int
     let wrapped: WrappedData
+    let scope: WrappedStoryScope
     /// Tools by token share, largest first, with small ones folded into one "others" row.
     let tools: [WrappedStoryShare]
     let toolCount: Int
@@ -475,8 +546,12 @@ struct WrappedStoryData {
     let isClosed: Bool
     /// Days with usage, oldest first.
     let days: [WrappedStoryDay]
+    let costOnlyDays: [WrappedStoryDay]
     /// Tokens per calendar month, January first. Empty when the payload has no daily rows.
     let months: [Int]
+    /// Seven-day bins starting on January 1. Build once per payload so changing
+    /// a privacy switch or flipping the roll never reparses a year of dates.
+    let weeks: [Int]
     /// Monthly tokens per tool, by display name.
     let toolMonths: [String: [Int]]
     let previousYear: WrappedStoryPreviousYear?
@@ -484,7 +559,9 @@ struct WrappedStoryData {
     let today: String?
     let knownYears: [Int]
 
-    init(payload: WrappedStoryPayload, year: Int, isClosed: Bool, othersName: String) {
+    init(payload: WrappedStoryPayload, year: Int, isClosed: Bool, othersName: String,
+         scope: WrappedStoryScope = .init()) {
+        self.scope = scope
         self.year = year
         self.isClosed = isClosed
         wrapped = payload.wrapped
@@ -545,7 +622,8 @@ struct WrappedStoryData {
         // a winner when both the tokens and the rounded model charges reconcile.
         let modelCost = byModel.values.reduce(0.0) { $0 + $1.cost }
         let roundingTolerance = 0.005 * Double(payload.models.count + 1)
-        if !hasNonUSDCost, modelTokens == payload.wrapped.total_tokens, payload.wrapped.total_cost > 0,
+        if !hasNonUSDCost, !payload.models.contains(where: { $0.cost_unverified == true }),
+           modelTokens == payload.wrapped.total_tokens, payload.wrapped.total_cost > 0,
            abs(modelCost - payload.wrapped.total_cost) <= roundingTolerance {
             costliestModel = byModel.filter { $0.value.cost > 0 }
                 .max { $0.value.cost != $1.value.cost ? $0.value.cost < $1.value.cost : $0.key > $1.key }
@@ -554,6 +632,12 @@ struct WrappedStoryData {
             costliestModel = nil
         }
 
+        if let totals = scope.split {
+            input = totals.input
+            output = totals.output
+            cacheRead = totals.read
+            cacheWrite = totals.write
+        }
         outputTokens = output
         splitTokens = input + output + cacheRead + cacheWrite
         let splitTotal = splitTokens
@@ -564,16 +648,29 @@ struct WrappedStoryData {
 
         // Only days inside the selected local Gregorian year count, whatever the payload holds.
         let prefix = String(format: "%04d-", year)
+        costOnlyDays = (payload.daily ?? []).filter { day in
+            (day.tokens ?? 0) == 0 && (day.total ?? 0) > 0 && day.date.hasPrefix(prefix)
+        }
         days = (payload.daily ?? [])
             .filter { ($0.tokens ?? 0) > 0 && $0.date.count == 10 && $0.date.hasPrefix(prefix) }
             .sorted { $0.date < $1.date }
         var monthly = Array(repeating: 0, count: 12)
+        var weekly = Array(repeating: 0, count: 53)
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
         for day in days {
             if let month = Int(day.date.dropFirst(5).prefix(2)), (1...12).contains(month) {
                 monthly[month - 1] += day.tokens ?? 0
+                guard day.date.dropFirst(7).first == "-", let date = Int(day.date.suffix(2)),
+                      (1...lengths[month - 1]).contains(date) else { continue }
+                let offset = lengths.prefix(month - 1).reduce(0, +) + date - 1
+                weekly[offset / 7] += day.tokens ?? 0
             }
         }
         months = days.isEmpty ? [] : monthly
+        let dated = weekly.reduce(0, +)
+        weeks = dated == payload.wrapped.total_tokens || (scope.partialDays && dated < payload.wrapped.total_tokens)
+            ? weekly : []
         var perTool: [String: [Int]] = [:]
         for (key, values) in payload.tool_months ?? [:] where key != "grok_bot" && values.count == 12 {
             let name = Self.toolName(key)
@@ -668,7 +765,7 @@ struct WrappedStoryData {
         guard total > 0 else { return [] }
         var rows = listed.map { WrappedStoryShare(name: $0.name, tokens: $0.tokens, share: Self.percent($0.tokens, of: total)) }
         let rest = total - listed.reduce(0) { $0 + $1.tokens }
-        let others = max(wrapped.project_count ?? wrapped.projects.count, wrapped.projects.count) - listed.count
+        let others = (scope.partialProjects ? wrapped.projects.count : projectCount) - listed.count
         if rest > 0, others > 0 {
             rows.append(WrappedStoryShare(name: othersName(others), tokens: rest, share: Self.percent(rest, of: total)))
         }
@@ -680,7 +777,7 @@ struct WrappedStoryData {
     /// Old snapshots can contain only the first eight projects. Without a
     /// denominator or proof the list is complete, show absolute counts only.
     var hasProjectTotal: Bool {
-        (wrapped.project_tokens ?? 0) > 0 || wrapped.project_count == wrapped.projects.count
+        !scope.partialProjects && ((wrapped.project_tokens ?? 0) > 0 || wrapped.project_count == wrapped.projects.count)
     }
 
     /// Slides that have something to show, in story order.
@@ -689,8 +786,8 @@ struct WrappedStoryData {
         return WrappedStorySlide.allCases.filter { slide in
             switch slide {
             case .cover, .tokens, .summary: return true
-            case .tools: return !tools.isEmpty
-            case .models: return !models.isEmpty
+            case .tools: return !tools.isEmpty || scope.devices > 1
+            case .models: return !models.isEmpty || scope.devices > 1
             case .rhythm: return peakHour != nil || personality.kind != .steady
             case .days: return !(wrapped.peak_days ?? []).isEmpty || !days.isEmpty
             case .months: return busiestMonth != nil
@@ -702,13 +799,16 @@ struct WrappedStoryData {
 
     // MARK: - Insights
 
+    static func activeDayMedian(_ values: [Int]) -> Double? {
+        guard values.count >= minimumDaysForUsualDay else { return nil }
+        let sorted = values.sorted()
+        return (Double(sorted[(sorted.count - 1) / 2]) + Double(sorted[sorted.count / 2])) / 2
+    }
+
     /// Biggest day against the usual one: peak daily tokens over the median of the days that
     /// had usage. Skipped for short histories, where a median says little.
     var dayRatio: WrappedDayRatio? {
-        guard days.count >= Self.minimumDaysForUsualDay else { return nil }
-        let sorted = days.compactMap(\.tokens).sorted()
-        let middle = sorted.count / 2
-        let usual = (Double(sorted[(sorted.count - 1) / 2]) + Double(sorted[middle])) / 2
+        guard let usual = Self.activeDayMedian(days.compactMap(\.tokens)) else { return nil }
         // Ties go to the earliest day.
         guard usual > 0, let peak = days.max(by: { ($0.tokens ?? 0, $1.date) < ($1.tokens ?? 0, $0.date) }),
               let tokens = peak.tokens else { return nil }
@@ -720,8 +820,9 @@ struct WrappedStoryData {
         guard months.count == 12, let most = months.max(), most > 0,
               let index = months.firstIndex(of: most) else { return nil }
         let running = !isClosed && today.map { $0.hasPrefix(String(format: "%04d-%02d", year, index + 1)) } == true
+        let denominator = scope.partialDays ? wrapped.total_tokens : months.reduce(0, +)
         return WrappedBusiestMonth(month: index + 1, tokens: most,
-                                   share: Self.percent(most, of: months.reduce(0, +)), toDate: running)
+                                   share: Self.percent(most, of: denominator), toDate: running)
     }
 
     /// When the leading tool changed, from monthly totals per tool. A month takes part only if
@@ -808,7 +909,8 @@ struct WrappedStoryData {
         let candidates: [(WrappedPersonality, Double, Double)] = [
             (.nightOwl, timedTokens == wrapped.total_tokens ? lateShare ?? 0 : 0, 30),
             (.earlyBird, timedTokens == wrapped.total_tokens ? earlyShare ?? 0 : 0, 12),
-            (.weekendWarrior, weekendShare ?? 0, 30),
+            (.weekendWarrior, scope.devices == 1 || wrapped.weekday.reduce(0, +) == wrapped.total_tokens
+                ? weekendShare ?? 0 : 0, 30),
             (.modelExplorer, Double(models.count), 8),
             (.toolLoyalist, fullTools ? (tools.first?.share ?? 0) : 0, 80),
             (.marathoner, Double(wrapped.streak_max), 30),
@@ -832,9 +934,22 @@ struct WrappedStoryData {
     /// Usage was charged, but none of it has a dollar figure. A zero would be false.
     var costUnavailable: Bool { wrapped.total_cost <= 0 && hasNonUSDCost }
 
+    var personalEstimate: AnnualEstimate? {
+        AnnualEstimate(usd: wrapped.total_cost, partial: hasNonUSDCost)
+    }
+
     /// Rankings and comparisons need the whole bill in one currency.
     func comparesCosts(_ options: WrappedStoryOptions) -> Bool {
         !options.hideCosts && usd?.partial == false
+    }
+
+    /// Use the displayed cents for comparisons, including merged device totals
+    /// that still have sub-cent precision. Keep tiny charges for the <US$0.01 label.
+    static func roundedUSD(_ value: Double) -> Double {
+        guard value >= 0.005, value < 1e14, var decimal = Decimal(string: String(value)) else { return value }
+        var cents = Decimal()
+        NSDecimalRound(&cents, &decimal, 2, .plain)
+        return NSDecimalNumber(decimal: cents).doubleValue
     }
 
     /// Every amount in Wrapped is written this way, in every language and region.
@@ -845,6 +960,7 @@ struct WrappedStoryData {
         formatter.locale = Locale(identifier: "en_US")
         formatter.minimumFractionDigits = 2
         formatter.maximumFractionDigits = 2
+        formatter.roundingMode = .halfUp
         return "US$" + (formatter.string(from: NSNumber(value: value)) ?? String(format: "%.2f", value))
     }
 
@@ -902,7 +1018,7 @@ struct WrappedStoryData {
         "Codex", "Codex Reserve", "Command Code", "Gemini", "Grok Build", "Hermes", "Kimi Code", "Muse Code",
         "OpenClaw", "OpenCode", "Pi", "Prime Agent", "Qoder", "QoderWork", "Qwen Code", "Qoder CLI", "Qoder CN",
         "ZCode", "MiMoCode", "DevEco Code", "Devin", "MiniMax Code", "WorkBuddy", "WorkBuddy Intl.", "CodeBuddy",
-        "DeepSeek Harness", "GitHub Copilot", "Cursor",
+        "DeepSeek Harness", "GitHub Copilot", "Cursor", "Grok Build CLI",
     ]
 
     /// The model itself, without the tool it was used through, so that one model reached from
@@ -921,9 +1037,9 @@ struct WrappedStoryData {
         case "claude": return "Claude Code"
         case "codex", "codex_reserve": return "Codex"
         case "gemini": return "Gemini"
-        case "cursor": return "Cursor"
+        case "cursor": return L("Grok Build 账号")
         case "antigravity": return "Antigravity"
-        case "grok": return "Grok Build"
+        case "grok": return "Grok Build CLI"
         case "hermes": return "Hermes"
         case "openclaw": return "OpenClaw"
         case "opencode": return "OpenCode"

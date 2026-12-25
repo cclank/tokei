@@ -124,6 +124,25 @@ class ModelNameTests(unittest.TestCase):
         finally:
             USAGE._PRICING_DB = old_pricing
 
+    def test_slug_index_preserves_precedence_and_refreshes_with_the_catalog(self):
+        slug = "provider/model-2026"
+        first = {"provider/first": {"canonical_slug": slug.upper()},
+                 "provider/second": {"canonical_slug": slug},
+                 "provider/plain": {"canonical_slug": "plain-alias"}}
+        with mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+            with mock.patch.object(USAGE, "_PRICING_DB", first), \
+                 mock.patch.object(USAGE, "_normalize", wraps=USAGE._normalize) as normalize:
+                self.assertEqual(USAGE._model_identity_id(slug), "provider/first")
+                self.assertEqual(USAGE._model_identity_id("plain-alias"), "provider/plain")
+                for i in range(25):
+                    name = f"private/unknown-{i}"
+                    self.assertEqual(USAGE._model_identity_id(name), name)
+                self.assertEqual(normalize.call_args_list.count(mock.call(slug.upper())), 1)
+                first[slug] = {}
+                self.assertEqual(USAGE._model_identity_id(slug), slug)
+            with mock.patch.object(USAGE, "_PRICING_DB", {"provider/new": {"canonical_slug": slug}}):
+                self.assertEqual(USAGE._model_identity_id(slug), "provider/new")
+
     def test_gateway_prefixed_muse_models_resolve_to_meta_pricing(self):
         self.assertEqual(USAGE._normalize("muse-spark-1.3-contributor"),
                          "meta/muse-spark-1.3-contributor")

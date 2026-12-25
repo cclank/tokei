@@ -803,6 +803,7 @@ struct TokenModelStat: Codable, Identifiable {
     var modelId: String?
     var name: String
     var tokens: Int?
+    var requests: Int?
     var `in`: Int
     var out: Int
     var cr: Int = 0
@@ -824,6 +825,7 @@ struct TokenModelStat: Codable, Identifiable {
         modelId = try c.decodeIfPresent(String.self, forKey: .modelId)
         name = try c.decode(String.self, forKey: .name)
         tokens = try c.decodeIfPresent(Int.self, forKey: .tokens)
+        requests = try? c.decodeIfPresent(Int.self, forKey: .requests)
         `in` = try c.decodeIfPresent(Int.self, forKey: .in) ?? 0
         out = try c.decodeIfPresent(Int.self, forKey: .out) ?? 0
         cr = try c.decodeIfPresent(Int.self, forKey: .cr) ?? 0
@@ -843,7 +845,7 @@ struct TokenModelStat: Codable, Identifiable {
         case modelId = "model_id"
         case serviceTiers = "service_tiers"
         case name, tokens, `in`, out, cr, cw, reason, cost, cost_cny, pin, pout, pcr, pref
-        case credits
+        case credits, requests
     }
 }
 struct HermesRanges: Codable {
@@ -934,6 +936,7 @@ struct TokenUsageRange: Codable {
     var cost: Double
     var credits: Double
     var requests: Int
+    var tool_calls: Int?
     var sessions: Int = 0
     var models: [TokenModelStat] = []
     var coverage: String?
@@ -982,6 +985,7 @@ struct TokenUsageRange: Codable {
         credits = try c.decodeIfPresent(Double.self, forKey: .credits) ?? 0
         cost_cny = try c.decodeIfPresent(Double.self, forKey: .cost_cny)
         requests = try c.decodeIfPresent(Int.self, forKey: .requests) ?? 0
+        tool_calls = try? c.decodeIfPresent(Int.self, forKey: .tool_calls)
         sessions = try c.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
         models = try c.decodeIfPresent([TokenModelStat].self, forKey: .models) ?? []
         coverage = try c.decodeIfPresent(String.self, forKey: .coverage)
@@ -1019,6 +1023,10 @@ struct TokenUsageStat: Codable { var ranges: TokenUsageRanges }
 /// 订阅窗口的周期长度接口没有给,因此只透传它返回的重置时刻,不替它命名周期。
 struct KimiCodeStat: Codable {
     var ranges: TokenUsageRanges
+    var subscription_period: String? = nil
+    var p7: Double? = nil
+    var r7: Int? = nil
+    var p7_stale: Bool? = nil
     var p5: Double? = nil
     var pw: Double? = nil
     var r5: Int? = nil
@@ -1028,8 +1036,8 @@ struct KimiCodeStat: Codable {
     var pw_stale: Bool? = nil
     var plan: String? = nil
 
-    var hasQuota: Bool { p5 != nil || pw != nil }
-    var hasStaleQuota: Bool { p5_stale == true || pw_stale == true }
+    var hasQuota: Bool { p5 != nil || pw != nil || p7 != nil }
+    var hasStaleQuota: Bool { p5_stale == true || pw_stale == true || p7_stale == true }
 }
 
 /// A single quota bucket reported by the QwenWork desktop app.
@@ -1722,7 +1730,17 @@ extension Usage {
     }
 }
 
+/// Optional local presentation metadata. It is deliberately absent from
+/// Usage.CodingKeys so snapshots shared between devices never include it.
+struct AnnualLedgerPrice: Decodable {
+    let year: Int
+    let cost: Double
+    let cost_cny: Double?
+}
+
 struct Usage: Codable {
+    private enum LocalKeys: String, CodingKey { case annualPrice = "_annual_estimate" }
+    var annualPrice: AnnualLedgerPrice?
     @Boxed var claude: ClaudeStat
     @Boxed var codex: CodexStat
     @Boxed var gemini: GeminiStat
@@ -1776,6 +1794,7 @@ struct Usage: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        annualPrice = try? decoder.container(keyedBy: LocalKeys.self).decode(AnnualLedgerPrice.self, forKey: .annualPrice)
         claude = try c.decode(ClaudeStat.self, forKey: .claude)
         codex = try c.decode(CodexStat.self, forKey: .codex)
         gemini = try c.decode(GeminiStat.self, forKey: .gemini)

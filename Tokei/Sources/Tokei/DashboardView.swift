@@ -197,6 +197,7 @@ struct HeatDetailCard: View {
 
 struct ModelCost: Codable, Identifiable {
     var name: String
+    var cost_unverified: Bool? = nil
     var cost_cny: Double? = nil
     var cost: Double
     var tool: String
@@ -317,10 +318,7 @@ struct DashboardView: View {
                 HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
                     .frame(height: 200)
             } else {
-                if WrappedStory.isInSeason() {
-                    WrappedStoryBanner(year: WrappedStory.year()) { onOpenStory(WrappedStory.year()) }
-                }
-                // All year round: any year with usage can be printed from here.
+                // A single permanent entry remains after the home reminder is dismissed.
                 WrappedStoryEntry(years: WrappedStory.selectableYears(base?.wrappedYears ?? [],
                                                                       defaultYear: WrappedStory.year()),
                                   action: onOpenStory)
@@ -372,7 +370,8 @@ struct DashboardView: View {
             ForEach(top) { m in
                 StatBar(name: L10n.data(m.name),
                         tokens: m.tokens ?? ((m.in ?? 0) + (m.out ?? 0)),
-                        cost_cny: m.cost_cny, cost: m.cost, maxTokens: maxTokens,
+                        cost_cny: m.cost_cny, cost: m.cost_unverified == true ? nil : m.cost,
+                        maxTokens: maxTokens,
                         tint: modelTint(m.tool))
             }
         }
@@ -582,8 +581,15 @@ struct DashboardView: View {
             if period != .all, localBounds == nil || peer.rangeBounds[key.rawValue] != localBounds { return nil }
             return dashboard.wrapped[period.rawValue]
         }
-        var data = Self.wrappedData(from: usage, period: period, models: models, fallback: baseWrapped)
+        let summary = Self.wrappedData(from: usage, period: period, models: models, fallback: baseWrapped)
+        return Self.combinedWrapped(summary, local: baseWrapped, peers: peerWrapped, daily: scopedDaily)
+    }
 
+    /// The annual posters, receipts and dashboard use the same day union,
+    /// streaks, project merging, peak ordering and achievement thresholds.
+    static func combinedWrapped(_ summary: WrappedData, local baseWrapped: WrappedData?,
+                                peers peerWrapped: [WrappedData], daily scopedDaily: [DailyCost]) -> WrappedData {
+        var data = summary
         data.hours = Self.sumArrays(([baseWrapped?.hours ?? []] + peerWrapped.map(\.hours)), count: 24)
         data.weekday = Self.sumArrays(([baseWrapped?.weekday ?? []] + peerWrapped.map(\.weekday)), count: 7)
         data.projects = Self.mergeProjects(([baseWrapped?.projects ?? []] + peerWrapped.map(\.projects)).flatMap { $0 })
@@ -601,7 +607,7 @@ struct DashboardView: View {
         }
         // 巅峰日 Top 3 按设备维度从 scopedDaily 重算;项目名按日期从本机/peer 原始数据回填
         var peakProjects: [String: [String]] = [:]
-        for payload in [baseWrapped] + peerWrapped.map { Optional($0) } {
+        for payload in [baseWrapped] + peerWrapped.map(Optional.init) {
             for (date, projs) in payload?.day_projects ?? [:] where !projs.isEmpty {
                 peakProjects[date, default: []].append(contentsOf: projs)
             }
@@ -622,7 +628,6 @@ struct DashboardView: View {
         let firstCandidates = ([baseWrapped?.first_day ?? ""] + peerWrapped.map(\.first_day) + activeDays)
             .filter { !$0.isEmpty }
         data.first_day = firstCandidates.min() ?? data.first_day
-        data.period = period.rawValue
         data.rebuildAchievements(sources: [baseWrapped].compactMap { $0 } + peerWrapped, projectsByDay: peakProjects)
         return data
     }
@@ -635,7 +640,7 @@ struct DashboardView: View {
         var data = fallback ?? WrappedData()
         data.total_tokens = totalTokens
         data.total_cost = totalCost
-        data.cost_cny = (usage.deepseekHarness.ranges.get(key).cost_cny ?? 0) + (usage.opencode.ranges.get(key).cost_cny ?? 0)
+        data.cost_cny = usageTotalCNY(usage, key)
         data.top_model = WrappedModel(name: top?.name ?? "-", tokens: top?.tokens ?? 0)
         data.period = period.rawValue
         if data.first_day.isEmpty {
@@ -780,46 +785,40 @@ struct DashboardView: View {
         let key = rangeKey(for: period)
         var out: [ModelCost] = []
 
+        // Retained request totals survive gaps in older model breakdowns.
+        // Keep verified token shares even when prices cannot be reconciled.
+        func appendChecked(_ rows: [ModelCost], tokens: Int, cost: Double) {
+            let total = rows.reduce(0) { $0 + ($1.tokens ?? 0) }
+            guard total <= tokens else { return }
+            let difference = rows.reduce(0.0) { $0 + $1.cost } - cost
+            let suspect = difference > 0.005 || (total == tokens && difference < -0.005)
+            for var row in rows {
+                if suspect { row.cost_unverified = true }
+                out.append(row)
+            }
+        }
         let claude = usage.claude.ranges.get(key)
-        for model in claude.models where model.total > 0 || model.cost > 0 {
-            out.append(modelCost(name: model.name, cost: model.cost, tool: "claude",
-                                 input: model.in, out: model.out, cr: model.cr, cw: model.cw,
-                                 tokens: model.total))
+        let claudeRows = claude.models.compactMap { model -> ModelCost? in
+            guard model.total > 0 || model.cost > 0 else { return nil }
+            return modelCost(name: model.name, cost: model.cost, tool: "claude",
+                             input: model.in, out: model.out, cr: model.cr, cw: model.cw,
+                             tokens: model.total)
         }
+        appendChecked(claudeRows, tokens: claude.tokens, cost: claude.cost)
 
-        let codex = usage.codex.ranges.get(key)
-        let codexTokens = codex.in + codex.cached + codex.out
-        if !codex.models.isEmpty {
-            for model in codex.models {
+        func appendCodex(_ range: CodexRange, tool: String, label: String) {
+            let rows = range.models.compactMap { model -> ModelCost? in
                 let tokens = model.in + model.cr + model.cw + model.out
-                if tokens > 0 || model.cost > 0 {
-                    out.append(modelCost(name: "\(model.name) (Codex)", cost: model.cost, tool: "codex",
-                                         input: model.in, out: model.out, cr: model.cr, cw: model.cw,
-                                         reason: model.reason, tokens: tokens))
-                }
+                guard tokens > 0 || model.cost > 0 else { return nil }
+                return modelCost(name: "\(model.name) (\(label))", cost: model.cost, tool: tool,
+                                 input: model.in, out: model.out, cr: model.cr, cw: model.cw,
+                                 reason: model.reason, tokens: tokens)
             }
-        } else if codexTokens > 0 || codex.cost > 0 {
-            out.append(modelCost(name: "GPT-5.5 (Codex)", cost: codex.cost, tool: "codex",
-                                 input: codex.in + codex.cached, out: codex.out,
-                                 reason: codex.reason, tokens: codexTokens))
+            appendChecked(rows, tokens: range.tokens, cost: range.cost)
         }
-
+        appendCodex(usage.codex.ranges.get(key), tool: "codex", label: "Codex")
         if let reserve = usage.codex.reserveRanges?.get(key) {
-            let reserveTokens = reserve.in + reserve.cached + reserve.out
-            if !reserve.models.isEmpty {
-                for model in reserve.models {
-                    let tokens = model.in + model.cr + model.cw + model.out
-                    if tokens > 0 || model.cost > 0 {
-                        out.append(modelCost(name: "\(model.name) (Codex Reserve)", cost: model.cost, tool: "codex_reserve",
-                                             input: model.in, out: model.out, cr: model.cr, cw: model.cw,
-                                             reason: model.reason, tokens: tokens))
-                    }
-                }
-            } else if reserveTokens > 0 || reserve.cost > 0 {
-                out.append(modelCost(name: "Luna Reserve (Codex Reserve)", cost: reserve.cost, tool: "codex_reserve",
-                                     input: reserve.in + reserve.cached, out: reserve.out,
-                                     reason: reserve.reason, tokens: reserveTokens))
-            }
+            appendCodex(reserve, tool: "codex_reserve", label: "Codex Reserve")
         }
 
         let gemini = usage.gemini.ranges.get(key)
@@ -872,7 +871,8 @@ struct DashboardView: View {
         appendTokenModels(usage.zcode.ranges.get(key).models, tool: "zcode", suffix: "ZCode", to: &out)
         appendTokenModels(usage.mimocode.ranges.get(key).models, tool: "mimocode", suffix: "MiMoCode", to: &out)
         appendTokenModels(usage.deveco.ranges.get(key).models, tool: "deveco", suffix: "DevEco Code", to: &out)
-        appendTokenModels(usage.openclaw.ranges.get(key).models, tool: "openclaw", suffix: "OpenClaw", to: &out)
+        appendTokenModels(usage.openclaw.ranges.get(key).models, tool: "openclaw", suffix: "OpenClaw",
+                          reasonIncludedInOutput: true, to: &out)
         appendTokenModels(usage.pi.ranges.get(key).models, tool: "pi", suffix: "Pi", to: &out)
         appendTokenModels(usage.prime_agent.ranges.get(key).models, tool: "prime_agent", suffix: "Prime Agent", to: &out)
         appendTokenModels(usage.workbuddy.ranges.get(key).models, tool: "workbuddy", suffix: "WorkBuddy", to: &out)
@@ -929,46 +929,18 @@ struct DashboardView: View {
     }
 
     static func usageTotalTokens(_ usage: Usage, _ key: RangeKey) -> Int {
-        let claude = usage.claude.ranges.get(key)
-        let codex = usage.codex.ranges.get(key)
-        let reserve = usage.codex.reserveRanges?.get(key) ?? CodexRange()
-        let gemini = usage.gemini.ranges.get(key)
-        let grok = usage.grok.ranges.get(key)
-        let qoderwork = usage.qoderwork.ranges.get(key)
-        let qoder = usage.qoder.ranges.get(key)
-        let qodercli = usage.qodercli.ranges.get(key)
-        let qodercliCN = usage.qodercliCN.ranges.get(key)
-        return claude.in + claude.out + claude.cr + claude.cw
-            + codex.tokens
-            + reserve.tokens
-            + gemini.in + gemini.cached + gemini.out + gemini.thoughts
-            + (grok.usage_available ? grok.tokens : 0)
-            + qoderwork.in + qoderwork.out
-            + qoder.in + qoder.cached + qoder.out
-            + qodercli.totalTokens
-            + qodercliCN.totalTokens
-            + hermesTotal(usage.hermes.ranges.get(key))
-            + tokenUsageTotal(usage.zcode.ranges.get(key))
-            + tokenUsageTotal(usage.mimocode.ranges.get(key))
-            + tokenUsageTotal(usage.deveco.ranges.get(key))
-            + openClawTotal(usage.openclaw.ranges.get(key))
-            + tokenUsageTotal(usage.pi.ranges.get(key))
-            + tokenUsageTotal(usage.workbuddy.ranges.get(key))
-            + tokenUsageTotal(usage.workbuddyAI.ranges.get(key))
-            + tokenUsageTotal(usage.codebuddy.ranges.get(key))
-            + tokenUsageTotal(usage.deepseekHarness.ranges.get(key))
-            + tokenUsageTotal(usage.opencode.ranges.get(key))
-            + tokenUsageTotal(usage.qwencode.ranges.get(key))
-            + tokenUsageTotal(usage.kimicode.ranges.get(key))
-            + tokenUsageTotal(usage.musecode.ranges.get(key), reasonIncludedInOutput: true)
-            + tokenUsageTotal(usage.cmdcode.ranges.get(key))
-            + tokenUsageTotal(usage.copilot.ranges.get(key))
-            + tokenUsageTotal(usage.devin.ranges.get(key))
-            + tokenUsageTotal(usage.minimax.ranges.get(key))
+        usage.dashboardTools(key).values.reduce(0) { $0 + $1.total }
+    }
+
+    static func usageTotalCNY(_ usage: Usage, _ key: RangeKey) -> Double {
+        (usage.deepseekHarness.ranges.get(key).cost_cny ?? 0) + (usage.opencode.ranges.get(key).cost_cny ?? 0)
     }
 
     static func usageTotalCost(_ usage: Usage, _ key: RangeKey) -> Double {
-        usage.claude.ranges.get(key).cost
+        // Only local Grok inference belongs in device totals, never the account feeds.
+        let grok = usage.grok.ranges.get(key)
+        return usage.claude.ranges.get(key).cost
+            + (grok.usage_available ? grok.cost : 0)
             + usage.codex.ranges.get(key).cost
             + (usage.codex.reserveRanges?.get(key).cost ?? 0)
             + usage.gemini.ranges.get(key).cost
@@ -991,21 +963,6 @@ struct DashboardView: View {
             + usage.copilot.ranges.get(key).cost
             + usage.devin.ranges.get(key).cost
             + usage.minimax.ranges.get(key).cost
-    }
-
-    static func tokenUsageTotal(
-        _ r: TokenUsageRange,
-        reasonIncludedInOutput: Bool = false
-    ) -> Int {
-        r.in + r.out + r.cr + r.cw + (reasonIncludedInOutput ? 0 : r.reason)
-    }
-
-    static func hermesTotal(_ r: HermesRange) -> Int {
-        r.in + r.out + r.cr + r.cw + r.reason
-    }
-
-    static func openClawTotal(_ r: OpenClawRange) -> Int {
-        r.in + r.out + r.cr + r.cw + r.reason
     }
 
     static func tokenModelTotal(

@@ -12,7 +12,11 @@ final class WrappedStoryModel: ObservableObject {
     /// Years the selector offers, newest first.
     @Published private(set) var years: [Int]
     private(set) var revision = 0
+    private(set) var poster: AnnualPoster?
+    let turns = PassthroughSubject<Int, Never>()
     private var requests = WrappedStoryRequests()
+    /// Installed by the dashboard container, shared by both formats and year pickers.
+    var project: ((WrappedStoryPayload, Int) -> WrappedStoryData)?
 
     init(year: Int) {
         self.year = year
@@ -23,6 +27,7 @@ final class WrappedStoryModel: ObservableObject {
     init(year: Int, data: WrappedStoryData) {
         self.year = year
         self.data = data
+        self.poster = AnnualPoster.snapshot(data)
         years = WrappedStory.selectableYears(data.knownYears + [year], defaultYear: year)
         phase = data.slides.isEmpty ? .empty : .ready
     }
@@ -30,29 +35,34 @@ final class WrappedStoryModel: ObservableObject {
     /// Reads a year. Numbers already on screen for the same year stay there until the new ones
     /// arrive; a different year clears them at once. The collector runs off the main thread, and
     /// an answer for a year the person has since moved away from is dropped.
-    func load(year: Int) {
+    func load(year: Int, clearPrevious: Bool = false) {
         let request = requests.begin()
-        if self.year != year {
+        if self.year != year || clearPrevious {
+            poster = nil
             data = nil
             self.year = year
         }
         if data == nil { phase = .loading }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = DataLoader.runScriptRaw(args: ["--dashboard", "--period", String(year)], timeout: 60)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard self != nil else { return }
+            let args = ["--dashboard", "--period", String(year)]
+            let result = DataLoader.runScriptRaw(args: args + ["--separate-cursor"], timeout: 60)
             let payload = result.exitCode == 0 && !result.timedOut
                 ? try? JSONDecoder().decode(WrappedStoryPayload.self, from: result.stdoutData)
                 : nil
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 guard self.requests.isCurrent(request) else { return }
                 guard let payload, payload.wrapped.period == String(year) else {
                     fputs("Tokei wrapped story failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n", stderr)
                     if self.data == nil { self.phase = .failed }
                     return
                 }
-                let data = WrappedStoryData(payload: payload, year: year,
-                                            isClosed: WrappedStory.isClosed(year: year),
-                                            othersName: L("其他"))
+                let data = self.project?(payload, year) ?? WrappedStoryData(
+                    payload: payload, year: year, isClosed: WrappedStory.isClosed(year: year), othersName: L("其他"),
+                    scope: .init(cursorAccount: payload.cursor_account_tokens ?? 0))
                 self.revision = request
+                self.poster = AnnualPoster.snapshot(data)
                 self.data = data
                 self.years = WrappedStory.selectableYears(data.knownYears + [year],
                                                           defaultYear: WrappedStory.year())
@@ -94,6 +104,17 @@ enum WrappedStoryExport {
         renderer.scale = scale
         guard let cg = renderer.cgImage else { return nil }
         return NSImage(cgImage: cg, size: ReceiptStyle.size(options.format))
+    }
+
+    static func longImage(data: WrappedStoryData, options: WrappedStoryOptions,
+                          selection: WrappedSummarySelection? = nil) -> CGImage? {
+        let slides = data.slides(options)
+        guard let first = slides.first else { return nil }
+        let renderer = ImageRenderer(content: WrappedReceiptSlideView(
+            slide: first, data: data, number: 1, count: slides.count,
+            options: options, selection: selection, continuous: true))
+        renderer.scale = scale
+        return renderer.cgImage
     }
 
     static func png(_ image: NSImage) -> Data? {
@@ -192,6 +213,11 @@ enum WrappedStoryShot {
                     try png.write(to: out.appendingPathComponent(
                         WrappedStoryExport.fileName(slide, data: data, options: options)))
                 }
+                if !data.slides(options).isEmpty {
+                    guard let long = WrappedStoryExport.longImage(data: data, options: options),
+                          let png = AnnualImageTransfer.png(long) else { exit(1) }
+                    try png.write(to: out.appendingPathComponent("Tokei-Wrapped-\(year)-long.png"))
+                }
                 try data.caption(selection: nil, options: options, text: ReceiptStyle.text)
                     .write(to: out.appendingPathComponent("Tokei-Wrapped-\(year)-caption.txt"),
                            atomically: true, encoding: .utf8)
@@ -205,10 +231,10 @@ enum WrappedStoryShot {
                 let chrome: [(String, AnyView)] = [
                     ("viewer", AnyView(page.padding(Theme.outerPad)
                         .frame(width: WrappedStoryView.pageWidth, height: 660, alignment: .top).background(panel))),
-                    ("banner", AnyView(WrappedStoryBanner(year: year, onDismiss: {}) {}
+                    ("banner", AnyView(WrappedStoryBanner(year: year, estimate: options.hideCosts ? nil : data.personalEstimate, onDismiss: {}) {}
                         .padding(Theme.outerPad).frame(width: Theme.panelWidth).background(panel))),
-                    ("banner-wide", AnyView(WrappedStoryBanner(year: year) {}
-                        .padding(Theme.outerPad).frame(width: 420).background(panel))),
+                    ("banner-wide", AnyView(WrappedStoryBanner(year: year, estimate: options.hideCosts ? nil : data.personalEstimate, onDismiss: {}) {}
+                        .padding(Theme.outerPad).frame(width: 640).background(panel))),
                     ("entry", AnyView(WrappedStoryEntry(years: model.years, offscreen: true) { _ in }
                         .padding(Theme.outerPad).frame(width: 420).background(panel))),
                 ]
@@ -231,23 +257,106 @@ enum WrappedStoryShot {
     }
 }
 
-/// The story page of the menu bar panel: one slip at a time, with paging, a thumbnail strip, the
-/// privacy switches and the sharing actions. It replaces the panel's content the way the
-/// settings page does.
+/// Keep the year and the two destinations in one place as the story changes.
+struct AnnualReviewHeader: View {
+    @ObservedObject var model: WrappedStoryModel
+    let posters: Bool
+    var canSwitch = true
+    var offscreen = false
+    let onClose: () -> Void
+    let replay: () -> Void
+    let dismiss: () -> Void
+    let compact: Bool
+    let selectYear: (Int) -> Void
+    let switchSection: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if !compact { circle("xmark", L("关闭"), dismiss) }
+            circle("chevron.left", L("返回"), onClose)
+            yearSelector
+            Text(model.data?.scopeLabel ?? "")
+                .font(.system(size: 11)).foregroundStyle(Theme.tSecondary).lineLimit(1)
+                .minimumScaleFactor(0.8).help(model.data?.scopeLabel ?? "")
+            Spacer(minLength: 0)
+            HStack(spacing: 2) {
+                tab(false, L("年度小票"), "printer")
+                tab(true, L("年度海报"), "photo.stack")
+            }
+            .padding(3)
+            .background(.black.opacity(0.24), in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.7).allowsHitTesting(false))
+            .layoutPriority(1)
+            circle("arrow.counterclockwise", L("重播年度回顾"), replay)
+                .disabled(model.phase != .ready || !canSwitch)
+        }
+        .foregroundStyle(Theme.tPrimary)
+        .frame(height: 30)
+    }
+
+    private func circle(_ image: String, _ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: image).font(.system(size: 11, weight: .bold))
+                .frame(width: 26, height: 26).background(.white.opacity(0.08), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).help(title).accessibilityLabel(title)
+    }
+
+    private func tab(_ isPoster: Bool, _ title: String, _ symbol: String) -> some View {
+        let selected = posters == isPoster
+        return Button {
+            if !selected { switchSection() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .foregroundStyle(selected ? ReceiptStyle.ink : Color.white.opacity(0.76))
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(selected ? ReceiptStyle.paper : .clear, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(!selected && (!canSwitch || model.phase != .ready))
+    }
+
+    @ViewBuilder
+    private var yearSelector: some View {
+        let label = HStack(spacing: 3) {
+            Text(String(model.year)).font(.system(size: 14, weight: .bold)).monospacedDigit()
+            if model.years.count > 1 { Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)) }
+        }.fixedSize()
+        if model.years.count > 1, !offscreen {
+            Menu {
+                ForEach(model.years, id: \.self) { year in
+                    Button(String(year)) { selectYear(year) }
+                }
+            } label: { label }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel(L("选择年份")).help(L("选择年份"))
+        } else {
+            label
+        }
+    }
+}
+
+/// One stage, one keyboard handler and one pair of fixed hit targets for the entire review.
 struct WrappedStoryView: View {
     static let slipScale: CGFloat = 0.85
-    /// The slip is never drawn smaller than this; a shorter panel scrolls instead.
+    /// A smaller desktop scales the entire control surface together.
     static let minimumSlipScale: CGFloat = 0.68
     /// Narrowest panel that fits a slip with a paging button on each side.
     static let pageWidth: CGFloat = 440
     /// A slip of this size takes roughly 1.3 s to come out of a shop's receipt printer. The feed
     /// here runs a little faster than that, at a constant speed like the real thing.
-    static let feedDuration: Double = 1.1
+    static let feedDuration: Double = 0.84
     /// How long each slip stays up before the story moves on by itself.
     static let slideDuration: Double = 7
 
-    private static let spacing: CGFloat = 7
-    private static let barHeight: CGFloat = 24
+    private static let spacing: CGFloat = 8
+    private static let barHeight: CGFloat = 30
     private static let progressHeight: CGFloat = 3
     private static let slotHeight: CGFloat = 6
     private static let thumbnailHeight: CGFloat = 28
@@ -270,7 +379,21 @@ struct WrappedStoryView: View {
     /// True when drawn into an image for checking: controls that only AppKit can draw are
     /// replaced by plain stand-ins.
     var offscreen = false
+    var instantOpen: Bool
     var onClose: () -> Void
+    let replay: () -> Void
+    let dismiss: () -> Void
+    @State private var posterPage: AnnualPage?
+    @State private var selections: [AnnualPage: Int] = [:]
+    @StateObject private var posterImages = AnnualPosterImages()
+    private var availableWidth = Self.pageWidth - 2 * Theme.outerPad
+    private var stageHeight: CGFloat = 550
+    private var controlsWidth: CGFloat { min(availableWidth, 488) }
+    private var artHeight: CGFloat { min(stageHeight, floor((availableWidth - 102) / 0.7)) }
+    private var trackWidth: CGFloat { min(availableWidth, floor(stageHeight * 0.7) + 118) }
+    private var compact: Bool { availableWidth - trackWidth < 322 }
+
+    @State private var printed: Bool
 
     /// What goes into pictures and captions. Both switches start on for every visit.
     @State private var sharing: WrappedSharingState
@@ -288,7 +411,7 @@ struct WrappedStoryView: View {
     @State private var renderedKey: ThumbnailKey?
     private var scale = Self.slipScale
     /// The story plays by itself from the moment it opens, like a social app's stories.
-    @State private var playback = WrappedStoryPlayback()
+    @State private var playback: WrappedStoryPlayback
     /// True while the pointer is held down on the slip, which pauses it for that long.
     @GestureState private var holding = false
     @State private var status: String?
@@ -297,13 +420,19 @@ struct WrappedStoryView: View {
 
     init(model: WrappedStoryModel, initialYear: Int, measuring: Bool = false, visible: Bool = true,
          offscreen: Bool = false, initialOptions: WrappedStoryOptions = WrappedStoryOptions(),
+         instantOpen: Bool = false, replay: @escaping () -> Void = {}, dismiss: @escaping () -> Void = {},
          onClose: @escaping () -> Void) {
         self.model = model
         self.initialYear = initialYear
         self.measuring = measuring
         self.visible = visible
         self.offscreen = offscreen
+        self.instantOpen = instantOpen
         self.onClose = onClose
+        self.replay = replay
+        self.dismiss = dismiss
+        _printed = State(initialValue: offscreen || measuring || instantOpen)
+        _playback = State(initialValue: WrappedStoryPlayback())
         _sharing = State(initialValue: WrappedSharingState(options: initialOptions))
     }
 
@@ -318,53 +447,93 @@ struct WrappedStoryView: View {
 
     /// Keep every control in reach on a laptop: the slip shrinks until the page fits the panel.
     /// Export resolution is independent of this.
-    func fittingPanel(height: CGFloat?) -> Self {
+    func fittingPanel(height: CGFloat?, width: CGFloat = Self.pageWidth) -> Self {
         guard let height else { return self }
         var view = self
         let available = height - 2 * Theme.outerPad - Self.controlsHeight
-        view.scale = min(Self.slipScale, max(Self.minimumSlipScale, available / ReceiptStyle.size.height))
+        view.availableWidth = width - 2 * Theme.outerPad
+        view.stageHeight = available + Self.slotHeight
+        let horizontal = (view.availableWidth - 110) / ReceiptStyle.size.width
+        view.scale = max(Self.minimumSlipScale, min(1.25, horizontal, available / ReceiptStyle.size.height))
         return view
     }
 
+    private var moments: [AnnualMoment] {
+        guard !offscreen, !measuring, model.phase == .ready, let data = model.data else { return [] }
+        return AnnualMoment.available(year: data.year, through: data.today)
+    }
+
     var body: some View {
+        let events = moments
         VStack(spacing: Self.spacing) {
             topBar
             switch model.phase {
             case .loading:
-                placeholder { ProgressView().controlSize(.small); Text(L("正在打印…")) }
+                placeholder { AnnualPrintWait(title: L("正在打印…"), active: visible) }
             case .failed:
                 placeholder {
                     Text(L("年度小票没能打印出来"))
                     Button(L("重试")) { model.load(year: model.year) }
                 }
             case .empty:
-                placeholder { Text(L("%@ 年还没有可打印的用量", String(model.year))) }
+                placeholder { Text(model.data?.cursorOnlyLabel ?? L("%@ 年还没有可打印的用量", String(model.year))) }
             case .ready:
                 if let data = model.data, !data.slides.isEmpty { story(data) }
             }
         }
         .frame(maxWidth: .infinity)
+        .background {
+            if !offscreen {
+                AnnualScenery(scene: scene, visible: visible, quiet: reduceMotion,
+                              rail: trackWidth, compact: compact, hasTimeline: !events.isEmpty)
+                    .padding(-Theme.outerPad)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            if !events.isEmpty, editing == nil, let data = model.data {
+                let count = data.slides(shown).count
+                let page = posterPage.map { count + $0.number - 1 } ?? playback.index
+                AnnualTimeline(moments: events, page: page, receipts: count, rail: trackWidth,
+                               compact: compact, moving: visible && !reduceMotion, pause: stopForAction)
+                    .padding(-Theme.outerPad)
+            }
+        }
+        .foregroundStyle(.white)
         .onAppear {
             guard !measuring, !offscreen else { return }
             // With Reduce Motion on, nothing moves until the user asks for it.
-            if reduceMotion { playback.playing = false }
+            if reduceMotion { printed = true; playback.playing = false }
             selection = WrappedSummaryStore.load(year: initialYear)
-            model.load(year: initialYear)
+            // The parent AnnualReviewSession owns reads for both sections.
+            // A child may appear first, before the projection has been set.
         }
-        .onChange(of: reduceMotion) { if $0 { playback.playing = false } }
+        .onChange(of: reduceMotion) { if $0 { printed = true; playback.playing = false } }
+        .onReceive(model.turns) { direction in
+            guard !measuring, !offscreen, editing == nil, model.phase == .ready,
+                  let slides = model.data?.slides(shown), !slides.isEmpty else { return }
+            let order = AnnualReadingOrder(receipts: slides.count,
+                                           current: min(playback.index, slides.count - 1), page: posterPage)
+            turn(direction, order: order)
+        }
+        .onExitCommand {
+            if editing != nil { editing = nil }
+            else if revealed { sharing.revealed = false }
+            else { onClose() }
+        }
         .onChange(of: visible) { isOpen in
             guard !measuring, !offscreen else { return }
-            if isOpen {
-                model.load(year: model.year)
-            } else {
-                // The popover is retained across visits. Never reopen it into
-                // the unmasked preview, a private draft or stale thumbnails.
+            if !isOpen {
+                // A private look never survives switching away from the album.
+                playback.playing = false
                 resetPrivacy()
             }
         }
         .onChange(of: model.year) { year in
             selection = WrappedSummaryStore.load(year: year)
-            captionDraft = nil
+            resetPrivacy()
+            posterPage = nil
+            selections = [:]
             status = nil
             saved = nil
         }
@@ -373,55 +542,49 @@ struct WrappedStoryView: View {
         }
     }
 
-    // MARK: - Top bar
+    private var scene: AnnualNarrative {
+        guard let data = model.data, model.phase == .ready else { return .empty(year: model.year) }
+        let slides = data.slides(shown)
+        guard !slides.isEmpty else { return .empty(year: model.year) }
+        let current = min(playback.index, slides.count - 1)
+        let order = AnnualReadingOrder(receipts: slides.count, current: current, page: posterPage)
+        return AnnualNarrative(data: data, slide: slides[current], options: shown, order: order,
+                               poster: model.poster, selected: posterPage.flatMap { selections[$0] })
+    }
 
     private var topBar: some View {
-        HStack(spacing: 6) {
-            Button(action: onClose) {
-                HStack(spacing: 3) {
-                    Image(systemName: "chevron.left").font(.system(size: 11, weight: .bold))
-                    Text(L("返回")).font(.system(size: 12.5, weight: .medium))
-                }
-                .foregroundStyle(Theme.tSecondary)
-                .frame(minHeight: Self.barHeight)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            yearSelector
-            Text(model.data?.includesCursor == true ? L("本机") + " + Cursor" : L("本机"))
-                .font(.system(size: 11)).foregroundStyle(Theme.tTertiary).lineLimit(1).minimumScaleFactor(0.8)
-            Spacer(minLength: 4)
-            if model.phase == .ready {
-                iconButton("slider.horizontal.3", L("自定义总结")) { open(.summary) }
-                iconButton("forward.end.fill", L("跳到总结")) { jumpToSummary() }
-                let play = iconButton(playback.playing ? "pause.fill" : (playback.finished ? "arrow.counterclockwise" : "play.fill"),
-                                      playback.playing ? L("暂停") : L("播放"), action: togglePlaying)
-                // While text is being edited, the space bar belongs to the text.
-                if editing == nil { play.keyboardShortcut(.space, modifiers: []) } else { play.disabled(true) }
-            }
+        AnnualReviewHeader(model: model, posters: posterPage != nil, canSwitch: editing == nil && !revealed,
+                           offscreen: offscreen, onClose: onClose, replay: replay, dismiss: dismiss,
+                           compact: availableWidth < 460, selectYear: choose) {
+            changeSection(posterPage == nil ? .tide : nil)
         }
+        .frame(width: min(availableWidth - 12, 514))
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .annualGlass(corner: 22)
         .frame(height: Self.barHeight)
     }
 
-    /// The year on show, as a menu when there is more than one to choose from.
-    @ViewBuilder
-    private var yearSelector: some View {
-        let label = HStack(spacing: 3) {
-            Text(String(model.year)).font(.system(size: 13, weight: .bold)).monospacedDigit()
-            if model.years.count > 1 { Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)) }
+    private func changeSection(_ page: AnnualPage?) {
+        guard !revealed, editing == nil else { return }
+        stopForAction()
+        if playback.finished, let count = model.data?.slides(shown).count {
+            playback.jump(to: count - 1, count: count)
         }
-        .foregroundStyle(Theme.tPrimary)
-        if model.years.count > 1, !offscreen {
-            Menu {
-                ForEach(model.years, id: \.self) { year in
-                    Button(String(year)) { choose(year) }
-                }
-            } label: { label }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .accessibilityLabel(L("选择年份"))
-            .help(L("选择年份"))
-        } else {
-            label
+        if page == nil, posterPage != nil { printed = true }
+        withAnimation(reduceMotion ? nil : .timingCurve(0.2, 0.78, 0.22, 1, duration: 0.31)) {
+            posterPage = page
+        }
+    }
+
+    private func turn(_ offset: Int, order: AnnualReadingOrder) {
+        guard editing == nil, let destination = order.turn(offset) else { return }
+        stopForAction()
+        switch destination {
+        case .poster(let page):
+            changeSection(page)
+        case .receipt(let target):
+            if posterPage != nil { changeSection(nil) }
+            playback.jump(to: target, count: order.receipts)
         }
     }
 
@@ -441,7 +604,8 @@ struct WrappedStoryView: View {
         VStack(spacing: 10, content: content)
             .font(.system(size: 13)).foregroundStyle(Theme.tSecondary)
             .frame(maxWidth: .infinity)
-            .frame(height: slipArea.height + Self.controlsHeight - Self.barHeight - Self.spacing)
+            .padding(20).annualGlass(corner: 22)
+        .frame(height: stageHeight - Self.slotHeight + Self.controlsHeight - Self.barHeight - Self.spacing)
     }
 
     // MARK: - Story
@@ -452,14 +616,19 @@ struct WrappedStoryView: View {
         let current = min(playback.index, slides.count - 1)
         let slide = slides[current]
 
-        WrappedStoryProgress(count: slides.count, current: current,
-                             running: playback.playing && visible && !holding && !measuring && editing == nil,
+        let order = AnnualReadingOrder(receipts: slides.count, current: current, page: posterPage)
+        WrappedStoryProgress(count: order.count, current: order.index,
+                             running: posterPage == nil && playback.playing && visible && !holding && !measuring && editing == nil && !revealed,
                              duration: Self.slideDuration,
                              // The timer starts once the slip has finished printing.
-                             delay: reduceMotion ? 0.15 : Self.feedDuration,
-                             restart: slide) {
+                             delay: reduceMotion || (instantOpen && current == 0) ? 0.15 : Self.feedDuration,
+                             restart: slide, poster: posterPage) {
+            guard posterPage == nil, visible, playback.playing, !holding, editing == nil, !revealed else { return }
             playback.advance(count: slides.count)
+            if playback.finished { changeSection(.tide) }
         }
+        .frame(width: controlsWidth)
+        .background(Capsule().fill(AlbumInk.night.opacity(0.52)))
 
         if let editing {
             Group {
@@ -468,54 +637,125 @@ struct WrappedStoryView: View {
                 case .summary: summaryEditor(data)
                 }
             }
-            .frame(height: slipArea.height + Self.slotHeight + Self.thumbnailHeight + Self.switchHeight
-                   + Self.actionHeight + 3 * Self.spacing, alignment: .top)
+            .frame(width: controlsWidth - 22, height: stageHeight + Self.thumbnailHeight + Self.switchHeight
+                   + Self.actionHeight + Self.statusHeight + 4 * Self.spacing, alignment: .top)
+            .padding(12).annualGlass(corner: 18)
         } else {
-            HStack(spacing: 8) {
-                navButton("chevron.left", L("上一张"), disabled: current == 0) { move(-1, count: slides.count) }
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                VStack(spacing: 0) {
-                    // One slip view stays on screen: its header holds still while the roll of paper
-                    // below it feeds, the way paper leaves a receipt printer. It is drawn from the
-                    // same options as the export, so this is the picture that goes out.
-                    WrappedReceiptSlideView(slide: slide, data: data, number: current + 1, count: slides.count,
-                                            options: shown, selection: selection, desk: .clear, roll: slides,
-                                            // With Reduce Motion on the slip changes in place.
-                                            feed: reduceMotion ? nil : .linear(duration: Self.feedDuration))
-                        .scaleEffect(scale, anchor: .top)
-                        .frame(width: slipArea.width, height: ReceiptStyle.size(options.format).height * scale,
-                               alignment: .top)
-                        // Press and hold the slip to keep it up a little longer.
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0)
-                            .updating($holding) { _, state, _ in state = true })
-                    // The printer's slot, at the bottom: the paper comes up out of it.
-                    Capsule().fill(Color.black.opacity(0.8))
-                        .frame(width: slipArea.width + 14, height: 12)
-                        .overlay(Capsule().stroke(Color.white.opacity(0.1), lineWidth: 1))
-                        .padding(.top, -6)
-                        .zIndex(1)
+            ZStack(alignment: .top) {
+                if let posterPage, let poster = model.poster {
+                    AnnualPosterDeck(poster: poster, page: posterPage, height: artHeight, stageHeight: stageHeight,
+                                     controlsWidth: controlsWidth, visible: visible, images: posterImages,
+                                     selections: $selections, selectPage: { changeSection($0) })
+                        .id(poster.id)
+                        .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 12)))
+                } else {
+                    receipt(data, slide: slide, slides: slides, current: current)
+                        .transition(reduceMotion || revealed ? .identity : .opacity.combined(with: .offset(y: -9)))
                 }
-                navButton("chevron.right", L("下一张"), disabled: current == slides.count - 1) { move(1, count: slides.count) }
-                    .keyboardShortcut(.rightArrow, modifiers: [])
-            }
-            .frame(height: slipArea.height + Self.slotHeight)
-
-            thumbnailStrip(data, slides: slides, current: current)
-            switches(data)
-            actions(data, slide: slide, count: data.slides(options).count)
-        }
-
-        HStack(spacing: 8) {
-            Text(revealed ? L("私下查看中，导出的图片仍按隐藏设置") : (status ?? L("方向键翻页 · 空格键暂停")))
-                .lineLimit(1).minimumScaleFactor(0.75)
-            if let saved, !revealed {
-                Button(L("在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
-                    .buttonStyle(.plain).foregroundStyle(Theme.claude)
+                // These buttons live outside the changing page. A second click
+                // at the same coordinates can never hit the slider or Share.
+                HStack(spacing: 0) {
+                    navButton("chevron.left", L("上一张"), disabled: !order.canGoBack) { turn(-1, order: order) }
+                    Spacer(minLength: 0)
+                    navButton("chevron.right", L("下一张"),
+                              disabled: !order.canGoForward || (revealed && current == slides.count - 1)) {
+                        turn(1, order: order)
+                    }
+                }
+                .frame(width: trackWidth, height: stageHeight)
             }
         }
-        .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.62))
-        .frame(maxWidth: .infinity, minHeight: Self.statusHeight)
+    }
+
+    private func receipt(_ data: WrappedStoryData, slide: WrappedStorySlide,
+                         slides: [WrappedStorySlide], current: Int) -> some View {
+        VStack(spacing: Self.spacing) {
+            let paperHeight = ReceiptStyle.size(options.format).height * scale
+            VStack(spacing: 0) {
+                // One slip view stays on screen: its header holds still while the roll of paper
+                // below it feeds, the way paper leaves a receipt printer. The private
+                // estimate stays in this roll and never enters an export renderer.
+                WrappedReceiptSlideView(slide: slide, data: data, number: current + 1, count: slides.count,
+                                        options: shown, selection: selection, desk: .clear, roll: slides,
+                                        // With Reduce Motion on the slip changes in place.
+                                        feed: reduceMotion ? nil : .linear(duration: Self.feedDuration),
+                                        localEstimate: !offscreen && !measuring && sharing.showsPrivatePrice
+                                            ? data.personalEstimate : nil)
+                    .scaleEffect(scale, anchor: .top)
+                    .frame(width: slipArea.width, height: paperHeight, alignment: .top)
+                    .offset(y: printed || reduceMotion ? 0 : paperHeight)
+                    .clipped()
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+                    .task {
+                        guard !printed, !reduceMotion else { return }
+                        // Commit the clipped first frame before advancing the paper.
+                        do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+                        withAnimation(.timingCurve(0.30, 0.06, 0.16, 1, duration: Self.feedDuration)) {
+                            printed = true
+                        }
+                    }
+                    // Press and hold the slip to keep it up a little longer.
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .updating($holding) { _, state, _ in state = true })
+                // The printer's slot, at the bottom: the paper comes up out of it.
+                Capsule()
+                    .fill(LinearGradient(colors: [.black, Color(white: 0.10)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: slipArea.width + 14, height: 12)
+                    .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.75))
+                    .overlay(Capsule().fill(Color(red: 1, green: 0.74, blue: 0.51))
+                        .frame(width: 24, height: 2).shadow(color: .orange, radius: 4))
+                    .padding(.top, -6)
+                    .zIndex(1)
+            }
+            .frame(height: stageHeight)
+            .overlay {
+                if !offscreen && !revealed {
+                    PaperGlint(active: visible && !reduceMotion && printed, reverse: false)
+                        .id(slide)
+                        .frame(width: slipArea.width, height: paperHeight)
+                        .offset(y: -Self.slotHeight / 2).allowsHitTesting(false)
+                }
+            }
+            .task(id: slide) {
+                guard slide == .summary, let poster = model.poster, visible, !offscreen else { return }
+                _ = await posterImages.render(poster, .tide, selections[.tide] ?? poster.best(.tide))
+            }
+
+            VStack(spacing: Self.spacing) {
+                HStack(spacing: 8) {
+                    let play = iconButton(playback.playing ? "pause.fill" : "play.fill",
+                                          playback.playing ? L("暂停") : L("播放"), action: togglePlaying)
+                    play.keyboardShortcut(.space, modifiers: []).disabled(revealed)
+                    thumbnailStrip(data, slides: slides, current: current)
+                    iconButton("forward.end.fill", L("跳到总结")) { jumpToSummary() }
+                }.frame(height: Self.thumbnailHeight)
+                switches(data)
+                actions(data, slide: slide, count: data.slides(options).count)
+
+                HStack(spacing: 8) {
+                    if !revealed && editing == nil && status == nil && current == slides.count - 1 {
+                        Button { changeSection(.tide) } label: {
+                            HStack(spacing: 5) {
+                                Text(L("揭晓三张海报"))
+                                Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold))
+                            }.foregroundStyle(Color(red: 1, green: 0.83, blue: 0.65))
+                        }.buttonStyle(.plain)
+                    } else {
+                        Text(revealed ? L("私下查看中，导出的图片仍按隐藏设置") : (status ?? L("方向键翻页 · 空格键暂停")))
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    if let saved, !revealed {
+                        Button(L("在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                            .buttonStyle(.plain).foregroundStyle(Theme.claude)
+                    }
+                }
+                .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.62))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity).frame(height: Self.statusHeight)
+            }
+            .annualTools(width: controlsWidth)
+        }
     }
 
     // MARK: - Thumbnails
@@ -568,8 +808,8 @@ struct WrappedStoryView: View {
             }
         }
         .frame(height: height)
-        .task(id: visible ? key : nil) {
-            guard visible, !measuring, !offscreen, key != renderedKey else { return }
+        .task(id: key) {
+            guard !measuring, !offscreen, key != renderedKey else { return }
             await renderThumbnails(data, key: key)
         }
     }
@@ -595,10 +835,11 @@ struct WrappedStoryView: View {
     private func switches(_ data: WrappedStoryData) -> some View {
         HStack(spacing: 10) {
             check(L("隐藏项目名"), key: \.hideProjects)
-            check(L("隐藏费用"), key: \.hideCosts)
+            check(L("分享时隐藏费用"), key: \.hideCosts)
             Button {
                 stopForAction()
                 sharing.revealed.toggle()
+                sharing.showLocalEstimate = false
             } label: {
                 Image(systemName: revealed ? "eye.fill" : "eye").font(.system(size: 12, weight: .medium))
                     .foregroundStyle(revealed ? Theme.claude : Color.white.opacity(0.62))
@@ -666,24 +907,30 @@ struct WrappedStoryView: View {
                 status = nil
             }
         } else {
-            HStack(spacing: 6) {
-                // Saving or copying stops the story, so the slip does not change under the pointer.
-                actionButton(L("保存图片"), primary: true) {
+            AnnualShareActions(offscreen: offscreen, pause: stopForAction, report: { status = $0 }, copyPage: {
+                WrappedStoryExport.copy(slide, data: data, options: options, selection: selection)
+            }) {
+                Button(L("保存图片")) {
                     stopForAction()
                     report(WrappedStoryExport.save(slide, data: data, options: options, selection: selection))
                 }
-                actionButton(L("复制")) {
-                    stopForAction()
-                    status = WrappedStoryExport.copy(slide, data: data, options: options, selection: selection)
-                        ? L("已复制") : L("图片没能复制")
-                }
-                .keyboardShortcut("c", modifiers: .command)
-                actionButton(L("保存全部 %@ 张", count)) {
+                Button(L("保存全部 %@ 张", count)) {
                     stopForAction()
                     report(WrappedStoryExport.saveAll(data: data, options: options, selection: selection))
                 }
-                actionButton(L("文案")) { open(.caption) }
+                Divider()
+                Button(L("自定义总结")) { open(.summary) }
+                Button(L("文案")) { open(.caption) }
+            } render: { [options, selection] wholeYear in
+                if wholeYear {
+                    return WrappedStoryExport.longImage(data: data, options: options, selection: selection)
+                }
+                return WrappedStoryExport.image(slide, data: data, options: options, selection: selection)?
+                    .cgImage(forProposedRect: nil, context: nil, hints: nil)
             }
+            .id(options)
+            .id(model.year)
+            .frame(height: Self.actionHeight)
         }
     }
 
@@ -826,17 +1073,6 @@ struct WrappedStoryView: View {
         playback.jump(to: count - 1, count: count)
     }
 
-    /// Going forward the roll feeds upward: the printed slip leaves under the header and the
-    /// next one rises from the slot. Going back it rewinds. Paging again before the feed has
-    /// finished simply sends the roll on to the new slip from wherever it is.
-    private func move(_ step: Int, count: Int) {
-        status = nil
-        saved = nil
-        // No animation here: only the roll animates, by its own rule. Animating this change
-        // would also slide every progress segment it touches, several at once when paging fast.
-        playback.move(step, count: count)
-    }
-
     /// Play and pause. Playing again from the end of the last slip starts the story over.
     private func togglePlaying() {
         status = nil
@@ -852,18 +1088,16 @@ struct WrappedStoryView: View {
     private func navButton(_ symbol: String, _ name: String, disabled: Bool,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
-                .frame(width: 40, height: 40)
-                .background(Circle().fill(Color.white.opacity(0.07)))
-                .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 1))
+            Image(systemName: symbol).font(.system(size: 17, weight: .medium))
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(AlbumInk.night.opacity(0.74)))
+                .shadow(color: .black.opacity(0.27), radius: 8, y: 3)
+                .overlay(Circle().stroke(.white.opacity(0.23), lineWidth: 0.85))
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.white)
-        .opacity(disabled ? 0.3 : 1)
-        .disabled(disabled)
-        .accessibilityLabel(name)
-        .help(name)
+        .buttonStyle(.plain).foregroundStyle(AlbumInk.ivory)
+        .opacity(disabled ? 0.53 : 1).disabled(disabled)
+        .accessibilityLabel(name).help(name)
     }
 
     private func actionButton(_ title: String, primary: Bool = false, action: @escaping () -> Void) -> some View {
@@ -883,24 +1117,33 @@ struct WrappedStoryView: View {
     }
 }
 
-/// The year-round way into the story from the stats page: pick a year and print it.
+/// The year-round entry to the posters and receipts from the stats page.
 struct WrappedStoryEntry: View {
     /// Years with usage, newest first.
     let years: [Int]
     var offscreen = false
     var action: (Int) -> Void
     @State private var picked: Int?
+    @State private var hovering = false
 
     private var year: Int { WrappedStory.selectedYear(picked, years: years) }
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "scroll").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.claude)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(L("年度小票")).font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.tPrimary)
-                Text(L("把一年的用量打成一叠可以分享的小票")).font(.system(size: 11)).foregroundStyle(Theme.tTertiary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Button { action(year) } label: {
+                HStack(spacing: 10) {
+                    StoryCoverStack(hovering: hovering).frame(width: 42, height: 40)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L("年度回顾")).font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.tPrimary)
+                        Text(L("翻完年度小票，收藏三张海报")).font(.system(size: 11)).foregroundStyle(Theme.tSecondary)
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .accessibilityLabel(L("我的 %@ 年度回顾", String(year)))
             Spacer(minLength: 4)
             let label = HStack(spacing: 3) {
                 Text(String(year)).font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
@@ -917,15 +1160,16 @@ struct WrappedStoryEntry: View {
                 label
             }
             Button { action(year) } label: {
-                Text(L("打印")).font(.system(size: 12, weight: .bold)).foregroundStyle(ReceiptStyle.ink)
-                    .padding(.horizontal, 12).frame(minHeight: 28)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(ReceiptStyle.paper))
+                Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+                    .frame(width: 28, height: 28).background(Color.white.opacity(0.08), in: Circle())
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(L("查看"))
+            .help(L("查看"))
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.05)))
+        .background { invitationSurface(hovering: hovering) }
     }
 }
 
@@ -942,6 +1186,7 @@ private struct WrappedStoryProgress: View {
     let delay: Double
     /// Changes whenever the timer should start over.
     let restart: WrappedStorySlide
+    let poster: AnnualPage?
     var onFinish: () -> Void
 
     /// Seconds into the current slip. Negative while the slip is still printing.
@@ -950,6 +1195,7 @@ private struct WrappedStoryProgress: View {
 
     private struct Playback: Equatable {
         let slide: WrappedStorySlide
+        let poster: AnnualPage?
         let running: Bool
     }
 
@@ -958,7 +1204,7 @@ private struct WrappedStoryProgress: View {
             ForEach(0..<count, id: \.self) { i in
                 GeometryReader { proxy in
                     Capsule().fill(Color.white.opacity(0.22))
-                    Capsule().fill(Color.white.opacity(0.95))
+                    Capsule().fill(AlbumInk.gold)
                         .frame(width: proxy.size.width * fill(i))
                 }
                 .frame(height: 3)
@@ -969,9 +1215,14 @@ private struct WrappedStoryProgress: View {
         .transaction { $0.animation = nil }
         // SwiftUI cancels the task on navigation, pause and close, so a hidden
         // menu bar panel doesn't leave a 20 Hz timer on the main run loop.
-        .task(id: Playback(slide: restart, running: running)) {
+        .task(id: Playback(slide: restart, poster: poster, running: running)) {
+            if poster != nil {
+                elapsed = 0
+                timedSlide = nil
+                return
+            }
             if timedSlide != restart {
-                elapsed = timedSlide == nil ? 0 : -delay
+                elapsed = -delay
                 timedSlide = restart
             }
             guard running else { return }
@@ -986,86 +1237,181 @@ private struct WrappedStoryProgress: View {
     }
 
     private func fill(_ segment: Int) -> CGFloat {
-        if segment < current { return 1 }
+        if segment < current || (segment == current && poster != nil) { return 1 }
         if segment > current { return 0 }
-        return CGFloat(min(1, max(0, elapsed / duration)))
+        return CGFloat(min(1, max(running ? 0 : 0.16, elapsed / duration)))
     }
 }
 
-/// The paper strip that opens the story. On the main page it can be dismissed for the season;
-/// the copy in the stats section has no close button, so the story always stays reachable.
-struct WrappedStoryBanner: View {
-    /// Remembers the year whose banner was dismissed from the main page.
-    static let dismissedYearKey = "wrappedStoryBannerDismissedYear"
+private func invitationSurface(hovering: Bool) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+    return ZStack {
+        shape.fill(LinearGradient(colors: [Color(red: 0.06, green: 0.16, blue: 0.295),
+                                            Color(red: 0.08, green: 0.115, blue: 0.19),
+                                            Color(red: 0.20, green: 0.15, blue: 0.15)],
+                                  startPoint: .leading, endPoint: .trailing))
+        shape.fill(Color.white.opacity(hovering ? 0.045 : 0))
+        shape.strokeBorder(Color(red: 1, green: 0.78, blue: 0.52).opacity(hovering ? 0.50 : 0.23))
+    }
+}
 
-    let year: Int
-    var onDismiss: (() -> Void)? = nil
-    var action: () -> Void
+/// A miniature invitation. The high-resolution plate is loaded only after opening.
+private struct StoryCoverStack: View {
+    let hovering: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                // One text, so both halves shrink together on the narrow main page.
-                Text(ReceiptStyle.brand + " · " + L("年度小票").uppercased())
-                    .font(ReceiptStyle.mono(9.5)).lineLimit(1).minimumScaleFactor(0.7)
-                Text(L("你的 %@ 年度小票已出", String(year)).uppercased())
-                    .font(ReceiptStyle.mono(13.5, .heavy)).lineLimit(L10n.isChinese ? 1 : 2).minimumScaleFactor(0.75)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(L("打出来看看，有些数字还挺好看。"))
-                    .font(ReceiptStyle.pen(18)).foregroundColor(ReceiptStyle.pen)
-                    .lineLimit(2).minimumScaleFactor(0.75)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .rotationEffect(.degrees(-1.5), anchor: .leading)
-            }
-            Spacer(minLength: 0)
-            Button(action: action) {
-                Text(L("打印").uppercased()).font(ReceiptStyle.mono(12.5, .heavy))
-                    .foregroundColor(ReceiptStyle.paper)
-                    .padding(.horizontal, 12).frame(minHeight: 36)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(ReceiptStyle.ink))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-        }
-        .foregroundColor(ReceiptStyle.ink)
-        .padding(.leading, 14).padding(.trailing, onDismiss == nil ? 14 : 26)
-        .padding(.top, 12).padding(.bottom, 18)
-        .background(ReceiptStyle.paper)
-        .overlay(alignment: .topTrailing) {
-            if let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
-                        .foregroundColor(ReceiptStyle.ink.opacity(0.7))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+        Canvas { context, size in
+            let scale = min(size.width / 64, size.height / 60)
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.scaleBy(x: scale, y: scale)
+            let shape = Path(roundedRect: CGRect(x: -17, y: -23, width: 34, height: 46), cornerRadius: 4)
+            let cream = Color(red: 1, green: 0.92, blue: 0.76)
+            let sunset = Color(red: 1, green: 0.36, blue: 0.15)
+            let sky = Color(red: 0.028, green: 0.080, blue: 0.19)
+            for (offset, angle, color) in [(9.0, 14.0, sunset), (1.0, 2.0, cream), (-8.0, -10.0, sky)] {
+                var card = context
+                card.translateBy(x: offset, y: 0)
+                card.rotate(by: .degrees(angle))
+                card.fill(shape, with: .color(color))
+                card.stroke(shape, with: .color(.white.opacity(0.35)), lineWidth: 0.8)
+                guard offset < 0 else { continue }
+                card.clip(to: shape)
+                card.fill(Path(ellipseIn: CGRect(x: -5, y: -12, width: 13, height: 13)), with: .color(sunset))
+                for (x, y) in [(-10.0, -14.0), (7, -18), (12, -4)] {
+                    card.fill(Path(ellipseIn: CGRect(x: x, y: y, width: 1.6, height: 1.6)), with: .color(cream))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("关闭"))
-                .help(L("关闭"))
+                var wave = Path()
+                wave.move(to: CGPoint(x: -18, y: 0))
+                wave.addCurve(to: CGPoint(x: 8, y: 1), control1: CGPoint(x: -6, y: 0),
+                              control2: CGPoint(x: 0, y: -16))
+                wave.addCurve(to: CGPoint(x: 18, y: 5), control1: CGPoint(x: -3, y: -5),
+                              control2: CGPoint(x: 0, y: 15))
+                wave.addLine(to: CGPoint(x: 18, y: 24))
+                wave.addLine(to: CGPoint(x: -18, y: 24))
+                wave.closeSubpath()
+                for (shift, tint) in [(0.0, Theme.codex), (3.0, Color(red: 0.04, green: 0.24, blue: 0.61))] {
+                    card.translateBy(x: 0, y: shift)
+                    card.fill(wave, with: .color(tint))
+                }
+                var foam = Path()
+                foam.move(to: CGPoint(x: -18, y: 11))
+                foam.addCurve(to: CGPoint(x: 18, y: 12), control1: CGPoint(x: -6, y: 2),
+                              control2: CGPoint(x: 0, y: 18))
+                card.stroke(foam, with: .color(cream.opacity(0.9)), lineWidth: 1.5)
             }
         }
-        .clipShape(BannerEdge())
-        .environment(\.colorScheme, .light)
+        .rotationEffect(.degrees(hovering && !reduceMotion ? -6 : 0))
+        .offset(y: hovering && !reduceMotion ? -2 : 0)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: hovering)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Short decodes should go straight to the picture. Show the little jacket
+/// only if loading takes long enough to be noticeable.
+struct AnnualPrintWait: View {
+    let title: String
+    let active: Bool
+    @State private var waiting = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 14) {
+            StoryCoverStack(hovering: waiting && active).frame(width: 70, height: 70)
+            Text(title).font(.system(size: 13, weight: .medium))
+                .foregroundStyle(ReceiptStyle.paper)
+        }
+        .opacity(waiting ? 1 : 0)
+        .accessibilityLabel(L("加载中…"))
+        .task {
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { waiting = true }
+        }
+    }
+}
+
+/// One opening target and a separate dismiss target, including on a 322 pt panel.
+struct WrappedStoryBanner: View {
+    let year: Int
+    var estimate: AnnualEstimate? = nil
+    let onDismiss: () -> Void
+    let action: () -> Void
+    @State private var hovering = false
+    @State private var closing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func invitationText(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(title).font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Theme.tPrimary).lineLimit(1).minimumScaleFactor(0.78)
+                if let estimate {
+                    Text(estimate.label).font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Theme.tSecondary).lineLimit(1).minimumScaleFactor(0.8)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.white.opacity(0.085), in: Capsule())
+                }
+            }
+            if let estimate {
+                Text(verbatim: estimate.amount)
+                    .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(AlbumInk.gold)
+                    .lineLimit(1).minimumScaleFactor(0.72).allowsTightening(true)
+                if let comparison = estimate.comparison {
+                    Text(comparison).font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.tSecondary).lineLimit(1).minimumScaleFactor(0.75).allowsTightening(true)
+                }
+            } else {
+                Text(L("翻完年度小票，收藏三张海报")).font(.system(size: 11))
+                    .foregroundStyle(Theme.tSecondary).lineLimit(2).minimumScaleFactor(0.9)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Straight on top, torn along the bottom.
-    private struct BannerEdge: Shape {
-        func path(in rect: CGRect) -> Path {
-            let tooth: CGFloat = 12, depth: CGFloat = 6
-            let count = max(1, Int((rect.width / tooth).rounded()))
-            let width = rect.width / CGFloat(count)
-            var path = Path()
-            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - depth))
-            for i in (0..<count).reversed() {
-                let x = rect.minX + CGFloat(i) * width
-                path.addLine(to: CGPoint(x: x + width / 2, y: rect.maxY))
-                path.addLine(to: CGPoint(x: x, y: rect.maxY - depth))
+    var body: some View {
+        let title = L("我的 %@ 年度回顾", String(year))
+        HStack(spacing: 0) {
+            Button(action: action) {
+                HStack(spacing: 10) {
+                    StoryCoverStack(hovering: hovering).frame(width: estimate == nil ? 55 : 45, height: 54)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            invitationText(title).frame(minWidth: estimate == nil ? 115 : 215)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Color(red: 1, green: 0.73, blue: 0.52))
+                                .frame(width: 26, height: 26)
+                                .background(Theme.claude.opacity(hovering ? 0.25 : 0.13), in: Circle())
+                        }
+                        invitationText(title)
+                    }
+                }
+                .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 9)
+                .contentShape(Rectangle())
             }
-            path.closeSubpath()
-            return path
+            .buttonStyle(.plain)
+            .help(estimate == nil ? L("翻完年度小票，收藏三张海报") : L("成本按 API 价估算,非订阅实付"))
+            .accessibilityLabel(([title] + (estimate?.lines ?? [])).joined(separator: " · "))
+            .accessibilityHint(L("翻完年度小票，收藏三张海报"))
+            .onHover { hovering = $0 }
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(closing ? Theme.tPrimary : Theme.tTertiary)
+                    .frame(width: 26, height: 26)
+                    .background(Color.white.opacity(closing ? 0.11 : 0), in: Circle())
+                    .padding(3).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L("本年度不再提醒，仍可在数据面板查看"))
+            .accessibilityLabel(L("本年度不再提醒，仍可在数据面板查看"))
+            .onHover { closing = $0 }
+            .padding(.trailing, 5)
         }
+        .background { invitationSurface(hovering: hovering) }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
     }
 }

@@ -289,6 +289,7 @@ class GrokUsageTests(unittest.TestCase):
             self.assertEqual(tuple(live[key] for key in ("in", "out", "cr", "cw", "reason")),
                              (250, 120, 700, 50, 80))
             self.assertEqual((live["usage_calls"], live["turns"]), (4, 1))
+            self.assertEqual(USAGE._format_token_models(live["models"])[0]["requests"], 4)
             self.assertNotIn("perf", live)
             self.assertAlmostEqual(live["cost"], 0.24)
             day = result["days"][now.date().isoformat()]
@@ -305,6 +306,7 @@ class GrokUsageTests(unittest.TestCase):
             retained = USAGE.scan_grok(USAGE.range_bounds(), {})["ranges"]["today"]
             self.assertEqual(retained["cw"], 50)
             self.assertEqual(retained["usage_calls"], 4)
+            self.assertEqual(USAGE._format_token_models(retained["models"])[0]["requests"], 4)
 
     def test_saved_turn_speed_pairs_generation_phases_without_tool_or_wait_time(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -359,6 +361,10 @@ class GrokUsageTests(unittest.TestCase):
             log.unlink()
             retained = USAGE.scan_grok(USAGE.range_bounds(), cache)["ranges"]["all"]
             self.assertEqual(USAGE._perf_summary(retained["perf"]), perf)
+            # A cold cache has no phase log left. The ledger may restore
+            # timing only for the identical call count and token breakdown.
+            rebuilt = USAGE.scan_grok(USAGE.range_bounds(), {})["ranges"]["all"]
+            self.assertEqual(USAGE._perf_summary(rebuilt["perf"]), perf)
 
             # The same timeline is unusable if one request is not accounted for.
             wrong_counts = dict(counts, modelCalls=3)
@@ -367,6 +373,16 @@ class GrokUsageTests(unittest.TestCase):
             result = USAGE.scan_grok(USAGE.range_bounds(), cache)["ranges"]["all"]
             self.assertEqual(result["usage_calls"], 3)
             self.assertNotIn("perf", result)
+
+    def test_saved_timing_rejects_different_model_breakdown_and_partial_history(self):
+        old = {"calls": 3, "models": {"m": {"in": 40, "out": 60}}, "perf": {"m": {"n": 3}}}
+        fresh = {"calls": 3, "models": {"m": {"in": 40, "out": 60, "requests": 3}}}
+        self.assertTrue(USAGE._grok_can_keep_timing(old, fresh))
+        self.assertFalse(USAGE._grok_can_keep_timing(old, dict(fresh, calls=2)))
+        self.assertFalse(USAGE._grok_can_keep_timing(old, dict(fresh, models={"n": fresh["models"]["m"]})))
+        self.assertFalse(USAGE._grok_can_keep_timing(old, dict(fresh, perf={"m": {"n": 1}})))
+        fresh["models"]["m"].update({"in": 50, "out": 50})
+        self.assertFalse(USAGE._grok_can_keep_timing(old, fresh))
 
     def test_grok_phase_duration_must_agree_with_adjacent_events(self):
         self.assertIsNone(USAGE._grok_complete_timing([

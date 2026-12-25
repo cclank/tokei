@@ -29,6 +29,7 @@ class PanelTypographyTests(unittest.TestCase):
                     "-parse-as-library",
                     "-module-cache-path", str(Path(tmp) / "module-cache"),
                     str(ROOT / "Tokei/Sources/Tokei/PanelTypography.swift"),
+                    str(ROOT / "Tokei/Sources/Tokei/BrandHoliday.swift"),
                     str(ROOT / "Tokei/Sources/Tokei/L10n.swift"),
                     str(ROOT / "tests/swift/PanelTypographyCheck.swift"),
                     "-o", str(binary),

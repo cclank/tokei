@@ -21,6 +21,11 @@ const initial = graph(roots);
 for (const key of ["src/pages/Settings.tsx", "src/pages/Dashboard.tsx", "src/pages/dashboard/year/YearWrapped.tsx", "src/pages/Projects.tsx", "src/pages/QuotaHistory.tsx", "src/lib/share.tsx"]) {
   if (initial.has(key)) throw new Error(`Startup eagerly loads ${key}`);
 }
+for (const key of initial) {
+  if (manifest[key].assets?.some(file => file.includes("/moments-"))) {
+    throw new Error("The annual timeline must load only in the reader");
+  }
+}
 const dictionary = (lang) => {
   const key = Object.keys(manifest).find((key) => key.includes(`/${lang}.lproj/`));
   if (!key) throw new Error(`Missing ${lang} language asset`);

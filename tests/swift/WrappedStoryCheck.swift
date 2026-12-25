@@ -41,13 +41,13 @@ func L(_ key: String, _ args: Any...) -> String {
 
     /// A story from the base year with some fields replaced. `top` adds payload-level keys.
     static func story(_ changes: [String: Any] = [:], models: [[String: Any]]? = nil, top: [String: Any] = [:],
-                      year: Int = 2026, closed: Bool = false) -> WrappedStoryData {
+                      year: Int = 2026, closed: Bool = false, scope: WrappedStoryScope = .init()) -> WrappedStoryData {
         var payload: [String: Any] = ["models": models ?? Self.models,
                                       "wrapped": wrapped.merging(changes) { _, new in new }]
         payload.merge(top) { _, new in new }
         let decoded = try! JSONDecoder().decode(WrappedStoryPayload.self,
                                                 from: JSONSerialization.data(withJSONObject: payload))
-        return WrappedStoryData(payload: decoded, year: year, isClosed: closed, othersName: "其他")
+        return WrappedStoryData(payload: decoded, year: year, isClosed: closed, othersName: "其他", scope: scope)
     }
 
     static func days(_ tokens: [Int], from start: String = "2026-03-01") -> [[String: Any]] {
@@ -75,12 +75,49 @@ func L(_ key: String, _ args: Any...) -> String {
         let hidden = WrappedStoryOptions()
         let open = WrappedStoryOptions(hideProjects: false, hideCosts: false)
 
+        // Missing dated, project or model detail must not reduce the shared annual counters.
+        let merged = story(models: Array(models.prefix(3)),
+                           top: ["daily": days([600, 391]), "tool_tokens": ["claude": 600, "codex": 400]],
+                           scope: .init(devices: 3, split: (200, 70, 720, 10), partialProjects: true,
+                                        cursorAccount: 250, partialDays: true))
+        precondition(merged.scopeLabel == "3 台设备")
+        precondition(merged.wrapped.total_tokens == 1000 && merged.splitTokens == 1000 && merged.toolTokens == 1000)
+        precondition(merged.outputTokens == 70 && merged.modelTokens == 800 && !merged.hasProjectTotal)
+        precondition(merged.weeks.reduce(0, +) == 991 && merged.months.reduce(0, +) == 991)
+        for options in [open, hidden] {
+            let cover = merged.page(for: .cover, options: options)
+            precondition(cover.caveats.contains("逐日明细覆盖 99.1%"))
+            precondition(cover.rows.contains { $0.name == "Grok Build 账号（另计）" && $0.value == "250" })
+            let model = merged.page(for: .models, options: options)
+            precondition(model.rows.contains { $0.name == "未归属模型" && $0.value == "200" })
+            precondition(merged.page(for: .projects, options: options).caveats.contains("仅统计有明细的项目"))
+            precondition(merged.caption(selection: nil, options: options).contains("3 台设备"))
+        }
+        precondition(!everything(merged, hidden).contains("alpha"))
+
         // MARK: Season, years, late answers, navigation
         precondition(WrappedStory.year(on: date(2026, 12, 21), calendar: calendar) == 2026)
         precondition(WrappedStory.year(on: date(2027, 1, 15), calendar: calendar) == 2026)
         precondition(WrappedStory.year(on: date(2027, 2, 1), calendar: calendar) == 2027)
         precondition(WrappedStory.isInSeason(on: date(2026, 12, 1), calendar: calendar, environment: [:]))
-        precondition(WrappedStory.isInSeason(on: date(2027, 1, 31), calendar: calendar, environment: [:]))
+        let cutoff = calendar.startOfDay(for: date(2027, 1, 8))
+        func reminder(_ day: Date, _ dismissed: Int = 0) -> Int? {
+            WrappedStory.reminderYear(dismissedYear: dismissed, on: day, calendar: calendar, environment: [:])
+        }
+        precondition(reminder(date(2026, 11, 30)) == nil)
+        precondition(reminder(date(2026, 12, 1)) == 2026)
+        precondition(reminder(date(2026, 12, 31), 2026) == nil)
+        precondition(reminder(date(2027, 1, 1), 2026) == nil)
+        precondition(reminder(date(2027, 1, 1), 2025) == 2026)
+        precondition(reminder(cutoff.addingTimeInterval(-1)) == 2026)
+        precondition(reminder(cutoff) == nil && reminder(date(2027, 1, 31)) == nil)
+        precondition(reminder(date(2027, 12, 1), 2026) == 2027)
+        var taipei = calendar
+        taipei.timeZone = TimeZone(identifier: "Asia/Taipei")!
+        let localEnd = cutoff.addingTimeInterval(-8 * 3600)
+        precondition(reminder(localEnd) == 2026)
+        precondition(!WrappedStory.isInSeason(on: localEnd, calendar: taipei, environment: [:]))
+        precondition(WrappedStory.isInSeason(on: localEnd.addingTimeInterval(-1), calendar: taipei, environment: [:]))
         precondition(!WrappedStory.isInSeason(on: date(2026, 6, 1), calendar: calendar, environment: [:]))
         precondition(WrappedStory.isInSeason(on: date(2026, 6, 1), calendar: calendar,
                                              environment: [WrappedStory.seasonOverrideKey: "1"]))
@@ -91,21 +128,42 @@ func L(_ key: String, _ args: Any...) -> String {
         precondition(WrappedStory.selectedYear(nil, years: [2027, 2026], defaultYear: january) == 2026)
         precondition(WrappedStory.selectedYear(2027, years: [2027, 2026], defaultYear: january) == 2027)
         precondition(WrappedStory.selectedYear(2024, years: [2027, 2026], defaultYear: january) == 2026)
-        // Both switches start on, so a new visit never opens with names or costs showing.
+        // Both switches start on, so each new share omits names and costs.
         precondition(hidden.hideProjects && hidden.hideCosts && hidden.format == .story)
         var share = WrappedSharingState(options: open, revealed: true, captionDraft: "Private name and price")
         share.changePrivacy(\.hideProjects)
         precondition(!share.revealed && share.captionDraft == nil && share.shown.hideProjects && !share.shown.hideCosts)
         share.options.format = .feed
         share.revealed = true
+        precondition(!share.showsPrivatePrice)
         share.captionDraft = "Sensitive draft"
         share.resetPrivacy()
         precondition(share.shown == WrappedStoryOptions(format: .feed) && share.captionDraft == nil && !share.revealed)
+        precondition(share.showsPrivatePrice)
+        share.changePrivacy(\.hideCosts)
+        precondition(!share.showsPrivatePrice && !share.options.hideCosts)
+        share.changePrivacy(\.hideCosts)
+        precondition(!share.showsPrivatePrice && share.options.hideCosts)
+        share.revealed = true
+        precondition(share.showsPrivatePrice)
         // An answer for a year the person has moved away from is recognised as stale.
         var requests = WrappedStoryRequests()
         let first = requests.begin(), second = requests.begin()
         precondition(!requests.isCurrent(first) && requests.isCurrent(second))
-        var playback = WrappedStoryPlayback()
+        // New visits start with the annual total, returning from the gallery
+        // stays paused on the same slip (or the safe cover if it disappeared).
+        var playback = WrappedStoryPlayback.opening(resume: nil, slides: [.cover, .summary])
+        precondition(playback.index == 0 && playback.playing)
+        var resumed = WrappedStoryPlayback.opening(resume: .summary, slides: [.cover, .summary])
+        resumed.advance(count: 2)
+        precondition(resumed.index == 1 && !resumed.playing && !resumed.finished)
+        resumed.toggle()
+        resumed.advance(count: 2)
+        precondition(resumed.finished && !resumed.playing)
+        let maskedReturn = WrappedStoryPlayback.opening(resume: .achievements, slides: [.cover, .summary])
+        precondition(maskedReturn.index == 0 && !maskedReturn.playing)
+        playback.advance(count: 0)
+        precondition(!playback.finished && playback.index == 0)
         playback.jump(to: 99, count: 10)
         precondition(playback.index == 9 && !playback.finished)
         playback.advance(count: 10)
@@ -150,7 +208,13 @@ func L(_ key: String, _ args: Any...) -> String {
         precondition(WrappedStoryData.timesText(ratio.ratio) == "17.3×" && WrappedStoryData.timesText(120.4) == "120×")
         precondition(busy.lead == .dayRatio)
         let cover = busy.page(for: .cover, options: hidden)
-        precondition(cover.hero == "17.3×" && cover.caption == "2026-03-08 那天，我的 token 用量是平日的 17.3×。")
+        precondition(cover.hero == WrappedStoryText().tokens(busy.wrapped.total_tokens) && cover.heroSuffix == "TOKENS")
+        precondition(cover.caption == "2026-03-08 那天，我的 token 用量是平日的 17.3×。")
+        precondition(cover.chart == nil) // incomplete daily coverage
+        let leapSkyline = story(["total_tokens": 30], top: ["daily": [
+            ["date": "2024-02-29", "tokens": 10], ["date": "2024-12-31", "tokens": 20]]], year: 2024)
+        let skyline = leapSkyline.page(for: .cover, options: hidden).chart!
+        precondition(skyline.bars.count == 53 && skyline.bars[8] == 0.5 && skyline.marked == 52)
         precondition(cover.note == "平日一天大约 10 token，那天显然不平常。")
         precondition(busy.page(for: .days, options: hidden).rows.last?.name == "平日的一天")
         // Thirteen days are too few for a usual day; a day outside the year is not counted at all.
@@ -284,12 +348,30 @@ func L(_ key: String, _ args: Any...) -> String {
         precondition(WrappedStoryData.usd(1234.56) == "US$1,234.56" && WrappedStoryData.usd(0.001) == "<US$0.01")
         precondition(WrappedStoryData.usd(25.5) == "US$25.50" && WrappedStoryData.usd(0) == "US$0.00")
         precondition(base.usd?.total == 400 && base.usd?.partial == false && base.comparesCosts(open) && !base.comparesCosts(hidden))
+        precondition(base.page(for: .cover, options: hidden).estimate == nil)
+        let coverEstimate = base.page(for: .cover, options: open).estimate
+        precondition(coverEstimate?.amount == "US$400.00" && coverEstimate?.comparison == "≈ 100 杯咖啡 · US$4/杯")
+        precondition(base.personalEstimate == coverEstimate)
+        precondition(AnnualEstimate(usd: .nan) == nil && AnnualEstimate(usd: .infinity) == nil && AnnualEstimate(usd: -5) == nil)
+        precondition(AnnualEstimate(usd: 0.001)?.amount == "<US$0.01")
+        precondition(AnnualEstimate(usd: 1.005)?.amount == "US$1.01")
+        precondition(AnnualEstimate(usd: 3.99)?.comparison == "不到 1 杯咖啡 · US$4/杯")
+        precondition(AnnualEstimate(usd: 3.995)?.comparison == "≈ 1 杯咖啡 · US$4/杯")
+        precondition(AnnualEstimate(usd: 5.995) == AnnualEstimate(usd: 6))
+        precondition(AnnualEstimate(usd: 5.994)?.comparison == "≈ 1 杯咖啡 · US$4/杯")
+        precondition(AnnualEstimate(usd: 6)?.comparison == "≈ 2 杯咖啡 · US$4/杯")
         let dollars = everything(base, open)
         precondition(dollars.contains("US$400.00") && dollars.contains("≈ 100 杯咖啡") && dollars.contains("账单最高"))
         // Some usage charged in another currency: the dollar figure is a labelled subtotal, and
         // nothing is ranked or compared. The other currency is never shown, added or converted.
         let mixed = story(["cost_cny": 47.2], models: models + [["name": "DeepSeek", "tool": "opencode", "cost_cny": 47.2,
                                                                  "in": 1, "out": 1, "tokens": 2]])
+        precondition(mixed.personalEstimate?.amount == "US$400.00")
+        precondition(mixed.personalEstimate?.comparison == "≈ 100 杯咖啡 · US$4/杯")
+        let reported = story(["total_cost": 98558.10, "cost_cny": 29.5465462])
+        precondition(reported.personalEstimate?.lines == ["API 美元估价", "US$98,558.10", "≈ 24,640 杯咖啡 · US$4/杯"])
+        precondition(mixed.page(for: .cover, options: open).estimate?.amount == "US$400.00")
+        precondition(mixed.page(for: .cover, options: open).estimate?.comparison == nil)
         let partial = everything(mixed, open)
         precondition(mixed.usd?.partial == true && !mixed.comparesCosts(open))
         precondition(partial.contains("API 估算小计（部分）") && partial.contains("部分费用没有美元记录，未计入"))
@@ -300,6 +382,8 @@ func L(_ key: String, _ args: Any...) -> String {
         // No dollar figure at all: say so. A zero would be false.
         let yuanOnly = story(["total_cost": 0, "cost_cny": 47.2],
                              models: [["name": "DeepSeek", "tool": "opencode", "cost_cny": 47.2, "in": 600, "out": 400, "tokens": 1000]])
+        precondition(yuanOnly.personalEstimate == nil)
+        precondition(yuanOnly.page(for: .cover, options: open).estimate == nil)
         let unavailable = everything(yuanOnly, open)
         precondition(yuanOnly.usd == nil && yuanOnly.costUnavailable && yuanOnly.costliestModel == nil)
         precondition(unavailable.contains("暂无美元数据") && !unavailable.contains("US$") && yuanOnly.highlight(.cost, options: open) == nil)
@@ -421,10 +505,10 @@ func L(_ key: String, _ args: Any...) -> String {
         ], top: ["tool_tokens": ["cursor": 700, "grok": 300],
                  "tool_months": ["cursor": [700] + Array(repeating: 0, count: 11)]])
         precondition(cursor.includesCursor && !retained.includesCursor)
-        precondition(cursor.tools.map(\.name) == ["Cursor", "Grok Build"] && cursor.toolTokens == 1000)
-        precondition(cursor.toolMonths["Cursor"]?.first == 700)
+        precondition(cursor.tools.map(\.name) == ["Grok Build 账号", "Grok Build CLI"] && cursor.toolTokens == 1000)
+        precondition(cursor.toolMonths["Grok Build 账号"]?.first == 700)
         precondition(cursor.models.map(\.name) == ["Grok 4.7"] && cursor.modelTokens == 1000)
-        precondition(cursor.page(for: .tools, options: hidden).caveats.contains("Cursor 按账号统计，跨设备只计一次"))
+        precondition(cursor.page(for: .tools, options: hidden).caveats.contains("Grok Build 按账号统计，跨设备只计一次"))
         let covered = story(["total_tokens": 2000])
         precondition(covered.page(for: .models, options: open).caveats.contains("明细覆盖 50% 的 token"))
         precondition(covered.page(for: .models, options: open).note == nil && covered.highlight(.topModel, options: open) == nil)

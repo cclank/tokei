@@ -497,7 +497,9 @@ class CodexLunaReserveTests(unittest.TestCase):
         self.assertIn("stale: q.stale == true", panel)
         self.assertIn("x.reserveQuota?.stale == true", panel)
         self.assertIn("SubscriptionQuotaPresentation.hasResetSinceReading", panel)
-        self.assertIn("+ reserve.tokens", dashboard)
+        breakdown = (sources / "DashboardTokenBreakdown.swift").read_text()
+        self.assertIn("usage.dashboardTools(key).values.reduce(0) { $0 + $1.total }", dashboard)
+        self.assertIn('if let r = codex.reserveRanges?.get(key) { put("codex_reserve", r.in, r.out, r.cached) }', breakdown)
         self.assertIn("+ (usage.codex.reserveRanges?.get(key).cost ?? 0)", dashboard)
         self.assertIn("Self.sum([r.in, r.cached, r.out, reserve.in, reserve.cached, reserve.out])", menu_bar_tokens)
 

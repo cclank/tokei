@@ -13,6 +13,26 @@ export async function copyReceipt(canvas: HTMLCanvasElement): Promise<void> {
   if (!(await writePNG(() => canvasPNG(canvas)))) throw new Error("PNG clipboard unavailable");
 }
 
+/** Some embedded WebViews only support text sharing. Keep the PNG copy
+ * action available everywhere and offer the picker only for file shares. */
+export function canShareReceipt(): boolean {
+  try {
+    return typeof navigator.share === "function" &&
+      navigator.canShare?.({ files: [new File([], "Tokei.png", { type: "image/png" })] }) === true;
+  } catch { return false; }
+}
+
+export async function shareReceipt(canvas: HTMLCanvasElement, year: number, wholeYear: boolean) {
+  const blob = await canvasPNG(canvas);
+  const file = new File([blob], `Tokei-${year}-${wholeYear ? "long" : "page"}.png`, { type: "image/png" });
+  if (!navigator.canShare?.({ files: [file] })) throw new Error("PNG sharing unavailable");
+  try {
+    await navigator.share({ files: [file] });
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "AbortError")) throw error;
+  }
+}
+
 export async function copyCaption(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);
 }

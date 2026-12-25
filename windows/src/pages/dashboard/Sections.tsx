@@ -30,7 +30,7 @@ export function StatBar({
 }: {
   name: string;
   tokens: number;
-  cost: number;
+  cost: number | null;
   costCny?: number | null;
   maxTokens: number;
   tint: RGB;
@@ -59,7 +59,7 @@ export function StatBar({
           {Fmt.human(tokens)}
         </span>
         <span style={{ fontSize: fs(10), fontWeight: 600, fontFamily: MONO, color: T.secondary, whiteSpace: "nowrap", flex: "none" }}>
-          {Fmt.nativeMoney(cost, costCny)}
+          {cost === null ? <span title={L("明细与汇总有差异")}>—</span> : Fmt.nativeMoney(cost, costCny)}
         </span>
       </div>
       <div style={{ height: 5, position: "relative" }}>
@@ -168,7 +168,7 @@ export function ModelSection({ models }: { models: ModelCost[] }) {
           key={`${m.tool}:${m.name}:${i}`}
           name={data(m.name)}
           tokens={modelTokens(m)}
-          cost={m.cost}
+          cost={m.cost_unverified ? null : m.cost}
           costCny={m.cost_cny}
           maxTokens={maxTokens}
           tint={modelTint(m.tool)}

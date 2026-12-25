@@ -387,6 +387,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let panelLayout = PanelLayoutContext()
     var statusItem: NSStatusItem!
     var popover = NSPopover()
+    private var annualPanel: AnnualReviewPanel?
+    private var startsInReview = startWithAnnualReview
     /// 每次右键现建，跟随当前界面语言。
     var statusMenu: NSMenu {
         let menu = NSMenu()
@@ -449,9 +451,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.updateStatusTitle()
             }
 
+        if startsInReview {
+            // The direct preview returns to the dashboard on its first Back.
+            panelLayout.pageDidChange(PanelView.initialMode.rawValue, width: panelLayout.contentSize.width)
+        }
         let host = NSHostingController(rootView: PanelView(
             store: store,
-            layout: panelLayout
+            layout: panelLayout,
+            onOpenReview: { [weak self] year in self?.presentAnnualReview(year) }
         ))
         // 页面切换只改变固定画布内部内容，禁止 preferredContentSize 驱动
         // NSPopover 在全屏 Space 中重新选择屏幕和锚点。
@@ -499,6 +506,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.cardsMeasurement = nil }
             .store(in: &measurementObservers)
+        // Re-evaluate local calendar boundaries even if the panel stays open
+        // overnight. Invalidate the next measurement without moving the popover.
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.cardsMeasurement = nil
+                    self?.store.objectWillChange.send()
+                }
+                .store(in: &measurementObservers)
+        }
         QuotaDetailRepository.shared.$payload.dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.cardsMeasurement = nil }
@@ -732,7 +750,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         togglePopover(anchorButton: b)
     }
 
+    // Never resize or move the menu-bar anchor for an animated page. The
+    // existing popover keeps its tab, scroll position and screen for Back.
+    @MainActor private func presentAnnualReview(_ year: Int) {
+        if let annualPanel {
+            annualPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard let screen = popover.contentViewController?.view.window?.screen
+                ?? popoverAnchorButton?.window?.screen ?? NSScreen.main else { return }
+        let panel = AnnualReviewPanel(on: screen, year: year, store: store) { [weak self] back in
+            guard let self else { return }
+            self.annualPanel = nil
+            if back && !self.popover.isShown { self.togglePopover() }
+        }
+        annualPanel = panel
+        if popover.isShown { popover.performClose(nil) }
+        panel.present()
+    }
+
     @MainActor private func togglePopover(anchorButton b: NSStatusBarButton) {
+        if startsInReview {
+            startsInReview = false
+            presentAnnualReview(WrappedStory.year())
+            return
+        }
+        if let annualPanel {
+            annualPanel.dismiss(back: false)
+            return
+        }
         if popover.isShown {
             popover.performClose(nil)
         } else {
@@ -840,6 +886,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 // 加 --usage /path/usage.json 时直接渲染这份数据，不跑采集器——用来看过期、空态这类
 // 平时不好凑出来的状态。
 enum Shot {
+    static var range: RangeKey {
+        guard let index = CommandLine.arguments.firstIndex(of: "--range"),
+              CommandLine.arguments.indices.contains(index + 1) else { return .today }
+        return RangeKey(rawValue: CommandLine.arguments[index + 1]) ?? .today
+    }
+
     static var isOffline: Bool {
         CommandLine.arguments.contains("--usage") &&
             (CommandLine.arguments.contains("--shot") || CommandLine.arguments.contains("--share-shot"))
@@ -888,7 +940,7 @@ enum Shot {
             let store = Store(offline: isOffline)
             store.usage = usage
             store.lastUpdated = L("预览")
-            let content = PanelView(store: store, scrollable: false)
+            let content = PanelView(store: store, scrollable: false, initialRange: range)
                 .background(Color(red: 0.22, green: 0.23, blue: 0.26))
             let renderer = ImageRenderer(content: content)
             renderer.scale = 2
@@ -914,14 +966,7 @@ enum ShareShot {
             exit(1)
         }
         let toolID = CommandLine.arguments[toolIdx + 1]
-        let range: RangeKey = {
-            if let rIdx = CommandLine.arguments.firstIndex(of: "--range"),
-               CommandLine.arguments.count > rIdx + 1,
-               let key = RangeKey(rawValue: CommandLine.arguments[rIdx + 1]) {
-                return key
-            }
-            return .today
-        }()
+        let range = Shot.range
         let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         MainActor.assumeIsolated {
             guard let line = UsageSummaryBuilder.line(
@@ -1028,13 +1073,16 @@ if let idx = CommandLine.arguments.firstIndex(of: "--wrapped-story-shot") {
     WrappedStoryShot.run(payloadPath: CommandLine.arguments[idx + 1], folder: CommandLine.arguments[idx + 2])
 }
 
+private var startWithAnnualReview = false
 if let idx = CommandLine.arguments.firstIndex(of: "--mode"),
    CommandLine.arguments.count > idx + 1 {
     let modes: [String: PanelView.PanelMode] = [
         "cards": .cards, "settings": .settings, "dashboard": .dashboard,
-        "quota": .quotaHistory, "projects": .projects, "story": .wrappedStory,
+        "quota": .quotaHistory, "projects": .projects,
     ]
-    PanelView.initialMode = modes[CommandLine.arguments[idx + 1]] ?? .cards
+    let mode = CommandLine.arguments[idx + 1]
+    startWithAnnualReview = mode == "story"
+    PanelView.initialMode = startWithAnnualReview ? .dashboard : modes[mode] ?? .cards
 }
 
 // 只读 fixture 只能用于卡片/额度离屏截图，不进入常规应用启动路径。

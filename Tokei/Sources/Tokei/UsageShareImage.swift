@@ -124,11 +124,11 @@ enum UsageShareImage {
         case "Claude Code": return Theme.claude
         case "Codex", "Luna Reserve": return Theme.codex
         case "Gemini": return Theme.gemini
-        case "Cursor": return Theme.cursor
+        case "Cursor", L("Grok Build 账号"): return Theme.cursor
         case "z.ai", "z.ai / GLM": return Theme.zai
         case "Zed": return Theme.zed
         case "Sub2API": return Theme.sub2api
-        case "Grok": return Theme.grok
+        case "Grok", "Grok Build CLI": return Theme.grok
         case "Grok Bot": return Theme.grokBot
         case "Doubao Work": return Theme.doubaoWork
         case "Skydive": return Theme.skydive

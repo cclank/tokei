@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=46
+# TOKEI_COLLECTOR_REVISION=55
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -34,6 +34,7 @@
 #                无缓存平台由采集器流式解压直接扫描)
 #   Qwen Code:   ~/.qwen/usage/token-usage-*.jsonl (逐请求,usage_record.jsonl 补历史)
 #   Kimi Code:   ${KIMI_CODE_HOME:-~/.kimi-code}/sessions/*/*/agents/*/wire.jsonl
+#                Kimi 桌面端 daimon-share/daimon/runtime/kimi-code/home 下的同格式会话
 #                兼容旧版 ${KIMI_SHARE_DIR:-~/.kimi}/sessions/*/*/wire.jsonl
 #   Muse:       macOS 桌面版 /usage on 的逐条计数，仅本机，默认关闭
 #   Muse Code:   ${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl
@@ -795,7 +796,8 @@ def _catalog_index():
     OpenRouter 自己的路由占位（openrouter/auto，价格 -1）和 :batch 之类的变体不参与。
     """
     global _CATALOG_INDEX
-    if _CATALOG_INDEX is None:
+    if (_CATALOG_INDEX is None or _CATALOG_INDEX["catalog"] is not _PRICING_DB
+            or _CATALOG_INDEX["count"] != len(_PRICING_DB)):
         suffix, lines = {}, {}
         for catalog in (_DEFAULT_PRICES, _PRICING_DB, _OV_MODELS):
             for model_id, price in catalog.items():
@@ -810,7 +812,8 @@ def _catalog_index():
                 if line:
                     prefix, version, tier, stable = line
                     lines.setdefault(prefix, set()).add((provider, version, tier, stable, model_id))
-        _CATALOG_INDEX = {"suffix": suffix, "lines": lines}
+        _CATALOG_INDEX = {"catalog": _PRICING_DB, "count": len(_PRICING_DB),
+                          "suffix": suffix, "lines": lines}
     return _CATALOG_INDEX
 
 
@@ -975,12 +978,19 @@ def _model_identity_id(model: str):
     norm = _normalize(s)
     if norm and (norm in _OV_MODELS or norm in _PRICING_DB or norm in _DEFAULT_PRICES):
         return norm
-    for model_id, entry in _PRICING_DB.items():
-        if not isinstance(entry, dict):
-            continue
-        slug = entry.get("canonical_slug")
-        if isinstance(slug, str) and _normalize(slug) == norm:
-            return model_id
+    # Normalize the catalog once, not for every model on every ledger day.
+    # Build lazily: bare slugs themselves need the suffix index. As in the
+    # original ordered scan, the first entry wins when two slugs coincide.
+    index = _catalog_index()
+    if "slugs" not in index:
+        slugs = {}
+        for model_id, entry in _PRICING_DB.items():
+            slug = entry.get("canonical_slug") if isinstance(entry, dict) else None
+            if isinstance(slug, str):
+                slugs.setdefault(_normalize(slug), model_id)
+        index["slugs"] = slugs
+    if norm in index["slugs"]:
+        return index["slugs"][norm]
     # Sync compares model_id across devices. A new GPT version can predate its price entry.
     if norm and re.fullmatch(r"openai/gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*", norm):
         return norm
@@ -2412,6 +2422,8 @@ def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=Fal
         return merged
     for dk, live in live_days.items():
         kept = stored.get(dk)
+        if tool == "grok" and kept and _grok_can_keep_timing(kept, live):
+            live = dict(live, perf=kept["perf"])
         kept_version = _ledger_record_version(kept)
         live_version = _ledger_record_version(live)
         # An aggregate OpenCode day cannot distinguish repricing from deleted
@@ -2852,7 +2864,7 @@ def _perf_summary(perf, name=None):
 
 
 def _add_model_usage(models, model, inp=0, out=0, cr=0, cw=0, reason=0,
-                     cost=0.0, credits=0.0, cost_cny=0.0):
+                     cost=0.0, credits=0.0, cost_cny=0.0, *, requests=0, request_tokens=None):
     if not model:
         return
     mm = models.setdefault(model, {"in": 0, "out": 0, "cr": 0, "cw": 0,
@@ -2863,17 +2875,23 @@ def _add_model_usage(models, model, inp=0, out=0, cr=0, cw=0, reason=0,
     mm["cost"] += float(cost or 0)
     mm["credits"] = float(mm.get("credits", 0) or 0) + float(credits or 0)
     mm["cost_cny"] = mm.get("cost_cny", 0.0) + float(cost_cny or 0)
+    if requests > 0:
+        # An older ledger can cover only part of a model's time range. Keep
+        # coverage additive so a partial count never becomes a per-call average.
+        covered = inp + out + cr + cw + reason if request_tokens is None else request_tokens
+        mm["requests"] = mm.get("requests", 0) + requests
+        mm["request_tokens"] = mm.get("request_tokens", 0) + covered
 
 
 def _add_token_usage(target, inp=0, out=0, cr=0, cw=0, reason=0, cost=0.0,
-                     model=None, credits=0.0, cost_cny=0.0):
+                     model=None, credits=0.0, cost_cny=0.0, *, requests=0):
     target["in"] += int(inp or 0); target["out"] += int(out or 0)
     target["cr"] += int(cr or 0); target["cw"] += int(cw or 0); target["reason"] += int(reason or 0)
     target["cost"] += float(cost or 0)
     target["credits"] = float(target.get("credits", 0.0) or 0.0) + float(credits or 0)
     target["cost_cny"] = target.get("cost_cny", 0.0) + float(cost_cny or 0)
     _add_model_usage(target.get("models", {}), model, inp, out, cr, cw, reason, cost,
-                     credits=credits, cost_cny=cost_cny)
+                     credits=credits, cost_cny=cost_cny, requests=requests)
 
 
 def _merge_token_day(bucket, day, session=None):
@@ -2888,7 +2906,8 @@ def _merge_token_day(bucket, day, session=None):
         _add_model_usage(bucket["models"], model, mv.get("in", 0), mv.get("out", 0),
                          mv.get("cr", 0), mv.get("cw", 0), mv.get("reason", 0),
                          mv.get("cost", 0), credits=mv.get("credits", 0),
-                         cost_cny=mv.get("cost_cny", 0))
+                         cost_cny=mv.get("cost_cny", 0), requests=mv.get("requests", 0),
+                         request_tokens=mv.get("request_tokens", 0))
 
 
 def _database_token_ranges(tool, bounds, live_days):
@@ -2918,7 +2937,8 @@ def _merge_live_token_day(agg, day):
         _add_model_usage(agg["models"], model, mv.get("in", 0), mv.get("out", 0),
                          mv.get("cr", 0), mv.get("cw", 0), mv.get("reason", 0),
                          mv.get("cost", 0), credits=mv.get("credits", 0),
-                         cost_cny=mv.get("cost_cny", 0))
+                         cost_cny=mv.get("cost_cny", 0), requests=mv.get("requests", 0),
+                         request_tokens=mv.get("request_tokens", 0))
     hours = day.get("hours")
     if isinstance(hours, list):
         agg_hours = agg.setdefault("hours", [0] * 24)
@@ -2936,11 +2956,15 @@ def _format_token_models(models, include_prices=True, price_model=None):
     for model, usage in _merge_model_identities(models).items():
         model_id = _model_identity_id(model)
         merged = canonical_models.setdefault(model_id, {})
-        for field in ("in", "out", "cr", "cw", "reason", "cost", "cost_cny", "credits"):
+        for field in ("in", "out", "cr", "cw", "reason", "cost", "cost_cny", "credits",
+                      "requests", "request_tokens"):
             merged[field] = merged.get(field, 0) + usage.get(field, 0)
     result = []
-    sort_key = (lambda kv: -kv[1].get("cost", 0)) if include_prices else (
-        lambda kv: -token_total(kv[1]))
+    # Equal-cost rows (especially unpriced Kimi models) must not reorder
+    # when a warm scan enumerates the same files in a different order.
+    def sort_key(item):
+        model, usage = item
+        return (-usage.get("cost", 0) if include_prices else 0, -token_total(usage), model)
     for model_id, v in sorted(canonical_models.items(), key=sort_key):
         if not include_prices:
             price_id = None
@@ -2963,6 +2987,8 @@ def _format_token_models(models, include_prices=True, price_model=None):
                         "pout": 0 if v.get("cost_cny") else p["out"],
                         "pcr": 0 if v.get("cost_cny") else p["cache_read"],
                         "pref": None if v.get("cost_cny") else estimated_from})
+        if v["requests"] > 0 and v["request_tokens"] == token_total(v):
+            result[-1]["requests"] = v["requests"]
     return result
 
 
@@ -3668,14 +3694,21 @@ def _claude_selected_runs(fc, related):
         yield path, [event for _, event in run] if path in related else None
 
 
+def _claude_event_epoch(event):
+    dt = parse_ts(event.get("timestamp", ""))
+    if dt is None:
+        return None
+    # Keep the ledger's local-time interpretation for raw and cached events.
+    # A naive timestamp in a DST gap can otherwise move by an hour on fallback.
+    return (dt if dt.tzinfo is not None else dt.astimezone()).timestamp()
+
+
 def _accumulate_claude_run(events, aggregate):
     quota_days = {}
     for event in events:
-        dt = parse_ts(event.get("timestamp", ""))
-        if dt is None:
+        epoch = _claude_event_epoch(event)
+        if epoch is None:
             continue
-        # Resolve naive timestamps using the original local-time interpretation (including DST gaps).
-        epoch = (dt if dt.tzinfo is not None else dt.astimezone()).timestamp()
         local = _usage_local_time(epoch)
         hour = local.hour
         day_key = local.date().isoformat()
@@ -4074,7 +4107,12 @@ _QUOTA_EXHAUSTED_RECHECK_TTL = 3600
 _CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 _CODEX_USAGE_MAX_RESPONSE_BYTES = 256 * 1024
 _CODEX_RESET_CARDS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
-_CODEX_RESET_CARDS_REFRESH_INTERVAL = 6 * 3600
+# Window changes trigger an early check. Poll only as a fallback when the
+# account has cards but the local quota observation is missing or unchanged.
+_CODEX_RESET_CARDS_REFRESH_INTERVAL = 3600
+_CODEX_RESET_CARDS_EVENT_COOLDOWN = 5 * 60
+_CODEX_RESET_CARDS_EMPTY_INTERVAL = 6 * 3600
+_CODEX_RESET_CARDS_STALE_AFTER = _CODEX_RESET_CARDS_REFRESH_INTERVAL + 10 * 60
 _CODEX_RESET_CARDS_RETRY_INTERVAL = 6 * 3600
 _CODEX_RESET_CARDS_MAX_RESPONSE_BYTES = 256 * 1024
 
@@ -4546,16 +4584,18 @@ def _cached_codex_reset_cards(state, now_epoch):
 
 
 def _codex_reset_cards_next_attempt(cards, now_epoch):
-    next_daily = int(now_epoch + _CODEX_RESET_CARDS_REFRESH_INTERVAL)
-    expires = []
-    for value in cards.get("expires") or []:
-        try:
-            epoch = int(value)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if epoch > now_epoch:
-            expires.append(epoch)
-    return min(next_daily, min(expires) + 60) if expires else next_daily
+    expires = _cached_codex_reset_cards({"cards": cards}, now_epoch).get("expires")
+    if not expires:
+        return now_epoch + _CODEX_RESET_CARDS_EMPTY_INTERVAL
+    return min(now_epoch + _CODEX_RESET_CARDS_REFRESH_INTERVAL, expires[0])
+
+
+def _codex_card_windows(quota, now_epoch):
+    """A rollover prompts a check. Only the credits response determines the balance."""
+    quota = quota or {}
+    return {key: int(quota[key]) for key, stale in (("rw", "pw_stale"), ("r5", "p5_stale"))
+            if not quota.get(stale) and type(quota.get(key)) in (int, float)
+            and math.isfinite(quota[key]) and quota[key] > now_epoch}
 
 
 def _save_codex_reset_cards_state(state):
@@ -4566,8 +4606,8 @@ def _save_codex_reset_cards_state(state):
         pass
 
 
-def fetch_codex_reset_cards(now_epoch=None):
-    """Return available reset-card expirations with a persistent low-frequency cache."""
+def fetch_codex_reset_cards(now_epoch=None, *, quota=None):
+    """Verify changes to spendable cards and periodically reconcile the balance."""
     if os.environ.get("TOKEI_CODEX_LIVE_QUOTA") == "0":
         return {}
     # 重置卡是 OpenAI 账号级资产,不随 CLI 当前指向的 provider 变化 —— 临时切到
@@ -4584,28 +4624,43 @@ def fetch_codex_reset_cards(now_epoch=None):
     state = _load_json(CODEX_RESET_CARDS_CACHE, {})
     if not isinstance(state, dict) or state.get("account_key") != account_key:
         state = {"account_key": account_key, "auth_key": auth_key}
-    elif state.get("auth_key") and state.get("auth_key") != auth_key:
-        # Codex refreshed or replaced the token after an auth failure. Retry once now.
+    elif (state.get("last_error") == "auth" and state.get("auth_key")
+          and state.get("auth_key") != auth_key):
+        # Token rotation for the same account must not bypass rate limits or
+        # invalidate a good balance. Retry only a failed authentication.
         state["next_attempt_at"] = 0
         state.pop("last_error", None)
     state["auth_key"] = auth_key
     cached = _cached_codex_reset_cards(state, now_epoch)
+    has_cards = bool(cached.get("count"))
+    windows = _codex_card_windows(quota, now_epoch)
     try:
         next_attempt_at = int(state.get("next_attempt_at") or 0)
     except (TypeError, ValueError, OverflowError):
         next_attempt_at = 0
-    # Older versions cached successful responses for 24 hours. Clamp that saved
-    # deadline so newly granted cards become visible after upgrading.
     try:
         last_success_at = int(state.get("fetched_at") or cached.get("updated") or 0)
     except (TypeError, ValueError, OverflowError):
         last_success_at = 0
-    if next_attempt_at and last_success_at:
-        next_attempt_at = min(
-            next_attempt_at,
-            last_success_at + _CODEX_RESET_CARDS_REFRESH_INTERVAL,
-        )
-    if now_epoch < next_attempt_at:
+    early_check = False
+    if next_attempt_at and last_success_at and not state.get("last_error"):
+        # Clamp old six-hour/day deadlines, but never shorten a failed request's
+        # backoff using an earlier success timestamp.
+        next_attempt_at = min(next_attempt_at, _codex_reset_cards_next_attempt(
+            state.get("cards"), last_success_at))
+        previous = state.get("windows") or {}
+        if now_epoch < next_attempt_at and has_cards and isinstance(previous, dict) and any(
+                type(previous.get(k)) is int and v > previous[k] + 60
+                for k, v in windows.items()):
+            # Confirm the first signal promptly. Coalesce subsequent changes
+            # (including a delayed second window) into one later check.
+            last_early = state.get("last_early_check_at")
+            early_check = (type(last_early) is not int or
+                           now_epoch - last_early >= _CODEX_RESET_CARDS_EVENT_COOLDOWN)
+    # An old positive balance is not actionable during a prolonged outage.
+    if has_cards and not 0 <= now_epoch - last_success_at <= _CODEX_RESET_CARDS_STALE_AFTER:
+        cached = {}
+    if now_epoch < next_attempt_at and not early_check:
         return cached
 
     try:
@@ -4620,7 +4675,10 @@ def fetch_codex_reset_cards(now_epoch=None):
             "last_attempt_at": now_epoch,
             "next_attempt_at": _codex_reset_cards_next_attempt(cards, now_epoch),
             "cards": cards,
+            "windows": windows if cards["count"] else {},
         }
+        if early_check and cards["count"]:
+            state["last_early_check_at"] = now_epoch
         _save_codex_reset_cards_state(state)
         return cards
     except Exception as exc:
@@ -4632,11 +4690,9 @@ def fetch_codex_reset_cards(now_epoch=None):
         else:
             state["last_error"] = "request"
         state["last_attempt_at"] = now_epoch
-        retry_interval = (
-            _CODEX_RESET_CARDS_REFRESH_INTERVAL
-            if status in (404, 410)
-            else _CODEX_RESET_CARDS_RETRY_INTERVAL
-        )
+        retry_interval = _CODEX_RESET_CARDS_RETRY_INTERVAL
+        if state["last_error"] == "request" and status != 429 and has_cards:
+            retry_interval = _CODEX_QUOTA_TTL
         state["next_attempt_at"] = now_epoch + retry_interval
         _save_codex_reset_cards_state(state)
         return cached
@@ -8762,6 +8818,25 @@ def _merge_grok_saved_usage(cache, inference, sessions):
     return [row for index, row in enumerate(inference) if index not in replaced] + result
 
 
+def _grok_can_keep_timing(kept, live):
+    """Keep previously matched timing after both log rotation and a cache rebuild."""
+    if not kept.get("perf") or live.get("perf") or not live.get("calls"):
+        return False
+    if any(kept.get(k) != live.get(k) for k in TOKEN_FIELDS + ("calls", "turns", "hours")):
+        return False
+    old, new = kept.get("models") or {}, live.get("models") or {}
+    if not old or old.keys() != new.keys():
+        return False
+    for model, row in old.items():
+        # A legacy single-model day has one unambiguous call count.
+        old_calls = row.get("requests", kept["calls"] if len(old) == 1 else None)
+        if not old_calls or old_calls != new[model].get("requests"):
+            return False
+        if any(row.get(k) != new[model].get(k) for k in TOKEN_FIELDS):
+            return False
+    return True
+
+
 def _grok_usage_days(records, sessions, latest_model):
     days = {}
     for record in records:
@@ -8781,7 +8856,8 @@ def _grok_usage_days(records, sessions, latest_model):
         amount = token_total(record)
         cost = _grok_usage_cost(record, model)
         _add_token_usage(day, record.get("in", 0), record.get("out", 0),
-                         record.get("cr", 0), record.get("cw", 0), record.get("reason", 0), cost, model)
+                         record.get("cr", 0), record.get("cw", 0), record.get("reason", 0), cost, model,
+                         requests=record.get("calls", 1))
         if record.get("gen"):
             estimated = bool(record.get("gen_estimated"))
             _perf_add(day.setdefault("perf", {}), model,
@@ -8813,7 +8889,8 @@ def _grok_usage_days(records, sessions, latest_model):
 # 开关: ~/.tokei/config.json 的 grok_live_quota_enabled, 或 TOKEI_GROK_LIVE_QUOTA=1
 _GROK_QUOTA_TTL = 30
 _GROK_QUOTA_FALLBACK_TTL = 300
-_GROK_CLI_QUOTA_TIMEOUT = 7
+# The desktop CLI can take over 10s to return usage. Keep the 5 min backoff.
+_GROK_CLI_QUOTA_TIMEOUT = 15
 _GROK_CLI_QUOTA_MAX_BYTES = 32 * 1024
 _GROK_QUOTA_LOG_SCAN_BYTES = 2 * 1024 * 1024
 _GROK_BILLING_MAX_RESPONSE_BYTES = 1024 * 1024
@@ -8866,7 +8943,7 @@ def _grok_auth_state(now_epoch=None):
 
 
 def _grok_cli_quota(now):
-    """Use Grok's read-only quota command so the CLI can select its own login."""
+    """Return None if no CLI login is configured, {} if its quota is unavailable."""
     name = "grok.exe" if _IS_WINDOWS else "grok"
     paths = (os.path.join(GROK_HOME, "bin", name), os.path.join(HOME, ".grok", "bin", name))
     executable = next((path for path in paths if os.path.isfile(path) and os.access(path, os.X_OK)), None)
@@ -8879,8 +8956,10 @@ def _grok_cli_quota(now):
     if fresh and (_provider_epoch(fresh.get("reset")) or 0) > now:
         return fresh
     cached = _cached_provider_quota(provider, marker, _PROVIDER_QUOTA_FALLBACK_TTL, now, stale=True)
-    if cached and (_provider_epoch(cached.get("reset")) or 0) <= now:
-        cached = None
+    # The CLI chooses its own login. A failed query (including its cooldown)
+    # is distinct from having only the legacy billing credential.
+    if not cached or (_provider_epoch(cached.get("reset")) or 0) <= now:
+        cached = {}
     if _provider_quota_recent_attempt_result(provider, marker, _PROVIDER_QUOTA_TTL, now):
         return cached
     _save_provider_quota_attempt(provider, marker, attempted_at=now)
@@ -9104,9 +9183,10 @@ def fetch_grok_live_quota():
     token, expired = _grok_auth_state()
     if not token:
         return fallback
+    # Expiry of the legacy billing token says nothing about a separate CLI login.
+    auth_failure = fallback or ({"auth_expired": True} if cli is None else None)
     if expired:
-        # 过期的 token 只会换来 401；以前每次刷新都白敲一次接口，再悄悄退回本地日志。
-        return fallback or {"auth_expired": True}
+        return auth_failure
     try:
         import urllib.error
         import urllib.request
@@ -9139,7 +9219,7 @@ def fetch_grok_live_quota():
         return quota
     except urllib.error.HTTPError as error:
         with error:
-            return (fallback or {"auth_expired": True}) if error.code == 401 else fallback
+            return auth_failure if error.code == 401 else fallback
     except (OSError, ValueError):
         return fallback
 
@@ -9626,7 +9706,10 @@ def _provider_number(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
     elif isinstance(value, str):
         try:
             number = float(value.strip())
@@ -9712,8 +9795,12 @@ def _provider_usage_from_days(days, *, bounds=None, limited_coverage=None, unkno
                      "reason": 0, "cost": 0.0})
                 model_components = {field: _provider_usage_int(raw_usage.get(field))
                                     for field in _PROVIDER_USAGE_FIELDS}
-                model["tokens"] += _provider_usage_int(raw_usage.get("tokens")) \
-                    or sum(model_components.values())
+                amount = _provider_usage_int(raw_usage.get("tokens")) or sum(model_components.values())
+                model["tokens"] += amount
+                model_requests = _provider_usage_int(raw_usage.get("requests"))
+                if model_requests:
+                    model["requests"] = model.get("requests", 0) + model_requests
+                    model["request_tokens"] = model.get("request_tokens", 0) + amount
                 for field, value in model_components.items():
                     model[field] += value
                 model_cost = _provider_number(raw_usage.get("cost")) or 0.0
@@ -9731,6 +9818,9 @@ def _provider_usage_from_days(days, *, bounds=None, limited_coverage=None, unkno
                  "cr": 0, "cw": 0, "reason": 0, "cost": 0.0})
             for field in ("tokens",) + _PROVIDER_USAGE_FIELDS:
                 model[field] += usage[field]
+            if usage.get("requests"):
+                model["requests"] = model.get("requests", 0) + usage["requests"]
+                model["request_tokens"] = model.get("request_tokens", 0) + usage["request_tokens"]
             model["cost"] += usage["cost"]
         row = dict(bucket)
         input_total = row["in"] + row["cr"] + row["cw"]
@@ -9740,6 +9830,8 @@ def _provider_usage_from_days(days, *, bounds=None, limited_coverage=None, unkno
             formatted.values(), key=lambda item: (-item["tokens"], item["name"]))
         for model in row["models"]:
             model["cost"] = round(model["cost"], 6)
+            if model.pop("request_tokens", 0) != model["tokens"]:
+                model.pop("requests", None)
         if limited_coverage and range_key in {"year", "all"}:
             row["coverage"] = limited_coverage
         ranges[range_key] = row
@@ -9976,7 +10068,7 @@ def _provider_json_request(url, *, headers=None, method="GET", body=None, timeou
     return (status, payload) if include_http_status else payload
 
 
-# ----- Cursor -----
+# ----- Grok Build account (formerly Cursor). Keep the existing storage and wire IDs. -----
 
 _CURSOR_USAGE_PAGE_SIZE = 1000
 _CURSOR_USAGE_MAX_PAGES = 200
@@ -10066,18 +10158,24 @@ def _cursor_plan_name(raw):
         "enterprise": "Enterprise", "express": "Start", "free": "Free",
         "free_trial": "Pro Trial", "hobby": "Hobby", "pro": "Pro",
         "pro_student": "Pro", "pro_plus": "Pro+", "team": "Team",
-        "ultra": "Ultra",
+        "ultra": "Ultra", "premium": "Premium", "super": "Super", "plus": "Plus",
     }
     if not isinstance(raw, str) or not raw.strip():
         return None
-    value = names.get(raw.strip().lower(), raw.strip())
-    return f"Cursor {value}"
+    value = re.sub(r"^(?:cursor|grok build)\s+", "", raw.strip(), flags=re.I).strip()
+    return names.get(value.lower(), value) or None
 
 
-def _normalize_cursor_usage_events(events, *, bounds=None, unknown_label=None):
+def _normalize_cursor_usage_events(events, *, bounds=None, grok_bot=False):
     days = {}
+    seen_ids = set()
     for event in events if isinstance(events, list) else []:
         if not isinstance(event, dict):
+            continue
+        # The dashboard can return multiple clients. Keep untagged historical
+        # events in the feed that requested them, never mix explicit Bot rows.
+        client = str(event.get("clientType") or "").strip().lower()
+        if client and (client == "sand") != grok_bot:
             continue
         timestamp = _provider_number(event.get("timestamp"))
         usage = event.get("tokenUsage")
@@ -10098,6 +10196,11 @@ def _normalize_cursor_usage_events(events, *, bounds=None, unknown_label=None):
         total = sum(components.values())
         if total <= 0:
             continue
+        event_id = event.get("usageEventId")
+        if isinstance(event_id, str) and event_id.strip():
+            if event_id in seen_ids:
+                continue
+            seen_ids.add(event_id)
         cents = _provider_number(usage.get("totalCents"))
         cost = cents / 100.0 if cents is not None and cents >= 0 else 0.0
         model_name = event.get("model")
@@ -10118,11 +10221,17 @@ def _normalize_cursor_usage_events(events, *, bounds=None, unknown_label=None):
             model_name,
             {"tokens": 0, "in": 0, "out": 0, "cr": 0, "cw": 0,
              "reason": 0, "cost": 0.0})
+        if not grok_bot:
+            model["requests"] = model.get("requests", 0) + 1
         model["tokens"] += total
         model["cost"] += cost
         for field, value in components.items():
             model[field] += value
-    return _provider_usage_from_days(days, bounds=bounds, unknown_label=unknown_label)
+    usage = _provider_usage_from_days(days, bounds=bounds,
+                                      unknown_label="模型未提供" if grok_bot else None)
+    # Both requests start at January 1. Do not label that as all-time usage.
+    usage["ranges"]["all"]["coverage"] = "本年"
+    return usage
 
 
 def _cursor_boundary_overlap(previous, current):
@@ -10192,6 +10301,35 @@ def _normalize_cursor_quota(summary, *, request_usage=None, sand_usage=None, use
                             identity=None, updated=None):
     if not isinstance(summary, dict):
         return {}
+    user_info = user_info if isinstance(user_info, dict) else {}
+    identity = identity if isinstance(identity, dict) else {}
+    result = {
+        "available": True,
+        "plan": _cursor_plan_name(summary.get("membershipType")),
+        "account": user_info.get("email") or identity.get("account"),
+        "windows": [],
+        "details": [],
+        "source": "cursor-api",
+        "updated": int(updated if updated is not None else datetime.now().timestamp()),
+        "stale": False,
+    }
+    # Only the same desktop session's explicit unified flag ties this reading
+    # to Build. Never use a separate CLI or Grok Bot account's cached meter.
+    if isinstance(sand_usage, dict) and sand_usage.get("isUnified") is True:
+        result["plan"] = _cursor_plan_name(sand_usage.get("cursorPlanName")) or "The X Subscription"
+        start = _provider_epoch(sand_usage.get("currentPeriodStart"))
+        reset = _provider_epoch(sand_usage.get("nextResetTimestampUtc"))
+        used = _provider_number(sand_usage.get("usagePercent"))
+        if (sand_usage.get("hasNonZeroIncludedLimit") is not False
+                and sand_usage.get("includedLimitZero") is not True
+                and reset and (not start or 0 < reset - start <= 7 * 86400 + 3600)
+                and used is not None and 0 <= used <= 100):
+            result["windows"].append(_provider_window(
+                "cursor-weekly", "共享周剩余", used, reset, 7 * 24 * 60))
+        else:
+            result["windows"].append(_provider_window(
+                "cursor-weekly", "共享周剩余", usage_known=False))
+        return result
     individual = summary.get("individualUsage") if isinstance(
         summary.get("individualUsage"), dict) else {}
     team = summary.get("teamUsage") if isinstance(summary.get("teamUsage"), dict) else {}
@@ -10199,16 +10337,13 @@ def _normalize_cursor_quota(summary, *, request_usage=None, sand_usage=None, use
     overall = individual.get("overall") if isinstance(individual.get("overall"), dict) else {}
     pooled = team.get("pooled") if isinstance(team.get("pooled"), dict) else {}
 
-    plan_used = _provider_number(plan.get("used")) or 0.0
+    plan_used = _provider_number(plan.get("used"))
     plan_limit = _provider_number(plan.get("limit")) or 0.0
     auto_pct = _provider_percent(plan.get("autoPercentUsed"))
     api_pct = _provider_percent(plan.get("apiPercentUsed"))
     total_pct = _provider_percent(plan.get("totalPercentUsed"))
-    if total_pct is None and auto_pct is not None and api_pct is not None:
-        total_pct = _provider_percent((auto_pct + api_pct) / 2)
-    if total_pct is None:
-        total_pct = api_pct if api_pct is not None else auto_pct
-    if total_pct is None and plan_limit > 0:
+    # First-party and third-party pools have different bases. Do not average them.
+    if total_pct is None and plan_limit > 0 and plan_used is not None:
         total_pct = _provider_percent(plan_used / plan_limit * 100)
     if total_pct is None:
         for block in (overall, pooled):
@@ -10218,7 +10353,6 @@ def _normalize_cursor_quota(summary, *, request_usage=None, sand_usage=None, use
                 total_pct = _provider_percent(used / limit * 100)
                 plan_used, plan_limit = used, limit
                 break
-    total_pct = total_pct if total_pct is not None else 0.0
 
     request_block = request_usage.get("gpt-4") if isinstance(request_usage, dict) \
         and isinstance(request_usage.get("gpt-4"), dict) else {}
@@ -10238,27 +10372,28 @@ def _normalize_cursor_quota(summary, *, request_usage=None, sand_usage=None, use
         windows = [_provider_window(
             "cursor-total", "总额度", total_pct, cycle_end, window_minutes, primary_detail)]
     else:
-        # $70 是 Other Models 池。plan.used 经常是套餐面额，按 apiPercentUsed 折算。
-        spend = plan_used
-        if plan_limit > 0 and abs(plan_used / plan_limit * 100 - total_pct) > 5:
-            spend_pct = api_pct if api_pct is not None else total_pct
-            spend = plan_limit * spend_pct / 100.0
-        spend_detail = (
-            f"{_provider_money(spend / 100)} / {_provider_money(plan_limit / 100)}"
-            if plan_limit > 0 else None)
         windows = []
         if auto_pct is not None:
             windows.append(_provider_window(
-                "cursor-auto", "Cursor 模型", auto_pct, cycle_end, window_minutes))
+                "cursor-auto", "Grok / Composer", auto_pct, cycle_end, window_minutes))
         if api_pct is not None:
             windows.append(_provider_window(
                 "cursor-api", "第三方模型", api_pct, cycle_end, window_minutes))
+        if not windows and total_pct is not None:
+            windows.append(_provider_window(
+                "cursor-total", "总额度", total_pct, cycle_end, window_minutes))
     details = []
-    if plan_limit > 0 and not legacy:
+    if plan_limit > 0 and not legacy and total_pct is not None:
+        # Some legacy plans report the full allotment in used. The money
+        # limit then belongs to the third-party pool, not the shared week.
+        spend = plan_used
+        if spend is None:
+            spend = plan_limit * total_pct / 100.0
+        elif abs(spend / plan_limit * 100 - total_pct) > 5:
+            spend = plan_limit * (api_pct if api_pct is not None else total_pct) / 100.0
         details.append({
             "label": "套餐用量",
-            "value": spend_detail or (
-                f"{_provider_money(plan_used / 100)} / {_provider_money(plan_limit / 100)}"),
+            "value": f"{_provider_money(spend / 100)} / {_provider_money(plan_limit / 100)}",
         })
     on_demand = individual.get("onDemand") if isinstance(individual.get("onDemand"), dict) else {}
     team_on_demand = team.get("onDemand") if isinstance(team.get("onDemand"), dict) else {}
@@ -10275,19 +10410,7 @@ def _normalize_cursor_quota(summary, *, request_usage=None, sand_usage=None, use
             "value": f"{_provider_money(on_used / 100)} / {_provider_money(on_limit / 100)}",
         })
 
-    user_info = user_info if isinstance(user_info, dict) else {}
-    identity = identity if isinstance(identity, dict) else {}
-    account = user_info.get("email") or identity.get("account")
-    return {
-        "available": True,
-        "plan": _cursor_plan_name(summary.get("membershipType")),
-        "account": account,
-        "windows": windows,
-        "details": details,
-        "source": "cursor-api",
-        "updated": int(updated if updated is not None else datetime.now().timestamp()),
-        "stale": False,
-    }
+    return dict(result, windows=windows, details=details)
 
 
 def _grok_bot_active_account_id(path=None):
@@ -10925,11 +11048,7 @@ def _grok_bot_usage_from_bridge(payload):
             continue
         seen.add(marker)
         unique.append(event)
-    usage = _normalize_cursor_usage_events(unique, unknown_label="模型未提供")
-    all_range = (usage.get("ranges") or {}).get("all") if isinstance(usage, dict) else None
-    if isinstance(all_range, dict):
-        all_range["coverage"] = "本年"
-    return usage
+    return _normalize_cursor_usage_events(unique, grok_bot=True)
 
 
 def _grok_bot_provider_data(payload, *, updated=None):
@@ -10993,43 +11112,50 @@ def _normalize_grok_bot_quota(sand_usage, *, user_info=None, identity=None, upda
     }
 
 
-def _grok_bot_quota_from_cursor(cursor_quota):
-    if not isinstance(cursor_quota, dict):
-        return {}
-    source_window = next((window for window in cursor_quota.get("windows", [])
-                          if isinstance(window, dict)
-                          and window.get("id") == "cursor-grok-bot"), None)
-    if source_window is None:
-        return {}
-    window = dict(source_window)
-    window["id"] = "grok-bot-period"
-    window["title"] = "本周期额度"
-    plan = window.pop("detail", None)
-    return {
-        "available": True,
-        "plan": plan,
-        "account": None,
-        "windows": [window],
-        "details": [],
-        "source": "cursor-sand-api",
-        "updated": cursor_quota.get("updated"),
-        "stale": bool(cursor_quota.get("stale")),
-    }
+def _cursor_shared_status(session):
+    return _provider_json_request(
+        "https://cursor.com/api/dashboard/get-sand-usage-status",
+        headers={"Cookie": session["cookie"], "Origin": "https://cursor.com"},
+        method="POST", body={})
+
+
+def _cached_cursor_quota(marker, max_age, *, stale=False):
+    quota = _cached_provider_quota("cursor", marker, max_age, stale=stale)
+    if not quota or not isinstance(quota.get("usage"), dict):
+        return quota
+    # A successful quota refresh must not extend the life of stale events.
+    stamp = quota.get("usage_updated", quota.get("updated"))
+    now = datetime.now().astimezone()
+    if not isinstance(stamp, int) or not 0 <= int(now.timestamp()) - stamp <= _PROVIDER_QUOTA_FALLBACK_TTL:
+        quota.pop("usage")
+        quota["usage_fetch"] = {"status": "unavailable"}
+    elif datetime.fromtimestamp(stamp).date() != now.date():
+        usage = _provider_usage_from_days(quota["usage"].get("days"))
+        usage["ranges"]["all"] = dict(usage["ranges"]["year"], coverage="本年")
+        quota["usage"] = usage
+    return quota
 
 
 def fetch_cursor_quota(session=None, force=False):
     session = session or _cursor_session()
     if not session:
         return {}
-    marker = _provider_credential_marker("cursor-usage-v1", session["marker"])
+    # Older cached account totals may contain Bot events.
+    marker = _provider_credential_marker("cursor-usage-v2", session["marker"])
     if not force:
-        cached = _cached_provider_quota("cursor", marker, _PROVIDER_QUOTA_TTL)
+        cached = _cached_cursor_quota(marker, _PROVIDER_QUOTA_TTL)
         if cached:
             return cached
     headers = {"Cookie": session["cookie"]}
     base = "https://cursor.com"
     try:
-        summary = _provider_json_request(base + "/api/usage-summary", headers=headers)
+        try:
+            sand_usage = _cursor_shared_status(session)
+        except Exception:
+            sand_usage = None
+        unified = isinstance(sand_usage, dict) and sand_usage.get("isUnified") is True
+        # The unified meter is independent of the two legacy billing endpoints.
+        summary = {} if unified else _provider_json_request(base + "/api/usage-summary", headers=headers)
         user_info = None
         try:
             user_info = _provider_json_request(base + "/api/auth/me", headers=headers)
@@ -11038,7 +11164,7 @@ def fetch_cursor_quota(session=None, force=False):
         request_usage = None
         user_id = (user_info or {}).get("sub") if isinstance(user_info, dict) else None
         user_id = user_id or session.get("subject") or session.get("user_id")
-        if isinstance(user_id, str) and user_id:
+        if not unified and isinstance(user_id, str) and user_id:
             user_id = user_id.rsplit("|", 1)[-1]
             from urllib.parse import quote
             try:
@@ -11046,31 +11172,26 @@ def fetch_cursor_quota(session=None, force=False):
                     base + "/api/usage?user=" + quote(user_id, safe=""), headers=headers)
             except Exception:
                 pass
-        sand_usage = None
-        try:
-            sand_usage = _provider_json_request(
-                base + "/api/dashboard/get-sand-usage-status",
-                headers={**headers, "Origin": base}, method="POST", body={})
-        except Exception:
-            pass
-        usage = _provider_usage_from_days({})
-        try:
-            usage = _normalize_cursor_usage_events(_fetch_cursor_usage_events(session))
-        except Exception:
-            pass
         quota = _normalize_cursor_quota(
             summary, request_usage=request_usage, sand_usage=sand_usage,
             user_info=user_info, identity=session)
-        quota["usage"] = usage
+        if not quota:
+            raise ValueError("invalid Grok Build account summary")
+        try:
+            quota["usage"] = _normalize_cursor_usage_events(_fetch_cursor_usage_events(session))
+            quota["usage_fetch"] = {"status": "complete"}
+        except Exception:
+            # A failed page isn't a zero. Reuse only a complete snapshot for
+            # this login, without extending its age.
+            previous = _cached_cursor_quota(marker, _PROVIDER_QUOTA_FALLBACK_TTL) or {}
+            quota["usage_fetch"] = {"status": "unavailable"}
+            if "usage" in previous:
+                quota["usage"] = previous["usage"]
+                quota["usage_updated"] = previous.get("usage_updated", previous["updated"])
         _save_provider_quota_cache("cursor", marker, quota)
-        grok_bot_quota = _normalize_grok_bot_quota(
-            sand_usage, user_info=user_info, identity=session)
-        if grok_bot_quota:
-            _save_provider_quota_cache("grok_bot", marker, grok_bot_quota)
         return quota
     except Exception:
-        fallback = _cached_provider_quota(
-            "cursor", marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
+        fallback = _cached_cursor_quota(marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
         if fallback:
             return fallback
         raise
@@ -11184,6 +11305,8 @@ def fetch_grok_bot_quota(session=None):
     if _IS_WINDOWS:
         # 查询 Grok Bot 自身账号；没有授权时不借用其他应用的账号。
         return native_fallback
+    if session is None and not _provider_quota_enabled("cursor"):
+        return native_fallback
     session = session or _cursor_session()
     if not session:
         return native_fallback
@@ -11191,11 +11314,12 @@ def fetch_grok_bot_quota(session=None):
     cached = _cached_provider_quota("grok_bot", marker, _PROVIDER_QUOTA_TTL)
     if cached:
         return cached
-    cursor_quota = fetch_cursor_quota(session, force=True)
-    cached = _cached_provider_quota("grok_bot", marker, _PROVIDER_QUOTA_TTL)
-    if cached:
-        return cached
-    quota = _grok_bot_quota_from_cursor(cursor_quota)
+    # On platforms without a native helper, ask only for the Bot meter.
+    # An account refresh must never replace the authorized native Bot cache.
+    try:
+        quota = _normalize_grok_bot_quota(_cursor_shared_status(session))
+    except Exception:
+        quota = None
     if quota:
         _save_provider_quota_cache("grok_bot", marker, quota)
         return quota
@@ -13512,6 +13636,8 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     all_scans = {
+        "cursor": scan_cursor_quota,
+        "grok_bot": scan_grok_bot_quota,
         "zed": scan_zed_quota,
         "sub2api": scan_sub2api_quota,
         "zai": scan_zai_quota,
@@ -13520,40 +13646,20 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
         "minimax": scan_minimax_quota,
         "opencode_go": scan_opencode_go_quota,
     }
-    result = {name: {} for name in (*all_scans, "cursor", "grok_bot", "grok")}
+    result = {name: {} for name in (*all_scans, "grok")}
     scans = {name: scan for name, scan in all_scans.items()
              if (name != "opencode_go" or opencode_go_quota) and _provider_quota_enabled(name)}
     scans["grok"] = scan_grok_quota
-    cursor_enabled = _provider_quota_enabled("cursor")
-    grok_bot_enabled = _provider_quota_enabled("grok_bot")
-    if cursor_enabled or grok_bot_enabled:
-        def cursor_bundle():
-            session = _cursor_session()
-            cursor_quota = fetch_cursor_quota(session) \
-                if cursor_enabled and session else {}
-            # Native Grok Bot authorization is always tried first. Its own
-            # fallback can reuse Cursor when the native login is unavailable.
-            grok_bot_quota = fetch_grok_bot_quota() if grok_bot_enabled else {}
-            return cursor_quota, grok_bot_quota
-        scans["cursor_bundle"] = cursor_bundle
     with ThreadPoolExecutor(max_workers=len(scans), thread_name_prefix="tokei-quota") as pool:
         futures = {pool.submit(scan): name for name, scan in scans.items()}
         for future in as_completed(futures):
             name = futures[future]
             try:
                 value = future.result()
-                if name == "cursor_bundle":
-                    cursor_quota, grok_bot_quota = value
-                    if cursor_enabled:
-                        result["cursor"] = cursor_quota
-                    if grok_bot_enabled:
-                        result["grok_bot"] = grok_bot_quota
-                else:
-                    result[name] = value if isinstance(value, dict) else {}
+                result[name] = value if isinstance(value, dict) else {}
             except Exception as error:
                 if errors is not None:
-                    error_name = "cursor" if name == "cursor_bundle" else name
-                    errors[f"{error_name}_quota"] = f"{type(error).__name__}: {error}"
+                    errors[f"{name}_quota"] = f"{type(error).__name__}: {error}"
                 if name == "antigravity":
                     result[name] = {"available": False, "status": "unavailable"}
     return result
@@ -13663,7 +13769,8 @@ def scan_grok(bounds, cache=None):
             for model, usage in (day.get("models") or {}).items():
                 _add_model_usage(bucket["models"], model, usage.get("in", 0),
                                  usage.get("out", 0), usage.get("cr", 0), usage.get("cw", 0),
-                                 usage.get("reason", 0), usage.get("cost", 0))
+                                 usage.get("reason", 0), usage.get("cost", 0),
+                                 requests=usage.get("requests", 0), request_tokens=usage.get("request_tokens", 0))
             if day.get("perf"):
                 _perf_merge(bucket.setdefault("perf", {}), day["perf"])
             bucket["usage_calls"] += int(day.get("calls", 0) or 0)
@@ -19249,10 +19356,22 @@ def scan_qwencode(bounds, cache):
 # protocol 1 使用主 wire 中的 StatusUpdate/SubagentEvent；protocol 1.5 把每个
 # Agent 的 usage.record 独立写入 agents/*/wire.jsonl。两者都只读 session 目录，
 # 不扫描 server/events 镜像，避免重复累计。
-_KIMI_PARSER_VERSION = 3
+_KIMI_PARSER_VERSION = 4
 
 
-def _kimi_roots():
+def _kimi_desktop_home():
+    """Kimi Desktop runs a separate Kimi Code instance under its app data."""
+    if _IS_WINDOWS:
+        base = APPDATA
+    elif _IS_LINUX:
+        base = _linux_xdg_path("XDG_CONFIG_HOME")
+    else:
+        base = os.path.join(HOME, "Library", "Application Support")
+    return os.path.join(base, "kimi-desktop", "daimon-share", "daimon",
+                        "runtime", "kimi-code", "home")
+
+
+def _kimi_roots(*, include_desktop=False):
     configured = (os.environ.get("TOKEI_KIMI_DIR") or os.environ.get("KIMI_CODE_HOME")
                   or os.environ.get("KIMI_SHARE_DIR"))
     if configured:
@@ -19262,6 +19381,10 @@ def _kimi_roots():
         candidates = [KIMI_CODE_DIR]
     else:
         candidates = [_KIMI_CODE_DEFAULT_DIR, _KIMI_CODE_LEGACY_DIR]
+        if include_desktop:
+            # Desktop contributes only session counters. Never use its login
+            # or key for the independent CLI subscription query.
+            candidates.append(_kimi_desktop_home())
     roots = []
     seen = set()
     for candidate in candidates:
@@ -19311,8 +19434,9 @@ def _kimi_amount(value):
     if isinstance(value, bool) or value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -19413,11 +19537,12 @@ def _kimi_live_to_limits(data):
         return None
     pools = data.get("usages") if isinstance(data.get("usages"), dict) else {}
     five_hour = _kimi_ratio_slot(pools.get("limit_5h"))
-    subscription = next((slot for slot in (
-        _kimi_ratio_slot(pools.get("limit_month_total")),
-        _kimi_ratio_slot(pools.get("limit_month")),
-        _kimi_ratio_slot(pools.get("limit_7d")),
-    ) if slot), None)
+    month = (_kimi_ratio_slot(pools.get("limit_month_total"))
+             or _kimi_ratio_slot(pools.get("limit_month")))
+    week = _kimi_ratio_slot(pools.get("limit_7d"))
+    # Keep the existing subscription meter for the menu bar. Only a named
+    # pool establishes the period; a reset timestamp alone does not.
+    subscription = month or week
     if not five_hour:
         for item in data.get("limits") or []:
             if not isinstance(item, dict):
@@ -19435,6 +19560,8 @@ def _kimi_live_to_limits(data):
         "limit_id": "kimicode",
         "five_hour": five_hour,
         "subscription": subscription,
+        "subscription_period": "month" if month else "week" if week else None,
+        "additional_week": week if month else None,
         "plan": membership.get("level"),
         "user_id": user.get("userId"),
     }
@@ -19442,7 +19569,7 @@ def _kimi_live_to_limits(data):
 
 def _kimi_limits_have_active_window(limits, now_epoch=None):
     now = float(now_epoch if now_epoch is not None else datetime.now().timestamp())
-    for key in ("five_hour", "subscription"):
+    for key in ("five_hour", "subscription", "additional_week"):
         slot = (limits or {}).get(key) or {}
         reset = slot.get("resets_at")
         try:
@@ -19462,7 +19589,7 @@ def _kimi_limits_exhausted_reset_at(limits, now_epoch=None):
         return None
     now = float(now_epoch if now_epoch is not None else datetime.now().timestamp())
     exhausted_resets = []
-    for slot_key in ("five_hour", "subscription"):
+    for slot_key in ("five_hour", "subscription", "additional_week"):
         slot = (limits or {}).get(slot_key) or {}
         used = slot.get("used_percent")
         reset = slot.get("resets_at")
@@ -19583,8 +19710,11 @@ def _kimi_quota_values(limits, now_epoch=None, updated_at=None):
     所以翻篇一律标 stale —— 宁可说不知道,也不谎报满额。
     """
     values = {"p5": None, "pw": None, "r5": None, "rw": None,
-              "p5_stale": False, "pw_stale": False}
-    mapping = (("five_hour", "p5", "r5"), ("subscription", "pw", "rw"))
+              "p5_stale": False, "pw_stale": False,
+              "p7": None, "r7": None, "p7_stale": False,
+              "subscription_period": (limits or {}).get("subscription_period")}
+    mapping = (("five_hour", "p5", "r5"), ("subscription", "pw", "rw"),
+               ("additional_week", "p7", "r7"))
     for slot_key, pct_key, reset_key in mapping:
         slot = (limits or {}).get(slot_key) or {}
         if not slot:
@@ -19601,7 +19731,7 @@ def _kimi_quota_values(limits, now_epoch=None, updated_at=None):
         if values[pct_key] is None:
             continue
         reset = values[reset_key]
-        if reset and now > float(reset):
+        if reset and now >= float(reset):
             values[pct_key + "_stale"] = True
         elif updated_age is not None and updated_age > _KIMI_QUOTA_STALE_AFTER:
             values[pct_key + "_stale"] = True
@@ -19614,13 +19744,14 @@ def _kimi_wire_groups():
     protocol 1 只写会话根 wire.jsonl,protocol 1.5 写 agents/<agent>/wire.jsonl。
     过渡版本可能两者并存,所以两类都要交给上层,由记录级去重决定谁算谁不算。"""
     groups = []
-    for root in _kimi_roots():
-        sessions_dir = os.path.join(root, "sessions")
+    for root in _kimi_roots(include_desktop=True):
+        sessions_dir = glob.escape(os.path.join(root, "sessions"))
         for session_dir in glob.glob(os.path.join(sessions_dir, "*", "*")):
             if not os.path.isdir(session_dir):
                 continue
             agent_wires = sorted(os.path.abspath(path) for path in glob.glob(
-                os.path.join(session_dir, "agents", "*", "wire.jsonl")))
+                os.path.join(glob.escape(session_dir), "agents", "*", "wire.jsonl"))
+                if os.path.isfile(path))
             root_wire = os.path.join(session_dir, "wire.jsonl")
             root_wire = os.path.abspath(root_wire) if os.path.isfile(root_wire) else None
             if agent_wires or root_wire:
@@ -19637,11 +19768,31 @@ def _kimi_wire_files(groups=None):
     return sorted(files)
 
 
-def _kimi_mirror_sources(groups):
-    """→ {根 wire: (同会话的 agent wire...)},只含两者并存的会话。"""
-    return {root_wire: tuple(agent_wires)
-            for agent_wires, root_wire in groups
-            if root_wire and agent_wires}
+def _kimi_wire_index(groups, projects):
+    """Index each session once. A desktop copy can have a different directory
+    but the same state.json ID as its CLI source."""
+    contexts = {}
+    sessions = {}
+    for agents, root in groups:
+        context = _kimi_wire_context(agents[0] if agents else root, projects)
+        wires, roots = sessions.setdefault(context["sid"], ({}, []))
+        for path in agents:
+            agent = os.path.basename(os.path.dirname(path))
+            contexts[path] = dict(context, agent=agent)
+            wires.setdefault(agent, []).append(path)
+        if root:
+            contexts[root] = dict(context, agent="main")
+            roots.append(root)
+    mirrors = {}
+    for wires, roots in sessions.values():
+        for paths in wires.values():
+            for index in range(1, len(paths)):
+                mirrors[paths[index]] = tuple(paths[:index])
+        agents = [path for paths in wires.values() for path in paths]
+        for index, root in enumerate(roots):
+            if agents or index:
+                mirrors[root] = tuple(agents + roots[:index])
+    return contexts, mirrors
 
 
 def _kimi_group_signature(paths):
@@ -19743,6 +19894,29 @@ def _kimi_datetime(record, key):
         return parsed.astimezone() if parsed is not None else None
 
 
+def _kimi_step_metrics(day, step, record, dt, model, out):
+    """Attach timing only to the adjacent, accepted usage row of this agent."""
+    if not step or record.get("usageScope") != "turn":
+        return
+    end, event, tools = step
+    if (end is None or not 0 <= (dt - end).total_seconds() <= 1
+            or event.get("finishReason") not in ("tool_use", "end_turn", "max_tokens", None)
+            or event.get("usage") != record["usage"]):
+        return
+    if tools is not None:
+        day["tool_calls"] = day.get("tool_calls", 0) + tools
+    # step.end is persisted *after* tools finish. Its wall time can overstate
+    # generation by minutes. Use only Kimi's own recorded model timings.
+    decode = _provider_number(event.get("llmServerDecodeMs"))
+    stream = _provider_number(event.get("llmStreamDurationMs"))
+    if (decode is None or decode <= 0 or
+            (event.get("llmStreamDurationMs") is not None and (stream is None or decode > stream + 5))):
+        return
+    ttft = _provider_number(event.get("llmFirstTokenLatencyMs"))
+    _perf_add(day.setdefault("perf", {}), model, out, decode / 1000,
+              ttft / 1000 if ttft and ttft > 0 else None)
+
+
 def _scan_kimi_wire(path, exclude=None, seen=None):
     """exclude:记录键多重集,命中就跳过并抵扣(根 wire 去掉 agent wire 的镜像)。
     seen:传进来就把本文件的记录键计进去,供上层构造 exclude。
@@ -19754,17 +19928,41 @@ def _scan_kimi_wire(path, exclude=None, seen=None):
     seen_messages = set()
     # 绝大多数会话没有根 wire 镜像,这时一条记录键都不用建。
     track = exclude is not None or seen is not None
+    pending = active = None
+    tool_ids = set()
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as fh:
             for line in fh:
+                step, pending = pending, None
                 if ('"usage.record"' not in line and '"StatusUpdate"' not in line
-                        and '"SubagentEvent"' not in line):
+                        and '"SubagentEvent"' not in line and '"step.end"' not in line
+                        and '"step.begin"' not in line and '"tool.call"' not in line):
                     continue
                 try:
                     record = json.loads(line)
                 except (TypeError, ValueError):
                     continue
                 if not isinstance(record, dict):
+                    continue
+                if record.get("type") == "context.append_loop_event":
+                    event = record.get("event")
+                    if not isinstance(event, dict):
+                        continue
+                    kind = event.get("type")
+                    if kind == "step.begin":
+                        active = event
+                        tool_ids.clear()
+                    elif kind == "tool.call" and active and active.get("uuid") == event.get("stepUuid"):
+                        tool_id = event.get("toolCallId")
+                        if isinstance(tool_id, str) and tool_id:
+                            tool_ids.add(tool_id)
+                    elif kind == "step.end":
+                        linked = (active and active.get("uuid") and active.get("turnId")
+                                  and active.get("step") is not None
+                                  and active.get("turnId") == event.get("turnId")
+                                  and active.get("step") == event.get("step"))
+                        pending = (_kimi_datetime(record, "time"), event, len(tool_ids) if linked else None)
+                        active = None
                     continue
                 if record.get("type") == "usage.record":
                     usage = record.get("usage")
@@ -19790,7 +19988,8 @@ def _scan_kimi_wire(path, exclude=None, seen=None):
                         if seen is not None:
                             seen[key] = seen.get(key, 0) + 1
                     day = days.setdefault(dt.date().isoformat(), _empty_token_day())
-                    _add_token_usage(day, inp, out, cr, cw, model=model)
+                    _add_token_usage(day, inp, out, cr, cw, model=model, requests=1)
+                    _kimi_step_metrics(day, step, record, dt, model, out)
                     day["hours"][dt.hour] += inp + out + cr + cw
                     continue
 
@@ -19845,8 +20044,7 @@ def scan_kimicode(bounds, cache):
             fc.clear()
             cache["_dirty"] = True
 
-    projects = _kimi_project_map()
-    mirrors = _kimi_mirror_sources(groups)
+    contexts, mirrors = _kimi_wire_index(groups, _kimi_project_map())
     stale = set(fc)
     changed = False
     for path in files:
@@ -19858,10 +20056,10 @@ def scan_kimicode(bounds, cache):
         signature = f"{stat.st_mtime_ns}:{stat.st_size}"
         mirror_of = mirrors.get(path)
         if mirror_of:
-            # 排除表来自 agent wire,它们一变根 wire 就得重算,否则镜像抵扣会错位。
+            # 任何镜像来源变化后都要重新抵扣，包括从 CLI 复制到桌面端的会话。
             signature = f"{signature}:{_kimi_group_signature(mirror_of)}"
         entry = fc.get(path)
-        context = _kimi_wire_context(path, projects)
+        context = contexts[path]
         if (not isinstance(entry, dict) or entry.get("sig") != signature
                 or entry.get("parser_version") != _KIMI_PARSER_VERSION):
             fc[path] = {
@@ -19894,6 +20092,9 @@ def scan_kimicode(bounds, cache):
             except (TypeError, ValueError):
                 continue
             _merge_live_token_day(live_days.setdefault(day_key, _empty_token_day()), day)
+            if day.get("tool_calls"):
+                target = live_days[day_key]
+                target["tool_calls"] = target.get("tool_calls", 0) + day["tool_calls"]
             session = entry.get("sid") or path
             live_sessions.setdefault(day_key, set()).add(session)
             project = entry.get("proj")
@@ -19913,6 +20114,9 @@ def scan_kimicode(bounds, cache):
         for range_key in classify_date(local_day, bounds):
             _merge_token_day(B[range_key], day)
             B[range_key]["sessions"].update(day.get("sessions", []))
+            if day.get("tool_calls"):
+                target = B[range_key]
+                target["tool_calls"] = target.get("tool_calls", 0) + day["tool_calls"]
     if changed:
         cache["_dirty"] = True
     return {"ranges": B}
@@ -21434,6 +21638,39 @@ def scan_claude_plan():
     return quota
 
 
+def _gemini_range_models(usage_by_model):
+    grouped = {}
+    fields = ("in", "out", "cached", "thoughts", "cost")
+
+    def group_key(model):
+        normalized = _normalize(model) or ""
+        bare = normalized.rsplit("/", 1)[-1]
+        reference = _override_alias(model)
+        if reference == _ANTIGRAVITY_EFFORT_ALIASES.get(bare) and reference is not None:
+            return reference
+        if reference and bare in _ANTIGRAVITY_MODEL_ALIASES:
+            return bare
+        return normalized if normalized in _ANTIGRAVITY_PRICING_MODELS else model
+
+    for model, usage in usage_by_model.items():
+        bucket = grouped.setdefault(group_key(model), dict.fromkeys(fields, 0))
+        for key in fields:
+            value = (max(usage["in"] - usage["cached"], 0) if key == "in" else usage[key])
+            bucket[key] += value
+    models = []
+    for model, usage in sorted(grouped.items(), key=lambda item: -item[1]["cost"]):
+        price = gemini_price(model)
+        row = {"name": nice_model(model), **usage, "pin": price["in"],
+               "pout": price["out"], "pcr": price["cache_read"]}
+        # The formatter shortens "Claude Opus 5.5" to "Opus 5.5".
+        # Repricing and device snapshots need the verified ID, not that label.
+        identity = _override_alias(model) or _normalize(model)
+        if _in_catalog(identity):
+            row["model_id"] = identity
+        models.append(row)
+    return models, group_key
+
+
 def compute(local_only=False, *, opencode_go_quota=False):
     return _scan_usage(local_only=local_only, opencode_go_quota=opencode_go_quota)
 
@@ -21524,35 +21761,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     def gemini_range(b):
         # tokens.input 含 cached,展示口径与 Codex 一致:输入=非缓存部分
         hit = (b["cached"] / b["in"] * 100) if b["in"] else 0.0
-        grouped = {}
-        fields = ("in", "out", "cached", "thoughts", "cost")
-
-        def group_key(model):
-            normalized = _normalize(model) or ""
-            bare = normalized.rsplit("/", 1)[-1]
-            reference = _override_alias(model)
-            if reference == _ANTIGRAVITY_EFFORT_ALIASES.get(bare) and reference is not None:
-                return reference
-            if reference and bare in _ANTIGRAVITY_MODEL_ALIASES:
-                return bare
-            return normalized if normalized in _ANTIGRAVITY_PRICING_MODELS else model
-
-        for model, usage in b["models"].items():
-            bucket = grouped.setdefault(group_key(model), dict.fromkeys(fields, 0))
-            for key in fields:
-                value = (max(usage["in"] - usage["cached"], 0) if key == "in" else usage[key])
-                bucket[key] += value
-        models = []
-        for model, usage in sorted(grouped.items(), key=lambda item: -item[1]["cost"]):
-            price = gemini_price(model)
-            row = {"name": nice_model(model), **usage, "pin": price["in"],
-                   "pout": price["out"], "pcr": price["cache_read"]}
-            # The formatter shortens "Claude Opus 5.5" to "Opus 5.5".
-            # Repricing and device snapshots need the verified ID, not that label.
-            identity = _override_alias(model) or _normalize(model)
-            if _in_catalog(identity):
-                row["model_id"] = identity
-            models.append(row)
+        models, group_key = _gemini_range_models(b["models"])
         return {"hit": hit, "in": max(b["in"] - b["cached"], 0), "out": b["out"],
                 "cached": b["cached"], "thoughts": b["thoughts"], "cost": b["cost"],
                 "models": models, "sessions": len(b["sessions"]),
@@ -21687,6 +21896,12 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     ocranges = {k: token_usage_range(ocode["ranges"][k]) for k in RANGE_KEYS}
     qwcranges = {k: token_usage_range(qwc["ranges"][k]) for k in RANGE_KEYS}
     kimiranges = {k: token_usage_range(kimi["ranges"][k]) for k in RANGE_KEYS}
+    for key, row in kimiranges.items():
+        if (row["models"] and all(m.get("requests") for m in row["models"])
+                and sum(map(token_total, row["models"])) == token_total(row)):
+            row["requests"] = sum(m["requests"] for m in row["models"])
+        if kimi["ranges"][key].get("tool_calls"):
+            row["tool_calls"] = kimi["ranges"][key]["tool_calls"]
     museranges = {k: token_usage_range(muse["ranges"][k]) for k in RANGE_KEYS}
 
     cmdcranges = {k: token_usage_range(cmdcode["ranges"][k]) for k in RANGE_KEYS}
@@ -21732,7 +21947,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
         _merge_grok_bot_provider_days(cache, provider_quotas, grok_bot_cache_key)
         _save_scan_cache(cache)
         codex_reset_cards = _safe_scan(
-            "codex_reset_cards", fetch_codex_reset_cards, lambda: {}, errors) or {}
+            "codex_reset_cards", lambda: fetch_codex_reset_cards(quota=quota), lambda: {}, errors) or {}
 
     result = {
         "claude": {
@@ -21852,10 +22067,8 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
         },
         "kimicode": {
             "ranges": kimiranges,
-            "p5": kimi_quota["p5"], "pw": kimi_quota["pw"],
-            "r5": kimi_quota["r5"], "rw": kimi_quota["rw"],
+            **kimi_quota,
             "q_updated": int(kimi_updated) if kimi_updated else None,
-            "p5_stale": kimi_quota["p5_stale"], "pw_stale": kimi_quota["pw_stale"],
             "plan": kimi_plan,
         },
         "musecode": {
@@ -21881,11 +22094,14 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     return result
 
 
-def _recalc_costs(result):
+# Grok and DeepSeek have per-request pricing that cannot be recovered from an annual aggregate.
+_ANNUAL_MODEL_TOOLS = ("gemini", "hermes", "zcode", "mimocode", "workbuddy", "workbuddy_ai",
+                       "codebuddy", "qwencode", "devin", "minimax")
+
+
+def _recalc_costs(result, *, round_totals=True):
     """只重算缺少权威账单的工具；已有日志成本的工具保留原值。"""
-    for tool_key in ("gemini", "grok", "hermes", "zcode", "mimocode", "workbuddy",
-                     "workbuddy_ai", "codebuddy",
-                     "deepseek_harness", "qwencode", "devin", "minimax"):
+    for tool_key in (*_ANNUAL_MODEL_TOOLS, "grok", "deepseek_harness"):
         tool = result.get(tool_key)
         if not tool or "ranges" not in tool:
             continue
@@ -21970,14 +22186,14 @@ def _recalc_costs(result):
                     cr = m.get("cr", 0)
                     cw = m.get("cw", 0)
                     cost = ti / 1e6 * p["in"] + to / 1e6 * p["out"] + cr / 1e6 * p["cache_read"] + cw / 1e6 * p["cache_write"]
-                m["cost"] = round(cost, 6)
+                m["cost"] = round(cost, 6) if round_totals else cost
                 m["pin"] = p["in"]
                 m["pout"] = p["out"]
                 # 缓存读往往占 Token 的绝大部分，单价标签得把它也写出来，否则按
                 # 输入 / 输出价比较两个模型会得出反直觉的结论。
                 m["pcr"] = p.get("cache_read", 0)
                 total_cost += cost
-            r["cost"] = round(total_cost, 6)
+            r["cost"] = round(total_cost, 6) if round_totals else total_cost
 
 
 _TOKEI_CONFIG = os.path.join(HOME, ".tokei", "config.json")
@@ -22067,8 +22283,8 @@ def _sync_safe_usage_payload(payload):
     kimi = snapshot.get("kimicode")
     if isinstance(kimi, dict):
         kimi = dict(kimi)
-        for key in ("p5", "pw", "r5", "rw", "q_updated",
-                    "p5_stale", "pw_stale", "plan"):
+        for key in ("p5", "pw", "r5", "rw", "q_updated", "p7", "r7", "p7_stale",
+                    "p5_stale", "pw_stale", "plan", "subscription_period"):
             kimi.pop(key, None)
         snapshot["kimicode"] = kimi
     # Grok Bot has no account label in its normalized output. Its official
@@ -22098,10 +22314,15 @@ def _write_configured_sync_snapshot(d):
         cache = _load_scan_cache()
     codex_days = _codex_accounted_day_pools(cache)
     project_days = _project_day_names(cache)
+    # Resolve each tool/day once, then slice those same records for all five summaries.
+    summaries = dict.fromkeys(("all", "1d", "7d", "30d", "365d"))
+    daily = build_daily_costs("all", refresh=False, _cache=cache, _codex_days=codex_days,
+                              _summaries=summaries)
     snapshot["_dashboard"] = {
-        "daily": build_daily_costs("all", refresh=False, _cache=cache, _codex_days=codex_days).get("daily", []),
-        "wrapped": {p: build_wrapped(p, refresh=False, _cache=cache, _codex_days=codex_days, _project_days=project_days)
-                    for p in ["all", "1d", "7d", "30d", "365d"]},
+        "daily": daily["daily"],
+        "wrapped": {p: build_wrapped(p, refresh=False, _cache=cache, _codex_days=codex_days,
+                                     _project_days=project_days, _summary=summary)
+                    for p, summary in summaries.items()},
     }
     return _write_sync_snapshot(sync_dir, device_id, snapshot)
 
@@ -22119,11 +22340,126 @@ def _pricing_metadata():
             "official_count": official.get("count", 0)}
 
 
+# The home invitation and fixed-year receipt include the same device tools.
+# Account feeds (Grok Bot and the separate Build account) are never additive.
+_LEDGER_COST_COLUMNS = frozenset((
+    "claude", "codex", "codex_reserve", "gemini", "grok", "hermes", "openclaw", "zcode",
+    "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
+    "deepseek_harness",
+    "opencode", "qwencode", "musecode", "cmdcode", "copilot", "prime_agent"))
+
+def _round_usd(total):
+    # Use decimal half-up cents like the desktop formatters. A tiny
+    # positive charge must still reach the UI for the <US$0.01 label.
+    if total < 0.005 or total >= 1e14:
+        return total
+    from decimal import Decimal, ROUND_HALF_UP
+    return float(Decimal(str(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _annual_tool_usd(tool, rows, recorded, tokens=None, *, priced_models=None):
+    """Use card rates only for fully attributable tool/day records.
+    Keep the ledger intact, including any historical amount without evidence.
+    """
+    if not rows or tool not in _ANNUAL_MODEL_TOOLS:
+        return recorded
+    fields = (("in", "out", "cached", "thoughts", "cost") if tool == "gemini"
+              else ("in", "out", "cr", "cw", "reason", "cost"))
+    grouped = {}
+    try:
+        if tokens is not None and sum(_ledger_token_sum(row, tool) for row in rows) != tokens:
+            return recorded
+        for row in rows:
+            models = row.get("models")
+            if models is None and tool in ("workbuddy", "workbuddy_ai", "codebuddy") and row.get("model"):
+                # Live WorkBuddy rows represent a single request.
+                models = {row["model"]: row}
+            if not isinstance(models, dict) or row.get("cost_cny"):
+                return recorded
+            # Match each component: equal totals can hide very different cache prices.
+            for field in fields:
+                total = math.fsum(m.get(field, 0) for m in models.values())
+                if not math.isclose(total, row.get(field, 0), rel_tol=1e-12, abs_tol=1e-8):
+                    return recorded
+            for name, usage in models.items():
+                if not isinstance(name, str) or not name or usage.get("cost_cny"):
+                    return recorded
+                agg = grouped.setdefault(name, dict.fromkeys(fields, 0))
+                for key in fields:
+                    value = usage.get(key, 0)
+                    if type(value) not in (float, int) or not 0 <= value < math.inf:
+                        return recorded
+                    agg[key] += value
+        if not grouped or not math.isclose(math.fsum(m["cost"] for m in grouped.values()), recorded,
+                                           rel_tol=1e-12, abs_tol=1e-8):
+            return recorded
+        if tool == "gemini":
+            models, _ = _gemini_range_models(grouped)
+        else:
+            models = (_format_devin_models if tool == "devin" else _format_token_models)(grouped)
+        result = {"models": models}
+        _recalc_costs({tool: {"ranges": {"year": result}}}, round_totals=False)
+        price = result["cost"]
+        if not math.isfinite(price) or price < 0 or (price == 0 and recorded > 0):
+            return recorded
+        if priced_models is not None:
+            priced_models.extend(models)
+        return price
+    except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+        return recorded
+
+
+def _annual_estimate(ledger, today):
+    """Use only in-memory daily records and the local pricing catalog."""
+    if today.month != 12 and not (today.month == 1 and today.day <= 7):
+        return None
+    year = today.year - (today.month == 1)
+    tools = ledger.get("tools") if isinstance(ledger, dict) else None
+    if not isinstance(tools, dict):
+        return None
+    usd, cny = [], []
+    prefix = f"{year}-"
+    for tool in _LEDGER_COST_COLUMNS:
+        days = tools.get(tool)
+        if not isinstance(days, dict):
+            continue
+        for key, row in days.items():
+            if (not isinstance(key, str) or not key.startswith(prefix) or len(key) != 10
+                    or not isinstance(row, dict)):
+                continue
+            try:
+                when = date.fromisoformat(key)
+            except ValueError:
+                continue
+            if when > today or when.isoformat() != key:
+                continue
+            amount = row.get("cost", 0)
+            if type(amount) not in (float, int) or not 0 <= amount < math.inf:
+                amount = 0
+            if tool in _ANNUAL_MODEL_TOOLS:
+                amount = _annual_tool_usd(tool, [row], amount)
+            if amount > 0:
+                usd.append(amount)
+            if tool in ("deepseek_harness", "opencode"):
+                amount = row.get("cost_cny")
+                if type(amount) in (float, int) and 0 < amount < math.inf:
+                    cny.append(amount)
+    if not usd and not cny:
+        return None
+    try:
+        return {"year": year, "cost": _round_usd(math.fsum(usd)), "cost_cny": math.fsum(cny)}
+    except OverflowError:
+        return None
+
+
 def main_json():
     local_only = "--local-only" in sys.argv
     d = compute(local_only=local_only, opencode_go_quota=not local_only)
     d["_pricing"] = _pricing_metadata()
-    print(json.dumps(d, ensure_ascii=False))
+    # Keep the optional local hint out of shared snapshots and pricing requests.
+    hint = (_annual_estimate(_LEDGER_CACHE.get("data"), date.today())
+            if "--no-sync-snapshot" in sys.argv else None)
+    print(json.dumps({**d, "_annual_estimate": hint} if hint else d, ensure_ascii=False))
     if "--no-sync-snapshot" not in sys.argv:
         _write_configured_sync_snapshot(d)
     if not local_only:
@@ -23084,7 +23420,7 @@ def _cursor_receipt_days(cache, cutoff, years=None):
     return selected
 
 
-def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None, _years=None):
+def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None, _years=None, _summaries=None):
     """按天+按模型的成本 JSON 数据,从扫描缓存聚合。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -23093,6 +23429,12 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
     days = {}
     models = {}
     live_tool_tokens = {}   # {day: {ledger工具名: 实时token}},供账本逐工具高水位合并
+    # Today's on-disk ledger may lag the scan by ten minutes. Retain references
+    # to the same model records used by the daily token counts for repricing.
+    price_days = {}
+
+    def remember_price(tool, dk, row):
+        price_days.setdefault(tool, {}).setdefault(dk, []).append(row)
 
     def outside_period(dk, row, tool=None):
         if cutoff and dk < cutoff:
@@ -23195,6 +23537,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
         d = days.setdefault(dk, _empty())
         d["gemini"] += day.get("cost", 0)
         _add_day_tokens(d, dk, "gemini", _gemini_token_total(day))
+        remember_price("gemini", dk, day)
         for model_name, usage in day.get("models", {}).items():
             cached = min(int(usage.get("cached", 0) or 0), int(usage.get("in", 0) or 0))
             name = f"{nice_model(model_name)} (Gemini)"
@@ -23285,6 +23628,8 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
             d = days.setdefault(dk, _empty())
             d[tool_key] += day_data.get("cost", 0)
             _add_day_tokens(d, dk, tool_key, token_total(day_data))
+            if tool_key in _ANNUAL_MODEL_TOOLS:
+                remember_price(tool_key, dk, day_data)
             for mn, mv in day_data.get("models", {}).items():
                 name = f"{nice_model(mn)} ({suffix})"
                 model = models.setdefault(name, {"cost": 0.0, "in": 0, "out": 0,
@@ -23311,6 +23656,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
             if tool_key == "codebuddy":
                 d["cb_credits"] += record.get("credits", 0)
             _add_day_tokens(d, dk, tool_key, token_total(record))
+            remember_price(tool_key, dk, record)
             name = f"{nice_model(record.get('model', 'unknown'))} ({suffix})"
             m = models.setdefault(name, {"cost": 0.0, "in": 0, "out": 0, "cr": 0,
                                          "cw": 0, "reason": 0, "credits": 0.0,
@@ -23416,6 +23762,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
             d = days.setdefault(dk, _empty())
             d["hermes"] += day.get("cost", 0)
             _add_day_tokens(d, dk, "hermes", token_total(day))
+            remember_price("hermes", dk, day)
             for mn, mv in day.get("models", {}).items():
                 name = f"{nice_model(mn)} (Hermes)"
                 model = models.setdefault(
@@ -23490,11 +23837,6 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
     # 同一份数据的存档与实时绝不相加:cost 直接与该工具当日成本列取 max;
     # tokens 列只补"账本白名单token(_ledger_token_sum) 超出该工具当日实时token"的差额。
     # 输出结构保持完全不变(qoderwork/qoder_ide/qodercli 无成本列,只参与 token 合并)。
-    _LEDGER_COST_COLUMNS = frozenset((
-        "claude", "codex", "codex_reserve", "gemini", "grok", "hermes", "openclaw", "zcode",
-        "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
-        "deepseek_harness",
-        "opencode", "qwencode", "musecode", "cmdcode", "copilot", "prime_agent"))
     for tool, tool_days in _load_ledger().get("tools", {}).items():
         if tool == "cursor" or not isinstance(tool_days, dict):
             continue
@@ -23524,6 +23866,10 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
                 continue
             d = days.setdefault(dk, _empty())
             live_tok = live_tool_tokens.get(dk, {}).get(tool, 0)
+            if tool in _ANNUAL_MODEL_TOOLS and ledger_tok >= live_tok:
+                # Choose one source per day. Never append a retained copy to
+                # live records. Inconsistent components keep the recorded USD.
+                price_days.setdefault(tool, {})[dk] = [day]
             if ledger_tok > live_tok:
                 _add_day_tokens(d, dk, tool, ledger_tok - live_tok)
             if column and ledger_cost > d[column]:
@@ -23539,15 +23885,19 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
         _add_day_tokens(d, dk, "cursor", _provider_usage_int(day["tokens"]))
         d["cursor"] = max(0.0, _provider_number(day.get("cost")) or 0.0)
 
-    codex_total = sum(d["codex"] for d in days.values())
-    codex_in = sum(d["x_in"] for d in days.values())
-    codex_out = sum(d["x_out"] for d in days.values())
-    codex_reason = sum(d["x_reason"] for d in days.values())
-    # Never label unattributed history as a particular GPT model in a shared year review.
-    if (not isinstance(cutoff, _DayWindow) and codex_total > 0
-            and not any(v.get("tool") == "codex" for v in models.values())):
-        models["GPT-5.5 (Codex)"] = {"cost": round(codex_total, 2), "in": codex_in, "out": codex_out,
-                                      "reason": codex_reason, "tool": "codex"}
+    # Price once per tool/day, before slicing into periods. An incomplete
+    # historical day must not invalidate verified prices on other days.
+    priced_models = {}
+    for tool, rows_by_day in price_days.items():
+        priced_models[tool] = []
+        for dk, rows in rows_by_day.items():
+            tokens = live_tool_tokens.get(dk, {}).get(tool, 0)
+            days[dk][tool] = _annual_tool_usd(tool, rows, days[dk][tool], tokens,
+                                              priced_models=priced_models[tool])
+    cost_columns = _LEDGER_COST_COLUMNS | {"cursor"}
+    day_usd = {dk: math.fsum(row[tool] for tool in cost_columns) for dk, row in days.items()}
+
+    # Old snapshots with only a Codex total cannot identify a specific GPT model.
     reserve_total = sum(d["codex_reserve"] for d in days.values())
     if reserve_total > 0 and not any(
             v.get("tool") == "codex_reserve" for v in models.values()):
@@ -23580,14 +23930,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
               "copilot": round(v["copilot"], 2),
               "prime_agent": round(v["prime_agent"], 2),
               **({"cursor": round(v["cursor"], 2)} if isinstance(cutoff, _DayWindow) else {}),
-              "total": round(v["claude"] + v["codex"] + v["codex_reserve"]
-                             + v["gemini"] + v["grok"] + v["zcode"]
-                             + v["mimocode"] + v["deveco"] + v["pi"] + v["workbuddy"] + v["workbuddy_ai"]
-                             + v["codebuddy"]
-                             + v["deepseek_harness"] + v["opencode"] + v["qwencode"]
-                             + v["kimicode"] + v["musecode"] + v["cmdcode"] + v["copilot"]
-                             + v["prime_agent"] + v["hermes"]
-                             + v["openclaw"] + v["devin"] + v["minimax"] + v["cursor"], 2),
+              "total": _round_usd(day_usd[dk]),
               "c_in": v["c_in"], "c_out": v["c_out"], "c_cr": v["c_cr"], "c_cw": v["c_cw"],
               "x_in": v["x_in"], "x_out": v["x_out"], "x_cached": v["x_cached"], "x_reason": v["x_reason"],
               "xr_in": v["xr_in"], "xr_out": v["xr_out"],
@@ -23614,6 +23957,61 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
             return _muse_token_total(v)
         return v["in"] + v["out"] + v.get("cr", 0) + v.get("cw", 0) + v.get("reason", 0)
 
+    # Reuse the card's priced model rows only when they explain every
+    # component of the original group. Never spread a difference across models.
+    def verified_prices(tool, group, total):
+        rows = priced_models.get(tool)
+        if not rows:
+            return None
+        if not math.isclose(math.fsum(m["cost"] for m in rows), total, rel_tol=1e-12, abs_tol=1e-8):
+            return None
+        label, sep, suffix = next(iter(group)).rpartition(" (")
+        if not (label and sep and suffix.endswith(")")):
+            return None
+        fields = {"cr": "cached", "reason": "thoughts"} if tool == "gemini" else {}
+        billed = {}
+        for row in rows:
+            name = row["name"] + sep + suffix
+            entry = billed.setdefault(name, dict.fromkeys((*TOKEN_FIELDS, "cost"), 0))
+            entry["tool"] = tool
+            for field in (*TOKEN_FIELDS, "cost"):
+                entry[field] += row.get(fields.get(field, field), 0)
+        for key in TOKEN_FIELDS:
+            if sum(m.get(key, 0) for m in group.values()) != sum(m[key] for m in billed.values()):
+                return None
+        for name, entry in group.items():
+            if entry.get("credits"):
+                if name not in billed or model_tokens(entry) != model_tokens(billed[name]):
+                    return None
+                billed[name]["credits"] = entry["credits"]
+        return billed
+
+    # Retained per-request amounts can differ from historical model rows.
+    # Keep attributable tokens, but never rank or display an unreconciled price.
+    suspect_costs = set()
+    by_tool = {}
+    for name, entry in models.items():
+        by_tool.setdefault(entry["tool"], {})[name] = entry
+    for tool, group in by_tool.items():
+        if tool not in _LEDGER_COST_COLUMNS:
+            continue
+        tokens = sum(items.get(tool, 0) for items in live_tool_tokens.values())
+        attributed = sum(model_tokens(m) for m in group.values())
+        if attributed > tokens:
+            for name in group:
+                del models[name]
+            continue
+        amount = math.fsum(row[tool] for row in days.values())
+        difference = math.fsum(m["cost"] for m in group.values()) - amount
+        if difference > 0.005 or (attributed == tokens and difference < -0.005):
+            verified = verified_prices(tool, group, amount) if attributed == tokens else None
+            if verified:
+                for name in group:
+                    del models[name]
+                models.update(verified)
+            else:
+                suspect_costs.add(tool)
+
     model_list = []
     for n, v in sorted(models.items(), key=lambda kv: (-kv[1]["cost"], -model_tokens(kv[1]))):
         total_tok = model_tokens(v)
@@ -23627,6 +24025,9 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
                            "reason": v.get("reason", 0), "credits": round(v.get("credits", 0), 3),
                            "tokens": total_tok, "tool": v["tool"],
                            "cost_per_k": cost_per_k, "out_ratio": out_ratio})
+
+        if v["tool"] in suspect_costs:
+            model_list[-1]["cost_unverified"] = True
 
     def account_model_rows(specs):
         aggregated = {}
@@ -23676,7 +24077,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
     if isinstance(cutoff, _DayWindow):
         model_list.extend(account_model_rows(((cursor_days, "cursor", "Cursor"),)))
     else:
-        providers.append((cache.get(_CURSOR_PROVIDER_DAYS_CACHE_KEY) or {}, "cursor", "Cursor 账号"))
+        providers.append((cache.get(_CURSOR_PROVIDER_DAYS_CACHE_KEY) or {}, "cursor", "Grok Build 账号"))
     provider_model_list = account_model_rows(providers)
 
     cny_days, cny_models, cny_tools = _cny_breakdown(cache, cutoff)
@@ -23697,11 +24098,26 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
                     tool_months.setdefault(tool, [0] * 12)[month] += tokens
         result["tool_months"] = tool_months
         result["tool_tokens"] = {tool: sum(months) for tool, months in tool_months.items()}
-        # Keep sub-cent charges until the end of the year. Summing rounded
-        # daily amounts can lose a small user's entire annual estimate.
-        cost_columns = _LEDGER_COST_COLUMNS | {"cursor"}
-        amount = math.fsum(day[key] for day in days.values() for key in cost_columns)
-        result["year_cost"] = amount if 0 < amount < 0.005 else round(amount, 2)
+
+    def summarize(window):
+        # Select dates before summing. The retained ledger and the scan can
+        # each contain the newest entry for a different tool on the same day.
+        start = _period_cutoff(window) if window != period else None
+        dates = [dk for dk in days if not start or dk >= start]
+
+        # Round the full subtotal once, never individual display rows.
+        return {
+            "day_tokens": {dk: days[dk]["tokens"] for dk in dates if days[dk]["tokens"] > 0},
+            "cost": _round_usd(math.fsum(day_usd[dk] for dk in dates)),
+            "cursor_models": [row for row in model_list if row["tool"] == "cursor"],
+        }
+
+    if _summaries is not None:
+        for window in _summaries:
+            _summaries[window] = summarize(window)
+    if isinstance(cutoff, _DayWindow) or period == "365d":
+        summary = _summaries.get(period) if _summaries is not None else None
+        result["year_cost"] = (summary or summarize(period))["cost"]
     return result
 
 
@@ -23733,7 +24149,7 @@ def _streak_info(dates):
 
 
 def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _project_days=None,
-                  _year_usage=None):
+                  _summary=None):
     """Tokei 回顾数据。汇总全部工具,不联网。"""
     cutoff = _period_cutoff(period)
     if refresh:
@@ -23741,9 +24157,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     cache = _cache if _cache is not None else _load_scan_cache()
 
     hours = [0] * 24
-    weekday = [0] * 7
-    day_tokens = {}
-    day_cost = {}
     proj_tok = {}
     proj_cny = {}
     day_projs = {}
@@ -23773,12 +24186,9 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             if cutoff and dk < cutoff:
                 continue
             tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
             pt = proj_tok.setdefault(proj, [0, 0.0])
             pt[0] += tok; pt[1] += day.get("cost", 0)
             day_projs.setdefault(dk, set()).add(proj)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             for mn, mv in day.get("models", {}).items():
                 nm = nice_model(mn)
                 model_tok[nm] = model_tok.get(nm, 0) + token_total(mv)
@@ -23789,10 +24199,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         for dk, day in days.items():
             if cutoff and dk < cutoff:
                 continue
-            tok = day.get("in", 0) + day.get("out", 0)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             for model, usage in day.get("models", {}).items():
                 name = f"{nice_model(model)} ({suffix})"
@@ -23804,10 +24210,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     for dk, day in cache.get(_GEMINI_DAYS_CACHE_KEY, {}).items():
         if cutoff and dk < cutoff:
             continue
-        tok = _gemini_token_total(day)
-        day_tokens[dk] = day_tokens.get(dk, 0) + tok
-        day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-        weekday[date.fromisoformat(dk).weekday()] += tok
         add_hours(dk, day.get("hours"))
         for model, usage in day.get("models", {}).items():
             name = f"{nice_model(model)} (Gemini)"
@@ -23818,10 +24220,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     for dk, day in cache.get(_GROK_DAYS_CACHE_KEY, {}).items():
         if cutoff and dk < cutoff:
             continue
-        tok = token_total(day)
-        day_tokens[dk] = day_tokens.get(dk, 0) + tok
-        day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-        weekday[date.fromisoformat(dk).weekday()] += tok
         add_hours(dk, day.get("hours"))
         for model, usage in day.get("models", {}).items():
             name = f"{nice_model(model)} (Grok Build)"
@@ -23834,10 +24232,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         for dk, day in entry.get("days", {}).items():
             if cutoff and dk < cutoff:
                 continue
-            tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             for model, usage in day.get("models", {}).items():
                 name = f"{nice_model(model)} (Hermes)"
@@ -23847,10 +24241,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     for dk, day in cache.get("openclaw", {}).get("_selected_days", {}).items():
         if cutoff and dk < cutoff:
             continue
-        tok = _openclaw_token_total(day)
-        day_tokens[dk] = day_tokens.get(dk, 0) + tok
-        day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-        weekday[date.fromisoformat(dk).weekday()] += tok
         add_hours(dk, day.get("hours"))
         for model, usage in day.get("models", {}).items():
             name = f"{nice_model(model)} (OpenClaw)"
@@ -23860,10 +24250,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
     for dk, day in _iter_cached_token_days(cache.get("opencode", {})):
         if cutoff and dk < cutoff:
             continue
-        tok = token_total(day)
-        day_tokens[dk] = day_tokens.get(dk, 0) + tok
-        day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-        weekday[date.fromisoformat(dk).weekday()] += tok
         for hour, amount in enumerate(day.get("hours", [])):
             hours[hour] += amount
             if amount:
@@ -23879,10 +24265,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         for dk, day in _iter_cached_token_days(cache.get(tool_key, {})):
             if cutoff and dk < cutoff:
                 continue
-            tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             for hour, amount in enumerate(day.get("hours", [])):
                 hours[hour] += amount
                 if amount:
@@ -23899,9 +24281,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         if cutoff and dk < cutoff:
             continue
         tok = token_total(entry)
-        day_tokens[dk] = day_tokens.get(dk, 0) + tok
-        day_cost[dk] = day_cost.get(dk, 0.0) + entry.get("cost", 0)
-        weekday[date.fromisoformat(dk).weekday()] += tok
         hour = entry.get("hour")
         if isinstance(hour, int) and 0 <= hour < 24:
             hours[hour] += tok
@@ -23920,8 +24299,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             if cutoff and dk < cutoff:
                 continue
             tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             pt = proj_tok.setdefault(project, [0, 0.0])
             pt[0] += tok
@@ -23940,9 +24317,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             if cutoff and dk < cutoff:
                 continue
             tok = _muse_token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             pt = proj_tok.setdefault(project, [0, 0.0])
             pt[0] += tok
@@ -23962,9 +24336,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             if cutoff and dk < cutoff:
                 continue
             tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             pt = proj_tok.setdefault(project, [0, 0.0])
             pt[0] += tok
@@ -23981,10 +24352,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         for dk, day in entry.get("days", {}).items():
             if cutoff and dk < cutoff:
                 continue
-            tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             for mn, mv in day.get("models", {}).items():
                 nm = f"{nice_model(mn)} (Pi)"
@@ -23997,10 +24364,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         for dk, day in entry.get("days", {}).items():
             if cutoff and dk < cutoff:
                 continue
-            tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + day.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             for mn, mv in day.get("models", {}).items():
                 nm = f"{nice_model(mn)} (Prime Agent)"
@@ -24015,9 +24378,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             if not dk or (cutoff and dk < cutoff):
                 continue
             tok = token_total(record)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            day_cost[dk] = day_cost.get(dk, 0.0) + record.get("cost", 0)
-            weekday[date.fromisoformat(dk).weekday()] += tok
             hour = record.get("hour")
             if isinstance(hour, int) and 0 <= hour < 24:
                 hours[hour] += tok
@@ -24036,9 +24396,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         if not dk or (cutoff and dk < cutoff):
             continue
         tok = token_total(record)
-        day_tokens[dk] = day_tokens.get(dk, 0) + tok
-        day_cost[dk] = day_cost.get(dk, 0.0) + record.get("cost", 0)
-        weekday[date.fromisoformat(dk).weekday()] += tok
         hour = record.get("hour")
         if isinstance(hour, int) and 0 <= hour < 24:
             hours[hour] += tok
@@ -24061,8 +24418,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             if cutoff and dk < cutoff:
                 continue
             tok = day.get("in", 0) + day.get("out", 0)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             name = f"{nice_model(model_name)} (QoderWork)"
             model_tok[name] = model_tok.get(name, 0) + tok
@@ -24076,8 +24431,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             if cutoff and dk < cutoff:
                 continue
             tok = day.get("in", 0) + day.get("out", 0)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             nm = f"{nice_model(model_name)} (Qoder)"
             model_tok[nm] = model_tok.get(nm, 0) + tok
@@ -24087,19 +24440,12 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         for dk, day in _qodercli_usage_days(cache.get(qcli_tool, {})).items():
             if cutoff and dk < cutoff:
                 continue
-            tok = token_total(day)
-            day_tokens[dk] = day_tokens.get(dk, 0) + tok
-            weekday[date.fromisoformat(dk).weekday()] += tok
             add_hours(dk, day.get("hours"))
             for model_name, usage in day.get("models", {}).items():
                 name = f"{nice_model(model_name)} ({qcli_label})"
                 model_tok[name] = model_tok.get(name, 0) + token_total(usage)
 
-    # --- 持久账本合并:全部指标统一账本口径 ---
-    # 账本是同一份数据的高水位存档:同一天取 max(账本合计, 实时值),绝不相加以免重复计数
-    # (天级整取整用;账本理论上 ≥ 实时,max 只是保险)。token 按白名单口径求和(含 cached/thoughts,
-    # 见 _ledger_token_sum),cost 同理逐日取 max。被清理日志的历史天由账本兜底补回,
-    # 让 total/active/streak/busiest/peak 与 peak_days 同口径,避免同页口径分裂。
+    # Token 和费用共用 build_daily_costs 按工具、日期核对的结果。
     # 每日项目与项目足迹同源：谁出现在项目足迹，谁就出现在回顾页，不会一边有
     # 一边没有。账本归档的项目名在下面并入，负责日志被清理后的历史天。
     if isinstance(cutoff, _DayWindow):
@@ -24115,8 +24461,6 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
         if names:
             day_projs.setdefault(day_key, set()).update(names)
 
-    ledger_day_tokens = {}
-    ledger_day_cost = {}
     for tool, tool_days in _load_ledger().get("tools", {}).items():
         if tool == "cursor" or not isinstance(tool_days, dict):
             continue
@@ -24125,41 +24469,32 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
                 continue
             if cutoff and dk < cutoff:
                 continue
-            tok = _ledger_token_sum(day, tool)
-            if tok:
-                ledger_day_tokens[dk] = ledger_day_tokens.get(dk, 0) + tok
-            cost = day.get("cost")
-            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
-                ledger_day_cost[dk] = ledger_day_cost.get(dk, 0.0) + float(cost)
             projects = day.get("projects")
             if isinstance(projects, list):  # 账本存档的项目名:日志被清后"那天在干什么"的记忆
                 names = {os.path.basename(p.rstrip("/")) for p in projects
                          if isinstance(p, str) and p.strip("/") and p != "?"}
                 if names:
                     day_projs.setdefault(dk, set()).update(names)
-    for dk, tok in ledger_day_tokens.items():
-        day_tokens[dk] = max(day_tokens.get(dk, 0), tok)
-    for dk, cost in ledger_day_cost.items():
-        day_cost[dk] = max(day_cost.get(dk, 0.0), cost)
+
+    if _summary is None:
+        summaries = {period: None}
+        build_daily_costs(period, refresh=False, _cache=cache, _codex_days=pools, _summaries=summaries)
+        _summary = summaries[period]
     if isinstance(cutoff, _DayWindow):
-        # The dashboard reconciles retained usage per tool per day. Applying max
-        # to whole days loses history when a different tool is still live.
-        if _year_usage is None:
-            _year_usage = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=pools)
         for dk, day in _cursor_receipt_days(cache, cutoff).items():
             add_hours(dk, day.get("hours"))
-        for row in _year_usage["models"]:
-            if row["tool"] == "cursor":
-                model_tok[row["name"]] = row["tokens"]
-        day_tokens = {row["date"]: row["tokens"] for row in _year_usage["daily"] if row["tokens"] > 0}
-        weekday = [0] * 7
-        for dk, tokens in day_tokens.items():
-            weekday[date.fromisoformat(dk).weekday()] += tokens
+        for row in _summary["cursor_models"]:
+            model_tok[row["name"]] = row["tokens"]
         for names in day_projs.values():
             for name in names:
                 proj_tok.setdefault(name, [0, 0.0])
+
+    day_tokens = _summary["day_tokens"]
     total_tokens = sum(day_tokens.values())
-    total_cost = _year_usage["year_cost"] if isinstance(cutoff, _DayWindow) else sum(day_cost.values())
+    total_cost = _summary["cost"]
+    weekday = [0] * 7
+    for dk, tokens in day_tokens.items():
+        weekday[date.fromisoformat(dk).weekday()] += tokens
 
     active = sorted(day_tokens.keys())
     streak_max, streak_cur = _streak_info(active)
@@ -24282,7 +24617,7 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
 
     return {
         "total_tokens": total_tokens,
-        "total_cost": total_cost if isinstance(cutoff, _DayWindow) else round(total_cost, 2),
+        "total_cost": total_cost,
         "cost_cny": sum(_cny_breakdown(cache, cutoff)[0].values()),
         "active_days": len(active),
         "streak_max": streak_max,
@@ -24816,13 +25151,13 @@ def _quota_claude_events(cache=None, days=None):
                 for day, rows in by_day.items() if days is None or day in days for ts, amount, cost in rows]
     events = []
     for _path, event in _dedupe_claude_events(_claude_events_with_side(file_cache)):
-        dt = parse_ts(event.get("timestamp", ""))
-        if dt is None:
+        epoch = _claude_event_epoch(event)
+        if epoch is None:
             continue
-        day = _usage_local_time(dt.timestamp()).date().isoformat()
+        day = _usage_local_time(epoch).date().isoformat()
         if days is not None and day not in days:
             continue
-        events.append((int(dt.timestamp()), day,
+        events.append((int(epoch), day,
                        _claude_event_total(event), _quota_cost_value(event.get("cost"))))
     return events
 
@@ -25537,20 +25872,31 @@ def quota_detail():
     print(json.dumps(build_quota_detail(), ensure_ascii=False))
 
 
-def build_dashboard(period="all"):
+def build_dashboard(period="all", *, separate_cursor=False):
     cutoff = _period_cutoff(period)
     cache = _load_dashboard_cache(local_only=isinstance(cutoff, _DayWindow))
     years = set()
+    # Desktop receipts show the Build account separately from local usage.
+    # Keep daily bins and the comparison year on the same basis.
+    cursor_account = 0
+    if separate_cursor and isinstance(cutoff, _DayWindow):
+        cursor_account = sum(_provider_usage_int(day["tokens"])
+                             for day in _cursor_receipt_days(cache, cutoff, years).values())
+        cache = {k: v for k, v in cache.items() if k != _CURSOR_PROVIDER_DAYS_CACHE_KEY}
     codex_days = _codex_accounted_day_pools(cache, cutoff, _years=years)
-    result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days, _years=years)
+    summaries = {period: None}
+    result = build_daily_costs(period, refresh=False, _cache=cache, _codex_days=codex_days,
+                               _years=years, _summaries=summaries)
     result["wrapped"] = build_wrapped(period, refresh=False, _cache=cache, _codex_days=codex_days,
-                                      _year_usage=result)
+                                      _summary=summaries[period])
     for row in result["daily"]:
         if row["tokens"] > 0:
             years.add(row["date"][:4])
     result["wrapped_years"] = sorted((int(y) for y in years), reverse=True)
     if isinstance(cutoff, _DayWindow):
         result["story"] = _wrapped_story_context(int(period), cache)
+        if cursor_account:
+            result["cursor_account_tokens"] = cursor_account
     return result
 
 
@@ -25588,7 +25934,8 @@ def _wrapped_story_context(year, cache, today=None):
 
 
 def dashboard():
-    print(json.dumps(build_dashboard(_arg_period()), ensure_ascii=False))
+    print(json.dumps(build_dashboard(_arg_period(), separate_cursor="--separate-cursor" in sys.argv),
+                     ensure_ascii=False))
 
 
 # ---------- 项目维度：唯一数据源 ----------

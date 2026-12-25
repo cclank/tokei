@@ -248,7 +248,7 @@ struct StatBar: View {
     var name: String
     var tokens: Int
     var cost_cny: Double? = nil
-    var cost: Double
+    var cost: Double?
     var maxTokens: Double
     var tint: Color
     var body: some View {
@@ -259,8 +259,12 @@ struct StatBar: View {
                 Spacer(minLength: 8)
                 Text(Fmt.human(tokens)).font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                     .foregroundStyle(Theme.tTertiary)
-                Text(nativeMoney(cost, cost_cny)).font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.tSecondary)
+                Group {
+                    if let cost { Text(nativeMoney(cost, cost_cny)) }
+                    else { Text("—").help(L("明细与汇总有差异")) }
+                }
+                .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.tSecondary)
             }
             GeometryReader { geo in
                 let ratio = maxTokens > 0 ? (Double(tokens) / maxTokens).squareRoot() : 0

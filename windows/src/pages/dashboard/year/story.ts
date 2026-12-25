@@ -3,6 +3,7 @@
 import { grouped, human } from "../../../lib/fmt";
 import { currentLanguage, data, isChinese, L } from "../../../lib/i18n";
 import type { DashboardPayload, WrappedAchievement } from "../types";
+import { annualEstimate, coffeePrice, money, roundedUSD } from "./estimate";
 import { insights, percent } from "./insights";
 import type { ReceiptChart, ReceiptPage, ReceiptRow, StoryOptions, YearStory } from "./schema";
 
@@ -14,8 +15,6 @@ const costBadges = new Map([
   ["破万刀", "US$10K"], // l10n-ignore
   ["十万刀", "US$100K"], // l10n-ignore
 ]);
-const money = (n: number) =>
-  n > 0 && n < 0.005 ? "<US$0.01" : "US$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const pct = (n: number) => (n > 0 && n < 0.5 ? "<1%" : n >= 99.5 && n < 100 ? ">99%" : Math.round(n) + "%");
 const signed = (n: number) => (n === 0 ? "0%" : (n > 0 ? "+" : "−") + pct(Math.abs(n)));
 const dayCount = (n: number) => (n === 1 ? L("1 天") : L("%@ 天", n));
@@ -204,17 +203,28 @@ export function buildStory(payload: DashboardPayload, year: number, options: Sto
     );
 
   const { lead, note } = opening(s, total, facts, typical);
+  const peakWeek = Math.max(...s.weeks);
   const end = !s.closed && s.today ? s.today.slice(5).replace("-", "/") : "12/31";
   pages.push({
     slide: "cover",
     label: title,
-    hero: lead.value,
-    caption: lead.sentence,
+    hero: human(total),
+    heroSize: 66,
+    heroSuffix: "TOKENS",
+    estimate: options.hideCosts ? undefined : annualEstimate(w.total_cost, s.partialUSD, true),
+    caption: lead.id === "tokens" ? undefined : lead.sentence,
+    chart: s.weeks.reduce((a, b) => a + b, 0) === total ? {
+      bars: s.weeks.map(value => value / peakWeek),
+      marked: s.weeks.indexOf(peakWeek),
+      ticks: { 1: "01", 13: "04", 26: "07", 39: "10", 51: "12" },
+    } : undefined,
     note,
     rows: [
       row(L("期间"), "01/01 – " + end),
       row(L("活跃天数"), w.active_days + " / " + s.yearDays),
-      ...(lead.id !== "tokens" ? [row(L("token 总量"), human(total))] : []),
+      row(L("token 总量"), grouped(total), { bold: true }),
+      ...(payload.cursor_account_tokens && !s.includesCursor
+        ? [row(L("Grok Build 账号（另计）"), grouped(payload.cursor_account_tokens))] : []),
       ...(tools.items.length ? [row(L("工具"), tools.items.length)] : []),
     ],
     stamp: L(s.closed ? "年度结清" : "仍在计数"),
@@ -251,9 +261,10 @@ export function buildStory(payload: DashboardPayload, year: number, options: Sto
   const words = Math.floor(s.output * 0.6),
     copies = Math.round(words / 587287);
   if (copies) tokens.caveats.push(L("≈ %@ 字，约 %@ 部《战争与和平》", human(words), grouped(copies)));
-  if (compareCosts && Math.round(w.total_cost / 4) >= 10) {
+  const coffees = compareCosts ? Math.round(roundedUSD(w.total_cost) / coffeePrice) : 0;
+  if (Number.isSafeInteger(coffees) && coffees >= 10) {
     tokens.coffeeRing = true;
-    tokens.caveats.push(L("≈ %@ 杯咖啡", grouped(w.total_cost / 4)));
+    tokens.caveats.push(L("≈ %@ 杯咖啡", grouped(coffees)));
   }
   pages.push(tokens);
 
@@ -281,7 +292,7 @@ export function buildStory(payload: DashboardPayload, year: number, options: Sto
       else if (count >= 3) item.note = L("试了 %@ 个工具，真爱只有一个。", count);
       else item.note = L("嘴上说都试试，心里只有它。");
     }
-    if (s.includesCursor) item.caveats?.unshift(L("Cursor 按账号统计，跨设备只计一次"));
+    if (s.includesCursor) item.caveats?.unshift(L("Grok Build 按账号统计，跨设备只计一次"));
     pages.push(item);
   }
 
@@ -428,7 +439,7 @@ export function buildStory(payload: DashboardPayload, year: number, options: Sto
       hero: String(badges.length),
       heroSuffix: "/ " + categories,
       caption: L("已解锁成就"),
-      rows: badges.map((a) => row("[X] " + badgeTitle(a.title), badgeDetail(a, dollars), { bold: true })),
+      rows: badges.map((a) => row("✓  " + badgeTitle(a.title), badgeDetail(a, dollars), { bold: true })),
       caveats: badges.some((a) => costBadges.has(a.title)) ? [L("按 API 价格估算")] : [],
       note:
         badges.length === categories
@@ -468,5 +479,29 @@ export function buildStory(payload: DashboardPayload, year: number, options: Sto
   ]
     .filter(Boolean)
     .join("\n");
-  return { pages, caption, choices, selection, includesCursor: s.includesCursor };
+  // Margin notes are never part of the outgoing picture. Only aggregate
+  // numbers from this same, privacy-filtered year can appear in the margin.
+  const notes: Record<string, [string, string]> = {};
+  const known = (n: number, complete: boolean) => (complete ? "" : "≥") + n;
+  if (w.active_days > 0) notes.cover = [dayCount(w.active_days), L("有 AI 相伴的日子")];
+  if (splitTotal === total) notes.tokens = [pct(cacheShare), L("缓存读取占总量")];
+  if (tools.items.length) notes.tools = [known(tools.items.length, tools.total === total), L("一路用过的工具")];
+  if (models.items.length) notes.models = [known(models.items.length, models.total === total), L("与你对话过的模型")];
+  if (s.peakHour >= 0) {
+    notes.rhythm = [hour(s.peakHour), L("用量最高的一小时")];
+    notes.vinyl = [hour(s.peakHour), human(w.hours[s.peakHour]) + " Tokens"];
+  }
+  if (peaks[0]?.date.startsWith(year + "-") && peaks[0].tokens > 0) {
+    const stamp = peaks[0].date.slice(5).replace("-", ".");
+    notes.days = [stamp, L("全年单日用量最高")];
+    notes.peak = [stamp, human(peaks[0].tokens) + " Tokens"];
+  }
+  if (busiest >= 0) {
+    notes.months = [month(busiest), L("最忙的月份")];
+    notes.tide = [month(busiest), human(s.months[busiest]) + " Tokens"];
+  }
+  if (s.projectCount) notes.projects = [known(s.projectCount, w.project_count != null), L("灵感落脚的项目")];
+  if (badges.length) notes.achievements = [String(badges.length), L("这一年收集的成就")];
+  if (w.streak_max > 0) notes.summary = [dayCount(w.streak_max), L("最长的一段连续记录")];
+  return { pages, caption, choices, selection, includesCursor: s.includesCursor, notes };
 }

@@ -1,9 +1,13 @@
 import importlib.util
+import io
 import json
 import os
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
+import urllib.response
+from email.message import Message
 import base64
 from pathlib import Path
 from unittest import mock
@@ -124,8 +128,50 @@ class CodexResetCardsTests(unittest.TestCase):
         state = json.loads(self.cache_path.read_text())
         self.assertEqual(
             state["next_attempt_at"],
-            now + USAGE._CODEX_RESET_CARDS_REFRESH_INTERVAL,
+            now + USAGE._CODEX_RESET_CARDS_EMPTY_INTERVAL,
         )
+
+    def test_redeemed_card_is_removed_by_fallback_without_window_signal(self):
+        now = 1_785_000_000
+        opener = mock.Mock(side_effect=[_Response(self.payload()), _Response({"credits": []})])
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
+            for seconds in (0, 30, 60, 120, 600, 1800, 3599):
+                self.assertEqual(USAGE.fetch_codex_reset_cards(now + seconds)["count"], 1)
+            self.assertEqual(opener.call_count, 1)
+            for seconds in (3600, 3630, 5400):
+                self.assertEqual(USAGE.fetch_codex_reset_cards(now + seconds)["count"], 0)
+            self.assertEqual(opener.call_count, 2)
+
+    def test_new_week_or_five_hour_window_checks_balance_without_guessing(self):
+        now = 1_785_000_000
+        quota = {"rw": now + 10000, "r5": now + 1000}
+        opener = mock.Mock(side_effect=[_Response(self.payload()), _Response(self.payload()),
+                                        _Response({"credits": []})])
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
+            self.assertEqual(USAGE.fetch_codex_reset_cards(now, quota=quota)["count"], 1)
+            # Tiny drift and stale windows should not trigger a new request.
+            noisy = dict(quota, rw=now + 10001, r5=now + 18000, p5_stale=True)
+            self.assertEqual(USAGE.fetch_codex_reset_cards(now + 15, quota=noisy)["count"], 1)
+            self.assertEqual(opener.call_count, 1)
+            quota["rw"] = now + 604800
+            self.assertEqual(USAGE.fetch_codex_reset_cards(now + 30, quota=quota)["count"], 1)
+            self.assertEqual(USAGE.fetch_codex_reset_cards(now + 60, quota=quota)["count"], 1)
+            self.assertEqual(opener.call_count, 2)
+            quota["r5"] = now + 18000
+            self.assertEqual(USAGE.fetch_codex_reset_cards(now + 90, quota=quota)["count"], 1)
+            self.assertEqual(opener.call_count, 2)
+            self.assertEqual(USAGE.fetch_codex_reset_cards(now + 330, quota=quota)["count"], 0)
+            self.assertEqual(opener.call_count, 3)
+
+    def test_same_account_token_renewal_preserves_cached_balance(self):
+        now = 1_785_000_000
+        opener = mock.Mock(return_value=_Response(self.payload()))
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
+            initial = USAGE.fetch_codex_reset_cards(now)
+            self.auth_path.write_text(json.dumps({"tokens": {
+                "account_id": "test-account", "access_token": "renewed"}}))
+            self.assertEqual(USAGE.fetch_codex_reset_cards(now + 300), initial)
+            opener.assert_called_once()
 
     def test_legacy_daily_deadline_is_clamped_after_upgrade(self):
         now = 1_785_000_000
@@ -154,13 +200,13 @@ class CodexResetCardsTests(unittest.TestCase):
         self.assertEqual(result["count"], 2)
         self.assertEqual(opener.call_count, 1)
 
-    def test_nearest_expiry_refreshes_before_daily_interval(self):
+    def test_nearest_expiry_refreshes_before_active_interval(self):
         now = 1_785_000_000
-        cards = {"count": 1, "expires": [now + 600], "updated": now}
+        cards = {"count": 1, "expires": [now + 45], "updated": now}
 
         self.assertEqual(
             USAGE._codex_reset_cards_next_attempt(cards, now),
-            now + 660,
+            now + 45,
         )
 
     def test_failure_uses_cache_and_backs_off(self):
@@ -184,8 +230,35 @@ class CodexResetCardsTests(unittest.TestCase):
         state = json.loads(self.cache_path.read_text())
         self.assertEqual(
             state["next_attempt_at"],
-            now + USAGE._CODEX_RESET_CARDS_RETRY_INTERVAL,
+            now + USAGE._CODEX_QUOTA_TTL,
         )
+
+    def test_rollover_does_not_defeat_failure_backoff_or_keep_showing_old_cards(self):
+        now = 1_785_000_000
+        opener = mock.Mock(side_effect=[_Response(self.payload()), OSError("offline"), OSError("offline"),
+                                        OSError("offline"), _Response({"credits": []})])
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
+            initial = USAGE.fetch_codex_reset_cards(now, quota={"rw": now + 1000})
+            due = now + USAGE._CODEX_RESET_CARDS_REFRESH_INTERVAL
+            for offset in (0, 30, 150, 299, 300):
+                self.assertEqual(USAGE.fetch_codex_reset_cards(due + offset, quota={"rw": now + 604800}), initial)
+            self.assertEqual(opener.call_count, 3)
+            self.assertEqual(USAGE.fetch_codex_reset_cards(due + 601), {})
+            self.assertEqual(opener.call_count, 4)
+            self.assertEqual(USAGE.fetch_codex_reset_cards(due + 901)["count"], 0)
+
+    def test_rate_limit_is_respected_even_when_a_previous_success_was_recent(self):
+        now = 1_785_000_000
+        error = urllib.error.HTTPError(USAGE._CODEX_RESET_CARDS_URL, 429, "Limited", {}, None)
+        opener = mock.Mock(side_effect=[_Response(self.payload()), error])
+        with mock.patch("urllib.request.OpenerDirector.open", opener):
+            USAGE.fetch_codex_reset_cards(now)
+            due = now + USAGE._CODEX_RESET_CARDS_REFRESH_INTERVAL
+            USAGE.fetch_codex_reset_cards(due)
+            self.auth_path.write_text(json.dumps({"tokens": {
+                "account_id": "test-account", "access_token": "rotated-token"}}))
+            self.assertEqual(USAGE.fetch_codex_reset_cards(due + 1200), {})
+            self.assertEqual(opener.call_count, 2)
 
     def test_expired_cached_card_is_hidden_during_failure(self):
         now = 1_785_000_000
@@ -293,6 +366,26 @@ class CodexResetCardsTests(unittest.TestCase):
             state["next_attempt_at"],
             now + USAGE._CODEX_RESET_CARDS_RETRY_INTERVAL,
         )
+
+    def test_redirect_target_is_never_contacted(self):
+        requests = []
+
+        def redirect(handler, request):
+            requests.append(request)
+            headers = Message()
+            headers["Location"] = "https://example.invalid/redirected"
+            response = urllib.response.addinfourl(io.BytesIO(), headers, request.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        # Exercise the real redirect handler. Replace only the transport.
+        with mock.patch.object(urllib.request.HTTPSHandler, "https_open", redirect):
+            self.assertEqual(USAGE.fetch_codex_reset_cards(1_785_000_000), {})
+        self.assertEqual([r.full_url for r in requests], [USAGE._CODEX_RESET_CARDS_URL])
+        self.assertEqual(requests[0].get_method(), "GET")
+        self.assertIsNone(requests[0].data)
+        self.assertEqual(requests[0].get_header("Authorization"), "Bearer test-token")
+        self.assertNotIn("test-token", self.cache_path.read_text())
 
 
 if __name__ == "__main__":

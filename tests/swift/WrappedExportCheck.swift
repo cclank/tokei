@@ -97,6 +97,27 @@ struct WrappedExportCheck {
             for other in ["¥", "CN¥", "HK$", "€", "25,50"] { precondition(!text.contains(other), "\(language): \(other)") }
         }
 
+        // One continuous paper strip. Private values and the current single-page
+        // crop must not affect it. Exercise the real PNG encoder and an isolated board.
+        @MainActor func longPixels(_ fixture: WrappedStoryData, options: WrappedStoryOptions) -> Data {
+            let image = WrappedStoryExport.longImage(data: fixture, options: options, selection: priced)!
+            precondition(image.width == 1080 && image.height > 1920 && image.height < 16_384)
+            let png = AnnualImageTransfer.png(image)!
+            precondition(AnnualImageTransfer.copy(png, to: clipboard))
+            precondition(NSImage(pasteboard: clipboard) != nil)
+            precondition(!AnnualImageTransfer.copy(Data(), to: clipboard))
+            precondition(clipboard.data(forType: .png) == png && clipboard.string(forType: .string) == nil)
+            let bitmap = NSBitmapImageRep(data: png)!
+            precondition(bitmap.pixelsWide == image.width && bitmap.pixelsHigh == image.height)
+            return Data(bytes: bitmap.bitmapData!, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+        }
+        autoreleasepool {
+            let hidden = longPixels(story("private-a"), options: .init())
+            precondition(sameImage(hidden, longPixels(story("private-b", cost: 9999), options: .init(format: .feed))))
+            precondition(!sameImage(hidden, longPixels(story("private-a"), options: .init(hideProjects: false))))
+            precondition(!sameImage(hidden, longPixels(story("private-a"), options: .init(hideCosts: false))))
+        }
+
         for language in [AppLanguage.en, .zhHant, .zhHK] {
             L10n.forcedLanguage = language
             for format in WrappedReceiptFormat.allCases {
@@ -118,6 +139,8 @@ struct WrappedExportCheck {
                 }
                 // Showing them does change the slips they belong on, so the switches are real.
                 precondition(!sameImage(render(.projects, first, masked), render(.projects, first, named)))
+                precondition(!sameImage(render(.cover, first, masked), render(.cover, first, costs)))
+                precondition(!sameImage(render(.cover, first, costs), render(.cover, pricier, costs)))
                 precondition(!sameImage(render(.tokens, first, masked), render(.tokens, first, costs)))
                 precondition(!sameImage(render(.tokens, first, costs), render(.tokens, pricier, costs)))
                 precondition(!sameImage(render(.summary, first, costs, selection: priced),

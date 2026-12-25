@@ -105,6 +105,10 @@ pub struct RawOutput {
 }
 
 pub(crate) fn is_wrapped_year(args: &[String]) -> bool {
+    let args = match args {
+        [rest @ .., flag] if flag == "--separate-cursor" => rest,
+        _ => args,
+    };
     matches!(args, [command, period, year]
         if command == "--dashboard" && period == "--period"
             && year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
@@ -339,6 +343,8 @@ mod tests {
     #[test]
     fn yearly_receipt_reads_only_local_history() {
         let mut args = vec!["--dashboard".into(), "--period".into(), "2026".into()];
+        assert!(is_wrapped_year(&args));
+        args.push("--separate-cursor".into());
         assert!(is_wrapped_year(&args));
         let credentials = crate::store::collector_credentials(&args);
         assert!(credentials.keys.is_empty() && !credentials.opencode_go_enabled);

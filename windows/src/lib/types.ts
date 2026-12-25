@@ -113,6 +113,7 @@ export interface TokenModelStat {
   model_id?: string | null;
   name: string;
   tokens?: number | null;
+  requests?: number | null;
   in: number;
   out: number;
   cr?: number;
@@ -174,6 +175,7 @@ export interface CodexStat {
 
 export interface TokenUsageRange {
   has_recorded_cost?: boolean;
+  tool_calls?: number;
   tokens?: number;
   hit?: number;
   in?: number;
@@ -204,6 +206,7 @@ export function tokenRange(r?: TokenUsageRange | null): Required<Omit<TokenUsage
   Pick<TokenUsageRange, "coverage" | "perf" | "cost_cny"> {
   return {
     has_recorded_cost: r?.has_recorded_cost ?? false,
+    tool_calls: r?.tool_calls ?? 0,
     tokens: r?.tokens ?? 0,
     hit: r?.hit ?? 0,
     in: r?.in ?? 0,
@@ -258,6 +261,7 @@ export interface DoubaoWorkStat {
 }
 
 export interface Usage {
+  _annual_estimate?: { year: number; cost: number; cost_cny?: number };
   claude: ClaudeStat;
   codex: CodexStat;
   doubaowork?: DoubaoWorkStat | null;

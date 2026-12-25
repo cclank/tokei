@@ -64,14 +64,16 @@ class ProviderQuotaModelTests(unittest.TestCase):
         self.assertIn("antigravity.available", gemini_card)
         self.assertNotIn("displayRange", source)
 
-    def test_cursor_card_requires_selected_range_usage(self):
+    def test_build_card_accepts_quota_but_not_an_empty_account(self):
         source = (ROOT / "Tokei/Sources/Tokei/PanelView.swift").read_text()
         start = source.index('ToolCardItem(id: "cursor"')
         end = source.index('ToolCardItem(id: "zed"', start)
         cursor_card = source[start:end]
 
         self.assertIn("active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0", cursor_card)
-        self.assertNotIn("u.cursor.available", cursor_card)
+        self.assertIn("u.cursor.available && (!u.cursor.windows.isEmpty || !u.cursor.details.isEmpty)", cursor_card)
+        self.assertIn('L("Grok Build 账号")', cursor_card)
+        self.assertIn('expiresAtReset: isBuild', source)
 
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_sync_manager_provider_config_typechecks(self):

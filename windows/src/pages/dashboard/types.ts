@@ -125,6 +125,7 @@ export interface DailyCost {
 /** 一个模型在区间内的合计（ModelCost）。name 已带「(Codex)」这类来源后缀。 */
 export interface ModelCost {
   name: string;
+  cost_unverified?: boolean;
   cost: number;
   cost_cny?: number | null;
   tool: string;
@@ -213,6 +214,7 @@ export interface DashboardPayload {
   provider_models?: ModelCost[] | null;
   wrapped: WrappedData;
   wrapped_years?: number[];
+  cursor_account_tokens?: number;
   tool_tokens?: Record<string, number>;
   tool_months?: Record<string, number[]>;
   story?: { today?: string; previous_year?: WrappedPreviousYear };
@@ -252,6 +254,7 @@ export function normalizePayload(raw: Partial<DashboardPayload>): DashboardPaylo
     provider_models: raw.provider_models ?? [],
     wrapped: normalizeWrapped(raw.wrapped),
     wrapped_years: raw.wrapped_years,
+    cursor_account_tokens: raw.cursor_account_tokens,
     tool_tokens: raw.tool_tokens,
     tool_months: raw.tool_months,
     story: raw.story,

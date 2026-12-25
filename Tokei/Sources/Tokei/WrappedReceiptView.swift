@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Look of the year-end receipt. The slip is always light paper with black ink, whatever the
+/// Look of the year-end receipt. The slip is always light paper with dark ink, whatever the
 /// app's appearance, so that the picture a user saves is the picture they saw.
 enum ReceiptStyle {
     /// The 9:16 slip, which is also the size shown in the panel.
@@ -9,11 +9,12 @@ enum ReceiptStyle {
     static func size(_ format: WrappedReceiptFormat) -> CGSize {
         CGSize(width: format.width, height: format.height)
     }
-    static let paper = Color(red: 0.965, green: 0.961, blue: 0.941)
-    static let paperEdge = Color(red: 0.910, green: 0.902, blue: 0.875)
-    static let ink = Color(red: 0.106, green: 0.106, blue: 0.106)
-    static let pen = Color(red: 0.114, green: 0.247, blue: 0.733)
-    static let stamp = Color(red: 0.784, green: 0.196, blue: 0.118)
+    static let paper = Color(red: 1, green: 0.973, blue: 0.908)
+    static let paperEdge = Color(red: 0.963, green: 0.922, blue: 0.843)
+    static let ink = Color(red: 0.063, green: 0.106, blue: 0.224)
+    static let pen = Color(red: 0.048, green: 0.22, blue: 0.658)
+    static let stamp = Color(red: 0.831, green: 0.232, blue: 0.078)
+    static let sun = Color(red: 1, green: 0.405, blue: 0.16)
     static let ring = Color(red: 0.47, green: 0.28, blue: 0.12)
     static let desk = Color(red: 0.094, green: 0.094, blue: 0.106)
 
@@ -29,7 +30,7 @@ enum ReceiptStyle {
     /// Looking up an optional typeface by name can block on the system's
     /// font download dialog during both preview and offscreen export.
     static func pen(_ size: CGFloat) -> Font {
-        .system(size: size * 0.8, weight: .semibold, design: .rounded).italic()
+        .system(size: size * 0.73, weight: .semibold, design: .rounded)
     }
 
     /// Every amount in Wrapped is in US dollars with an explicit prefix, whatever the app's
@@ -128,11 +129,32 @@ private struct ReceiptPaper: View {
                     var y: CGFloat = 0
                     while y < size.height {
                         context.fill(Path(CGRect(x: 0, y: y, width: size.width, height: 1)),
-                                     with: .color(.black.opacity(0.022)))
+                                     with: .color(.black.opacity(0.014)))
                         y += 3
                     }
                 }
             )
+    }
+}
+
+/// Sunrise over the same blue water as the opening poster, printed in two inks.
+private struct ReceiptSun: View {
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.scaleBy(x: size.width / 44, y: size.height / 32)
+            var sun = Path()
+            sun.addArc(center: .init(x: 22, y: 16), radius: 15, startAngle: .degrees(180),
+                       endAngle: .degrees(360), clockwise: false)
+            ctx.fill(sun, with: .color(ReceiptStyle.sun))
+            for y in stride(from: 18.0, through: 29, by: 5) {
+                var wave = Path()
+                wave.move(to: .init(x: 1, y: y))
+                wave.addCurve(to: .init(x: 43, y: y), control1: .init(x: 15, y: y + 5),
+                              control2: .init(x: 29, y: y - 5))
+                ctx.stroke(wave, with: .color(ReceiptStyle.pen), lineWidth: 2.6)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -160,52 +182,69 @@ private struct ReceiptBarcode: View {
 /// squeezed or cut.
 private struct ReceiptMetrics {
     let format: WrappedReceiptFormat
-    var compact: Bool { format == .feed }
+    var continuous = false
+    var compact: Bool { !continuous && format == .feed }
     var topPadding: CGFloat { compact ? 20 : 30 }
     var bottomPadding: CGFloat { compact ? 14 : 24 }
-    var rulePadding: CGFloat { compact ? 7 : 11 }
-    var heroScale: CGFloat { compact ? 0.62 : 1 }
-    var rowHeight: CGFloat { compact ? 18 : 19 }
-    var penSize: CGFloat { compact ? 20 : 23 }
-    var barcodeHeight: CGFloat { compact ? 14 : 28 }
+    var rulePadding: CGFloat { continuous ? 6 : (compact ? 7 : 10) }
+    var heroScale: CGFloat { continuous ? 0.76 : (compact ? 0.62 : 1) }
+    var rowHeight: CGFloat { compact ? 18 : 21 }
+    var penSize: CGFloat { compact ? 18 : 20 }
+    var barcodeHeight: CGFloat { compact ? 12 : 22 }
     var footerSpacing: CGFloat { compact ? 4 : 7 }
 
-    func chartHeight(_ page: WrappedReceiptPage) -> CGFloat { compact ? 38 : 84 }
+    func chartHeight(_ page: WrappedReceiptPage, level: Int, priced: Bool) -> CGFloat {
+        if continuous { return 57 }
+        let normal: CGFloat = compact ? 36 : 78
+        guard page.slide == .cover else { return normal }
+        let target: CGFloat = priced ? (compact ? 27 : 50) : normal
+        return max(20, target - CGFloat(max(0, level - 1)) * 12)
+    }
 
     /// How many primary rows fit. Only the list of badges says how many were left out; on the
     /// other slips the rows are separate facts, least important last, and the tail is dropped.
     func rows(_ page: WrappedReceiptPage) -> Int {
+        if continuous {
+            return page.slide == .achievements ? min(page.rows.count, WrappedStoryData.achievementCategories) : page.rows.count
+        }
         if page.slide == .achievements { return compact ? 7 : 13 }
+        if page.slide == .models || page.slide == .tools { return 6 }
+        if page.slide == .cover { return 5 }
         if compact { return page.chart == nil ? 5 : 3 }
         return 7
     }
 
     /// How many secondary rows are kept.
     func extra(_ page: WrappedReceiptPage) -> Int {
+        if continuous { return page.extra.count }
         guard compact else { return 3 }
         guard page.chart == nil, page.stamp == nil, page.slide != .achievements else { return 0 }
         return page.rows.contains { $0.bar != nil } ? 1 : 2
     }
 
-    func caveats(_ page: WrappedReceiptPage) -> Int { compact ? 2 : 4 }
+    func caveats(_ page: WrappedReceiptPage) -> Int { continuous ? page.caveats.count : (compact ? 2 : 4) }
 
     /// Levels of detail, fullest first: everything; one disclosure line; then one and two
     /// fewer supporting rows; then no second block; then the bare receipt.
     static let levels = 6
 
     func rows(_ page: WrappedReceiptPage, level: Int) -> Int {
-        // Counted from the rows the receipt really has, so a level always removes something.
-        max(1, min(page.rows.count, rows(page)) - [0, 0, 1, 2, 0, 2][level])
+        // Keep the exact total and all accounting boundaries on the cover.
+        if page.slide == .cover { return page.rows.count }
+        return max(1, min(page.rows.count, rows(page)) - [0, 0, 1, 2, 0, 2][level])
     }
 
     func extra(_ page: WrappedReceiptPage, level: Int) -> Int { level >= 4 ? 0 : extra(page) }
 
     func caveats(_ page: WrappedReceiptPage, level: Int) -> Int {
-        level == 0 ? caveats(page) : (level == 5 ? 0 : 1)
+        if page.slide == .cover { return page.caveats.count }
+        return level == 0 ? caveats(page) : (level == 5 ? 0 : 1)
     }
 
     func stamp(_ page: WrappedReceiptPage, level: Int) -> Bool {
-        level < 5 && !(compact && page.rows.count > 4)
+        // Drop the decorative stamp before losing any totals on the short format.
+        if page.slide == .cover { return level == 0 && (!compact || page.rows.count <= 4) }
+        return compact ? level == 0 && page.rows.count <= 4 : level < 5
     }
 }
 
@@ -234,15 +273,50 @@ struct WrappedReceiptSlideView: View {
     var feed: Animation? = nil
     /// Draws only the printed strip under the header. Used for the slips on the roll.
     var stripOnly = false
+    /// One intrinsic-height receipt, independent of the selected single-card crop.
+    var continuous = false
+    /// Supplied only by the live viewer. Image, thumbnail and long receipt
+    /// renderers only ever receive the privacy-filtered page.
+    var localEstimate: AnnualEstimate? = nil
 
-    private var metrics: ReceiptMetrics { ReceiptMetrics(format: options.format) }
+    private var metrics: ReceiptMetrics { ReceiptMetrics(format: options.format, continuous: continuous) }
     private var page: WrappedReceiptPage {
         data.page(for: slide, options: options, selection: selection, text: ReceiptStyle.text)
     }
 
     @ViewBuilder
     var body: some View {
-        if stripOnly { strip } else { slip }
+        if continuous { longReceipt } else if stripOnly { strip } else { slip }
+    }
+
+    private var longReceipt: some View {
+        let pages = data.slides(options).map {
+            data.page(for: $0, options: options, selection: selection, text: ReceiptStyle.text)
+        }
+        return VStack(alignment: .leading, spacing: 0) {
+            header
+            ForEach(Array(pages.enumerated()), id: \.offset) { i, item in
+                if i > 0 {
+                    ReceiptLine().stroke(ReceiptStyle.ink.opacity(0.53),
+                        style: StrokeStyle(lineWidth: 1, dash: [5, 3]))
+                        .frame(height: 1).padding(.vertical, 19)
+                }
+                content(item, level: 0, index: i + 1)
+            }
+            if let last = pages.last {
+                rule.padding(.vertical, 12)
+                footer(last)
+            }
+        }
+        .font(ReceiptStyle.mono(12.5))
+        .foregroundColor(ReceiptStyle.ink)
+        .padding(24)
+        .frame(width: ReceiptStyle.size.width)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(ReceiptPaper())
+        .clipShape(ReceiptEdge())
+        .background(desk)
+        .environment(\.colorScheme, .light)
     }
 
     /// Everything below the header: the figures, the remarks and the footer.
@@ -284,7 +358,8 @@ struct WrappedReceiptSlideView: View {
                 VStack(spacing: 0) {
                     ForEach(slides) { item in
                         WrappedReceiptSlideView(slide: item, data: data, number: number, count: count,
-                                                options: options, selection: selection, stripOnly: true)
+                                                options: options, selection: selection, stripOnly: true,
+                                                localEstimate: item == .cover ? localEstimate : nil)
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             // Each slip keeps to its own stretch of the roll.
                             .clipped()
@@ -310,15 +385,25 @@ struct WrappedReceiptSlideView: View {
 
     /// The year and the Tokei name are on every slip, so one shared alone still says what it is.
     private var header: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(ReceiptStyle.brand).font(ReceiptStyle.mono(17, .heavy))
-                Spacer()
-                Text("\(String(data.year)) · \(number)/\(count)")
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 9) {
+                ReceiptSun().frame(width: 43, height: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ReceiptStyle.brand).font(.system(size: 17, weight: .black, design: .rounded)).tracking(1)
+                    Text(L("AI 编程用量计 · 年度小票")).font(ReceiptStyle.mono(10, .medium))
+                        .lineLimit(1).minimumScaleFactor(0.65)
+                }
+                Spacer(minLength: 2)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(continuous ? String(data.year) : "\(data.year) · " + String(format: "%02d/%02d", number, count))
+                        .font(ReceiptStyle.mono(12, .heavy))
+                    Text(data.scopeLabel)
+                        .font(ReceiptStyle.mono(10, .medium))
+                }
+                .fixedSize()
             }
-            Text(L("AI 编程用量计 · 年度小票").uppercased()).font(ReceiptStyle.mono(10.5))
-                .lineLimit(1).minimumScaleFactor(0.7)
-            rule
+            Rectangle().fill(ReceiptStyle.ink).frame(height: 1.5)
+                .padding(.top, metrics.compact ? 7 : 13).padding(.bottom, metrics.compact ? 10 : 16)
         }
     }
 
@@ -330,14 +415,14 @@ struct WrappedReceiptSlideView: View {
             }
             Text(page.footer.uppercased())
                 .font(ReceiptStyle.mono(10.5)).lineLimit(1).minimumScaleFactor(0.7)
-            ReceiptBarcode().frame(height: metrics.barcodeHeight)
-            Text("tokei.lanshuagent.com").font(ReceiptStyle.mono(10.5))
+            ReceiptBarcode().frame(width: 216, height: metrics.barcodeHeight)
+            Text("tokei.lanshuagent.com").font(ReceiptStyle.mono(10, .medium)).tracking(1)
         }
         .frame(maxWidth: .infinity)
     }
 
     private var rule: some View {
-        ReceiptLine().stroke(ReceiptStyle.ink, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+        ReceiptLine().stroke(ReceiptStyle.ink.opacity(0.46), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
             .frame(height: 1).padding(.vertical, metrics.rulePadding)
     }
 
@@ -352,7 +437,7 @@ struct WrappedReceiptSlideView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(name).lineLimit(1).fixedSize()
-                    ReceiptLine().stroke(ReceiptStyle.ink, style: StrokeStyle(lineWidth: 1, dash: [1, 2]))
+                    ReceiptLine().stroke(ReceiptStyle.ink.opacity(0.36), style: StrokeStyle(lineWidth: 1, dash: [1, 2]))
                         .frame(height: 1).frame(minWidth: 12)
                         .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
                     circled(Text(value).lineLimit(1).fixedSize(), item.circled)
@@ -367,21 +452,22 @@ struct WrappedReceiptSlideView: View {
                         .layoutPriority(squeezeValue ? 0 : 1)
                 }
             }
-            .font(ReceiptStyle.mono(12.5, item.bold ? .bold : .regular))
+            .font(ReceiptStyle.mono(metrics.compact ? 12 : 13, item.bold ? .bold : .medium))
             .frame(height: metrics.rowHeight)
             if let bar = item.bar {
                 GeometryReader { proxy in
                     // Bars are drawn relative to the largest share so the leader spans the slip.
-                    Rectangle().fill(ReceiptStyle.ink)
+                    Capsule().fill(bar >= 1 ? ReceiptStyle.pen : ReceiptStyle.pen.opacity(0.62))
                         .frame(width: max(3, proxy.size.width * CGFloat(min(max(bar, 0), 1))))
                 }
-                .frame(height: metrics.compact ? 4 : 6)
+                .frame(height: metrics.compact ? 4 : 5)
+                .background(Capsule().fill(ReceiptStyle.pen.opacity(0.09)))
             }
         }
     }
 
     private func circled<V: View>(_ view: V, _ on: Bool) -> some View {
-        view.padding(.horizontal, on ? 6 : 0)
+        view.fontWeight(.bold).padding(.horizontal, on ? 6 : 0)
             .overlay {
                 if on {
                     Ellipse().stroke(ReceiptStyle.pen, lineWidth: 2)
@@ -391,9 +477,10 @@ struct WrappedReceiptSlideView: View {
     }
 
     private func chart(_ chart: WrappedReceiptPage.Chart, height: CGFloat) -> some View {
-        HStack(alignment: .bottom, spacing: 3) {
+        HStack(alignment: .bottom, spacing: chart.bars.count > 30 ? 1.6 : 3) {
             ForEach(Array(chart.bars.enumerated()), id: \.offset) { index, value in
-                Rectangle().fill(index == chart.marked ? ReceiptStyle.stamp : ReceiptStyle.ink)
+                RoundedRectangle(cornerRadius: 1.5).fill(index == chart.marked ? ReceiptStyle.sun :
+                    ReceiptStyle.pen.opacity(0.37 + 0.63 * min(max(value, 0), 1)))
                     .frame(maxWidth: .infinity)
                     .frame(height: max(2, height * CGFloat(min(max(value, 0), 1))))
                     .overlay(alignment: .bottom) {
@@ -408,40 +495,81 @@ struct WrappedReceiptSlideView: View {
         .accessibilityHidden(true)
     }
 
+    private func estimateLine(_ estimate: AnnualEstimate, privateOnly: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(estimate.label).font(ReceiptStyle.mono(11.5, .semibold))
+                Spacer(minLength: 0)
+                Text(estimate.amount).font(ReceiptStyle.mono(metrics.compact ? 13 : 14, .bold))
+                    .foregroundColor(ReceiptStyle.pen)
+            }
+            if estimate.comparison != nil || privateOnly {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if let comparison = estimate.comparison { Text(comparison) }
+                    Spacer(minLength: 0)
+                    if privateOnly {
+                        Text(L("仅自己可见")).foregroundColor(ReceiptStyle.pen)
+                    }
+                }
+                .font(ReceiptStyle.mono(10.5, .medium))
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.6)
+        .padding(.horizontal, 9).padding(.vertical, metrics.compact ? 4 : 6)
+        .background(ReceiptStyle.pen.opacity(0.065), in: RoundedRectangle(cornerRadius: 5))
+        .padding(.top, metrics.compact ? 2 : 5).padding(.bottom, 3)
+    }
+
     // MARK: - One receipt
 
     /// Label, one prominent figure, the sentence that explains it, then the supporting numbers.
     @ViewBuilder
-    private func content(_ page: WrappedReceiptPage, level: Int) -> some View {
+    private func content(_ page: WrappedReceiptPage, level: Int, index: Int? = nil) -> some View {
         let m = metrics
+        let flexibleCover = !continuous && page.slide == .cover
+        let price = localEstimate ?? page.estimate
         let listed = Array(page.rows.prefix(m.rows(page, level: level)))
         let folded = page.rows.count - listed.count
         let extra = Array(page.extra.prefix(m.extra(page, level: level)))
         // A long list of badges leaves less room for the figure above it.
         let crowded = page.slide == .achievements && page.rows.count > (m.compact ? 4 : 10)
         VStack(alignment: .leading, spacing: 0) {
-            Text(page.label.uppercased()).font(ReceiptStyle.mono(12.5, .bold))
-                .lineLimit(1).minimumScaleFactor(0.7)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(spacing: 7) {
+                if let index {
+                    Text(String(format: "%02d", index)).font(ReceiptStyle.mono(11, .bold))
+                        .foregroundColor(ReceiptStyle.paper).padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(ReceiptStyle.ink))
+                } else {
+                    Circle().fill(ReceiptStyle.sun).frame(width: 7, height: 7)
+                }
+                Text(page.label.uppercased()).font(ReceiptStyle.mono(13, .bold))
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(page.heroKeepCase ? page.hero : page.hero.uppercased())
-                    .font(ReceiptStyle.mono(page.heroSize * m.heroScale * (crowded ? 0.6 : 1), .heavy))
-                    .tracking(page.hero.count > 12 ? 0 : -2)
+                    .font(.system(size: page.heroSize * m.heroScale * (crowded ? 0.6 : 1), weight: .black, design: .rounded))
+                    .foregroundColor(ReceiptStyle.pen)
+                    .tracking(page.hero.count > 12 ? 0 : -1)
                     .lineLimit(1).minimumScaleFactor(page.heroKeepCase ? 0.5 : 0.3)
                     .truncationMode(.middle)
                 if let suffix = page.heroSuffix {
-                    Text(suffix).font(ReceiptStyle.mono(20 * max(m.heroScale, 0.8), .heavy)).fixedSize()
+                    Text(suffix).font(ReceiptStyle.mono(page.slide == .cover ? 13 : 17, .bold)).fixedSize()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, m.compact ? 2 : 6)
-            if let caption = page.caption {
+            if let estimate = price {
+                estimateLine(estimate, privateOnly: localEstimate != nil)
+            }
+            if let caption = page.caption, !flexibleCover || level < 5 {
                 Text(caption).font(ReceiptStyle.mono(m.compact ? 11 : 11.5, .bold))
                     .lineLimit(2).minimumScaleFactor(0.75)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, m.compact ? 2 : 4)
             }
-            if let chart = page.chart {
-                self.chart(chart, height: m.chartHeight(page)).padding(.top, m.compact ? 8 : 14)
+            if let chart = page.chart, !flexibleCover || level < 4 {
+                self.chart(chart, height: m.chartHeight(page, level: level, priced: price != nil))
+                    .padding(.top, m.compact ? 8 : (flexibleCover && price != nil ? 9 : 14))
             }
             rule.padding(.top, m.compact ? 0 : 4)
             VStack(alignment: .leading, spacing: listed.contains { $0.bar != nil } ? (m.compact ? 3 : 7) : 0) {
@@ -451,14 +579,13 @@ struct WrappedReceiptSlideView: View {
                 Text(L("另外 %@ 个", folded).uppercased()).font(ReceiptStyle.mono(11, .bold))
                     .frame(height: m.rowHeight)
             }
-            if let note = page.note {
+            if let note = page.note, !flexibleCover || level < 3 {
                 Text(note).font(ReceiptStyle.pen(m.penSize)).foregroundColor(ReceiptStyle.pen)
-                    .lineLimit(2).minimumScaleFactor(0.7).lineSpacing(-2)
+                    .lineLimit(continuous ? nil : 2).minimumScaleFactor(0.7)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    // Tilted about its middle: a full-width line then rises and dips by the same
-                    // few points at its ends, which the padding around it absorbs.
-                    .rotationEffect(.degrees(-2), anchor: .center)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) { Capsule().fill(ReceiptStyle.sun).frame(width: 3) }
                     .padding(.top, m.compact ? 9 : 11).padding(.bottom, m.compact ? 6 : 8)
             }
             if !extra.isEmpty {
@@ -466,7 +593,7 @@ struct WrappedReceiptSlideView: View {
                 ForEach(Array(extra.enumerated()), id: \.offset) { _, item in row(item) }
             }
             ForEach(Array(page.caveats.prefix(m.caveats(page, level: level)).enumerated()), id: \.offset) { _, line in
-                Text(line.uppercased()).font(ReceiptStyle.mono(10)).lineLimit(1).minimumScaleFactor(0.65)
+                Text(line.uppercased()).font(ReceiptStyle.mono(10)).lineLimit(continuous ? nil : 1).minimumScaleFactor(0.65)
                     .padding(.top, 2)
             }
             if let stamp = page.stamp, m.stamp(page, level: level) {
@@ -474,10 +601,12 @@ struct WrappedReceiptSlideView: View {
                     .lineLimit(1).minimumScaleFactor(0.6)
                     .foregroundColor(ReceiptStyle.stamp)
                     .padding(.horizontal, 11).padding(.vertical, m.compact ? 3 : 5)
-                    .overlay(Rectangle().stroke(ReceiptStyle.stamp, lineWidth: 2))
-                    .rotationEffect(.degrees(-8))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(ReceiptStyle.stamp, lineWidth: 1.5))
+                    .rotationEffect(.degrees(-5))
                     .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.top, m.compact ? 4 : 8).padding(.trailing, 4)
+                    // Rotation does not affect SwiftUI layout. A 312pt line
+                    // rotated by 5° extends up to 14pt past its measured box.
+                    .padding(.vertical, 15).padding(.trailing, 4)
             }
         }
     }

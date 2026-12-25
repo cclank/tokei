@@ -12,13 +12,14 @@ import { needsTrayCycleData } from "./lib/trayTokens";
 import { pushTrayTooltip, rangeLabel, UsageProvider, useUsageStore } from "./lib/store";
 import { DISPLAY_RANGES, type RangeKey, type Usage } from "./lib/types";
 import { hideQuickPanel, isQuickSurface, openMainWindow } from "./lib/surface";
+import { BrandMark } from "./ui/BrandMark";
 import { Icon } from "./ui/Icon";
 import { Card, CardHeadTrailing } from "./ui/kit";
 import { fill, fs, rgba, T, Theme } from "./ui/theme";
 // The seasonal entry occupies space above the cards. Include it on the
 // first paint so an asynchronous chunk cannot push the entire grid down.
 import YearEntry from "./pages/dashboard/year/Entry";
-import { season } from "./pages/dashboard/year/navigation";
+import { season } from "./pages/dashboard/year/season";
 
 const DashboardPage = lazy(() => import("./pages/Dashboard"));
 const YearWrapped = lazy(() => import("./pages/dashboard/year/YearWrapped"));
@@ -32,16 +33,6 @@ function Loading() {
 
 export type PanelMode = "cards" | "quotaHistory" | "dashboard" | "projects" | "settings" | "year";
 
-function festiveEmoji(): string | null {
-  const d = new Date();
-  const key = `${d.getMonth() + 1}-${d.getDate()}`;
-  if (key === "12-24" || key === "12-25") return "🎄";
-  if (key === "1-1") return "🎉";
-  if (key === "10-31") return "🎃";
-  if (key === "2-14") return "❤️";
-  return null;
-}
-
 function HeaderButton({ icon, active, tip, onClick }: { icon: string; active: boolean; tip: string; onClick: () => void }) {
   return (
     <button type="button" className={`header-button${active ? " active" : ""}`} title={tip} aria-label={tip} aria-pressed={active} onClick={onClick} style={{ fontSize: fs(11) }}>
@@ -53,15 +44,11 @@ function HeaderButton({ icon, active, tip, onClick }: { icon: string; active: bo
 
 function Header({ mode, setMode }: { mode: PanelMode; setMode: (m: PanelMode) => void }) {
   const { lastUpdated } = useUsageStore();
-  const emoji = festiveEmoji();
   const toggle = (target: PanelMode) => setMode(mode === target ? "cards" : target);
   return (
     <header className="panel-header">
       <button className="plain panel-brand" title={L("主页")} onClick={() => setMode("cards")}>
-        <span style={{ position: "relative", display: "grid", placeItems: "center" }}>
-          <Icon name="timer" size={fs(18)} color={rgba(Theme.claude)} strokeWidth={2.6} />
-          {emoji && <span style={{ position: "absolute", right: -9, top: -9, fontSize: fs(11) }}>{emoji}</span>}
-        </span>
+        <BrandMark />
         <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
           <span style={{ fontSize: fs(15), fontWeight: 700, letterSpacing: 0.5, color: T.primary }}>Tokei</span>
           <span style={{ fontSize: fs(9), color: T.tertiary, whiteSpace: "nowrap" }}>{L("知度 · AI 用量")}</span>
@@ -95,7 +82,7 @@ function QuickHeader({ range }: { range: RangeKey }) {
   return (
     <header className="quick-header">
       <div className="quick-brand">
-        <Icon name="timer" size={fs(18)} color={rgba(Theme.claude)} />
+        <BrandMark quick />
         <div>
           <span className="quick-title">Tokei <span>{L("快捷面板")}</span></span>
           <span className="quick-updated" style={{ fontSize: fs(9.5) }}>{lastUpdated}</span>
@@ -357,11 +344,11 @@ function Panel({ ready }: { ready: boolean }) {
     }
   }, [mode, ready, closeSettings, openYear, receipt]);
   return (
-    <div className={`panel${isQuickSurface ? " quick-window" : ""}`}>
-      {isQuickSurface ? <QuickHeader range={range} /> : <Header mode={mode} setMode={setMode} />}
+    <div className={`panel${isQuickSurface ? " quick-window" : mode === "year" ? " year-window" : ""}`}>
+      {isQuickSurface ? <QuickHeader range={range} /> : mode !== "year" && <Header mode={mode} setMode={setMode} />}
       <main className="panel-scroll" ref={scroll}>
         <div className="panel-content">
-          {!isQuickSurface && mode === "cards" && season().featured && <YearEntry home open={openYear} />}
+          {!isQuickSurface && mode === "cards" && <YearEntry home open={openYear} />}
           <Activity mode={isQuickSurface || mode === "cards" ? "visible" : "hidden"}>{home}</Activity>
           <Suspense fallback={<Loading />}>{content}</Suspense>
         </div>

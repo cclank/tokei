@@ -9,7 +9,7 @@ beforeEach(() => runtime.clear());
 const share = await runtime.load("src/lib/share.tsx");
 const { devecoCard, piCard } = await runtime.load("src/cards/tokenUsage.tsx");
 const { cursorCard, zaiCard, zedCard, sub2apiCard, devinCard } = await runtime.load("src/cards/providerQuota.tsx");
-const { grokBotDisplay, grokBotCard } = await runtime.load("src/cards/grok.tsx");
+const { grokCard, grokBotDisplay, grokBotCard } = await runtime.load("src/cards/grok.tsx");
 const ctx = usage => ({ usage, range: "today", rangeLabel: "今日", refreshing: false, pref: (_key, fallback) => fallback });
 const r = { in: 100, out: 20, sessions: 1, requests: 3, cost: 1, cost_cny: 2 };
 const usage = {
@@ -63,6 +63,33 @@ test("provider account lines stay shareable without inflating local overview tot
   assert.equal(base.tools, 1);
   assert.equal(base.cost_cny, 0);
   assert.equal(share.shareTotals(lines.filter(line => line.id !== "claude")).tokens, 0);
+});
+
+test("Build quota survives an empty day, expires at reset and is separate from CLI usage", () => {
+  const window = { id: "cursor-weekly", title: "共享周剩余", used_pct: 30.6, reset: Date.now() / 1000 + 600 };
+  const quota = { available: true, windows: [window], plan: "Premium" };
+  const empty = ctx({ cursor: quota });
+  assert.equal(cursorCard.active(ctx({ cursor: { available: true } })), false);
+  assert.equal(cursorCard.active(empty), true);
+  assert.equal(cursorCard.copyable(empty), false);
+  assert.match(renderToStaticMarkup(cursorCard.render(empty)), /Grok Build 账号.*共享周剩余.*69%/s);
+  const old = renderToStaticMarkup(cursorCard.render(ctx({ cursor: { ...quota, windows: [{ ...window, reset: 1 }] } })));
+  assert.match(old, /已重置/);
+  assert.doesNotMatch(old, /69%/);
+  const sample = { cursor: { ...quota, ...usage.cursor }, grok: { source: "cli", pct: 30.6, window: "week",
+    products: [{ name: "Cursor", pct: 18 }], ranges: { today: { usage_available: true, tokens: 109, sessions: 1,
+      in: 50, out: 8, cr: 30, cw: 20, reason: 1 } } } };
+  const account = renderToStaticMarkup(cursorCard.render(ctx(sample)));
+  assert.match(account, /Grok Build 账号.*原 Cursor/s);
+  const cli = renderToStaticMarkup(grokCard.render(ctx(sample)));
+  assert.match(cli, /Grok Build CLI.*共享周剩余.*69%.*Grok Build（桌面端与 CLI）.*占用 18%.*max\(3px, 18%\)/s);
+  const lines = share.shareToolLines(sample, "today", { showGrok: true, showCursor: true });
+  assert.equal(lines.find(l => l.id === "grok").cacheWrite, 20);
+  assert.equal(share.shareTotals(lines).tokens, 109);
+  sample.grok.ranges.today = { usage_available: true, tokens: 200 };
+  assert.equal(share.shareTotals(share.shareToolLines(sample, "today", { showGrok: true, showCursor: true })).tokens, 200);
+  sample.grok.ranges.today = { sessions: 1, tokens: 500 };
+  assert.equal(share.shareTotals(share.shareToolLines(sample, "today", { showGrok: true, showCursor: true })).tokens, 0);
 });
 
 test("fallback response/message share uses the displayed period and actual drawing inputs", () => {

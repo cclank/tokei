@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -35,6 +36,74 @@ def subagent(timestamp, agent_id, message_id, usage):
 
 
 class KimiCodeScanTests(unittest.TestCase):
+    @contextmanager
+    def desktop_homes(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+            "TOKEI_KIMI_DIR": "", "KIMI_CODE_HOME": "", "KIMI_SHARE_DIR": "",
+        }):
+            cli = Path(tmp) / ".kimi-code"
+            desktop = (Path(tmp) / "Library/Application Support/kimi-desktop/daimon-share"
+                       / "daimon/runtime/kimi-code/home")
+            with mock.patch.multiple(USAGE, HOME=tmp, _IS_WINDOWS=False, _IS_LINUX=False,
+                                     KIMI_CODE_DIR=str(cli), _KIMI_CODE_DEFAULT_DIR=str(cli),
+                                     _KIMI_CODE_LEGACY_DIR=str(Path(tmp) / ".kimi")):
+                yield cli, desktop
+
+    def test_embedded_desktop_sessions_are_local_usage_only(self):
+        with self.desktop_homes() as (cli, desktop):
+            self.create_modern_session(desktop)
+            credentials = desktop / "credentials/kimi-code.json"
+            credentials.parent.mkdir()
+            credentials.write_text('{"access_token":"not-a-cli-login"}')
+            self.assertNotIn(str(credentials), USAGE._kimi_credential_files())
+            self.assertEqual(USAGE._kimi_auth_context(), {})
+            with mock.patch.dict(os.environ, {"TOKEI_KIMI_DIR": str(cli)}):
+                self.assertEqual(USAGE._kimi_wire_files(), [])
+            cache = {}
+            result = USAGE.scan_kimicode(USAGE.range_bounds(), cache)
+            self.assertEqual(USAGE.token_total(result["ranges"]["today"]), 230)
+            self.assertEqual(result["ranges"]["today"]["sessions"], {"session-modern"})
+            with mock.patch.object(USAGE, "_scan_kimi_wire") as parser:
+                USAGE.scan_kimicode(USAGE.range_bounds(), cache)
+                parser.assert_not_called()
+            shutil.rmtree(desktop / "sessions")
+            saved = USAGE.scan_kimicode(USAGE.range_bounds(), cache)
+            self.assertEqual(USAGE.token_total(saved["ranges"]["today"]), 230)
+
+    def test_desktop_copy_preserves_unique_records_in_both_homes(self):
+        with self.desktop_homes() as (cli, desktop):
+            wires, _, _ = self.create_modern_session(cli)
+            shutil.copytree(cli / "sessions", desktop / "sessions")
+            desktop_wire = desktop / wires[0].relative_to(cli)
+            copied = desktop_wire.parents[2]
+            renamed = copied.rename(copied.with_name("imported-copy"))
+            desktop_wire = renamed / desktop_wire.relative_to(copied)
+            extra = self._agent_records(wires)[0]
+            extra["time"] += 200
+            extra["usage"] = {"output": 42}
+            with desktop_wire.open("a") as f:
+                f.write(json.dumps(extra) + "\n")
+            cache = {}
+            for step in range(2):
+                # The CLI subsequently receives the same event, invalidating
+                # the desktop exclusion index without changing its wire.
+                if step:
+                    with wires[0].open("a") as f:
+                        f.write(json.dumps(extra) + "\n")
+                usage = USAGE.scan_kimicode(USAGE.range_bounds(), cache)["ranges"]["today"]
+                self.assertEqual(USAGE.token_total(usage), 272)
+                self.assertEqual(usage["sessions"], {"session-modern"})
+
+    def test_windows_and_linux_use_their_own_desktop_app_data(self):
+        with self.desktop_homes() as (cli, desktop):
+            for windows in (True, False):
+                base = cli.parent / ("roaming" if windows else "xdg")
+                home = base / "kimi-desktop/daimon-share/daimon/runtime/kimi-code/home"
+                wires, _, _ = self.create_modern_session(home)
+                with mock.patch.multiple(USAGE, _IS_WINDOWS=windows, _IS_LINUX=not windows, APPDATA=str(base)), \
+                        mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(base)}):
+                    self.assertEqual(USAGE._kimi_wire_files(), sorted(map(str, wires)))
+
     def create_session(self, root):
         project = "/tmp/kimi-project"
         project_hash = hashlib.md5(project.encode("utf-8")).hexdigest()
@@ -202,6 +271,90 @@ class KimiCodeScanTests(unittest.TestCase):
                 if record.get("type") == "usage.record":
                     records.append(record)
         return records
+
+    def timed_step(self, record):
+        def event(kind, **fields):
+            return {"type": "context.append_loop_event", "time": record["time"],
+                    "event": {"type": kind, **fields}}
+        return [
+            event("step.begin", turnId="turn", step=1, uuid="step"),
+            event("tool.call", stepUuid="step", toolCallId="one"),
+            event("tool.call", stepUuid="step", toolCallId="one"),
+            event("tool.call", stepUuid="different", toolCallId="two"),
+            event("step.end", turnId="turn", step=1, finishReason="tool_use", usage=record["usage"],
+                  llmServerDecodeMs=1000, llmStreamDurationMs=1350, llmFirstTokenLatencyMs=540),
+            record,
+        ]
+
+    def test_timing_matches_once_while_compaction_and_untimed_tokens_survive(self):
+        with self.desktop_homes() as (cli, desktop):
+            wires, _, _ = self.create_modern_session(desktop)
+            first, compaction = self._agent_records([wires[0]])
+            first["usage"]["output"] = 150
+            events = self.timed_step(first) + self.timed_step(compaction)
+            wires[0].write_text("".join(json.dumps(event) + "\n" for event in events))
+            shutil.copytree(desktop / "sessions", cli / "sessions")
+            cache = {}
+            for attempt in range(3):
+                if attempt == 2:
+                    for root in (cli, desktop):
+                        shutil.rmtree(root / "sessions")
+                usage = USAGE.scan_kimicode(USAGE.range_bounds(), cache)["ranges"]["all"]
+                self.assertEqual(USAGE.token_total(usage), 360)
+                self.assertEqual(usage["tool_calls"], 1)
+                models = USAGE._format_token_models(usage["models"])
+                self.assertEqual(models[0]["requests"], 3)
+                self.assertNotIn("request_tokens", models[0])
+                perf = USAGE._perf_summary(usage["perf"])
+                self.assertEqual((perf["n"], perf["tn"], perf["tps"], perf["o"]), (1, 1, 150, 150))
+                self.assertAlmostEqual(perf["ttft"], 0.54, delta=0.02)
+
+    def test_bad_kimi_timing_never_creates_a_rate_or_drops_tokens(self):
+        with self.desktop_homes() as (_, desktop):
+            wires, _, _ = self.create_modern_session(desktop)
+            record = self._agent_records(wires)[0]
+            record["usage"]["output"] = 140
+            for case in ("mismatch", "intervening", "late", "missing", "wrong_scope", "short",
+                         "inconsistent", "failed", "nonfinite", "unrealistic", "overflow"):
+                with self.subTest(case=case):
+                    events = self.timed_step(record.copy())
+                    end = events[-2]["event"]
+                    if case == "mismatch":
+                        end["usage"] = {"inputOther": 10, "output": 140}
+                    elif case == "intervening":
+                        events.insert(-1, {"type": "llm.request"})
+                    elif case == "late":
+                        events[-1]["time"] += 1001
+                    elif case == "missing":
+                        del end["llmServerDecodeMs"]
+                    elif case == "wrong_scope":
+                        events[-1]["usageScope"] = "session"
+                    elif case == "short":
+                        end["llmServerDecodeMs"] = 150
+                    elif case == "inconsistent":
+                        end["llmStreamDurationMs"] = 100
+                    elif case == "failed":
+                        end["finishReason"] = "error"
+                    elif case == "nonfinite":
+                        end["llmServerDecodeMs"] = "NaN"
+                    elif case == "unrealistic":
+                        end["usage"] = events[-1]["usage"] = {"output": 10000}
+                    elif case == "overflow":
+                        end["llmServerDecodeMs"] = 10 ** 400
+                    wires[0].write_text("".join(json.dumps(event) + "\n" for event in events))
+                    day, = USAGE._scan_kimi_wire(wires[0]).values()
+                    self.assertEqual(day["out"], events[-1]["usage"]["output"])
+                    self.assertFalse(day.get("perf"))
+
+    def test_model_counts_require_complete_history_and_ties_have_stable_order(self):
+        day = USAGE._empty_token_day()
+        USAGE._add_token_usage(day, 30, model="kimi-k3", requests=1)
+        USAGE._add_token_usage(day, 50, model="kimi-k3")
+        USAGE._add_token_usage(day, 200, model="k3d2-flash", requests=2)
+        rows = USAGE._format_token_models(day["models"])
+        self.assertEqual(rows, USAGE._format_token_models(dict(reversed(list(day["models"].items())))))
+        self.assertEqual((rows[0]["in"], rows[0]["requests"]), (200, 2))
+        self.assertNotIn("requests", rows[1])
 
     def test_root_wire_mirroring_agent_records_is_counted_once(self):
         with tempfile.TemporaryDirectory() as tmp:

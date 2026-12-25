@@ -174,7 +174,7 @@ class GrokBotTests(unittest.TestCase):
         with mock.patch.object(
                 USAGE, "_provider_quota_enabled",
                 side_effect=lambda provider: provider == "grok_bot"), \
-                mock.patch.object(USAGE, "_cursor_session", return_value=None), \
+                mock.patch.object(USAGE, "_cursor_session", return_value=None) as cursor_session, \
                 mock.patch.object(
                     USAGE, "fetch_grok_bot_quota", return_value=native) as fetch_native, \
                 mock.patch.object(USAGE, "fetch_cursor_quota") as fetch_cursor:
@@ -183,6 +183,7 @@ class GrokBotTests(unittest.TestCase):
         self.assertEqual(result["grok_bot"], native)
         fetch_native.assert_called_once_with()
         fetch_cursor.assert_not_called()
+        cursor_session.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Uses the macOS Grok Bot helper and authorization")
     def test_native_grok_bot_login_is_preferred_and_cached(self):
@@ -372,10 +373,10 @@ class GrokBotTests(unittest.TestCase):
                 "grok_bot", marker, cached,
                 fetched_at=int(datetime.now().timestamp()) - 10 * 60,
             )
-            with mock.patch.object(USAGE, "fetch_cursor_quota", return_value={}) as fetch:
+            with mock.patch.object(USAGE, "_cursor_shared_status", side_effect=TimeoutError) as fetch:
                 quota = USAGE.fetch_grok_bot_quota(session)
 
-        fetch.assert_called_once_with(session, force=True)
+        fetch.assert_called_once_with(session)
         self.assertTrue(quota["stale"])
         self.assertEqual(quota["source"], "cache")
 

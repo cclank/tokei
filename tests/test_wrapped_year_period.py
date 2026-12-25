@@ -1,7 +1,11 @@
+import contextlib
+import io
 import json
+import sys
 import tempfile
 import unittest
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from unittest import mock
 
@@ -17,6 +21,153 @@ def _ledger(days):
 
 class WrappedYearPeriodTests(unittest.TestCase):
     """A four-digit period is one calendar year, bounded on both sides."""
+
+    def test_home_uses_retained_calendar_prices_with_no_io_or_account_recount(self):
+        days = {
+            "claude": {"2026-12-01": {"in": 20, "cost": 0.004}, "2026-12-03": {"in": 20, "cost": 0.004}},
+            "codex": {"2026-12-01": {"in": 40, "cost": 10}},
+            "codex_reserve": {"2026-12-01": {"in": 15, "cost": 3}},
+            "grok": {"2026-12-02": {"out": 7, "cost": 5}},
+            "cursor": {"2026-12-02": {"cost": 500}},
+            "grok_bot": {"2026-12-02": {"cost": 900}},
+            "opencode": {"2026-12-01": {"in": 20, "cost_cny": 13.3,
+                                       "models": {"m": {"cost_cny": 13.3}}}},
+            "deepseek_harness": {"2026-12-01": {"in": 15, "cost_cny": 2,
+                                               "models": {"m": {"cost_cny": 2}}}},
+            "gemini": {"2026-01-01": {"in": 42, "cost": 4.5}, "2027-01-01": {"in": 10, "cost": 99}},
+        }
+        ledger = {"tools": days}
+        with mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+            fixed = USAGE.build_daily_costs("2026", refresh=False, _cache={}, _codex_days=({}, {}))
+        with mock.patch.object(USAGE, "_load_ledger", side_effect=AssertionError("no extra read")):
+            current = USAGE._annual_estimate(ledger, date(2026, 12, 31))
+            self.assertEqual(current, {"year": 2026, "cost": 22.51, "cost_cny": 15.3})
+            self.assertEqual(current["cost"], fixed["year_cost"])
+            self.assertAlmostEqual(current["cost_cny"], sum(r["cost_cny"] for r in fixed["daily"]))
+            self.assertEqual(USAGE._annual_estimate(ledger, date(2027, 1, 7)), current)
+            self.assertIsNone(USAGE._annual_estimate(ledger, date(2027, 1, 8)))
+            self.assertIsNone(USAGE._annual_estimate(ledger, date(2026, 11, 30)))
+            self.assertEqual(USAGE._annual_estimate(ledger, date(2026, 12, 1))["cost"], 17.5)
+
+    def test_home_ignores_malformed_and_missing_data_preserving_subcent_fees(self):
+        ledger = {"tools": {"claude": {"2026-02-30": {"cost": 1}, "2026-01-06": {"cost": float("inf")},
+                                         "2026-01-08": {"cost": True}, "2026-04-01": {"cost": -100},
+                                         "2026-12-29": {"cost": 88}}, "minimax": None}}
+        now = date(2026, 12, 24)
+        self.assertIsNone(USAGE._annual_estimate(ledger, now))
+        self.assertIsNone(USAGE._annual_estimate(None, now))
+        ledger["tools"]["claude"]["2026-12-10"] = {"cost": 0.001}
+        self.assertEqual(USAGE._annual_estimate(ledger, now)["cost"], 0.001)
+
+    def test_complete_annual_models_match_card_prices_without_rewriting_history(self):
+        model = "gemini-3.5-flash"
+        usage = {"in": 1000000, "cached": 900000, "out": 120000, "thoughts": 30000, "cost": 40.0}
+        row = {**usage, "models": {model: dict(usage)}}
+        ledger = {"tools": {"gemini": {"2026-01-06": row},
+                            "codex": {"2026-01-06": {"in": 100, "cost": 2.50}}}}
+        before = json.dumps(ledger, sort_keys=True)
+        price = USAGE.gemini_price(model)
+        # Check the known token components with exact decimal price arithmetic.
+        subtotal = Decimal("2.50") + sum(Decimal(weight) * Decimal(str(price[field]))
+                                         for weight, field in (("0.1", "in"), ("0.9", "cache_read"), ("0.15", "out")))
+        expected = float(subtotal.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        with mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+            summary = USAGE.build_daily_costs("2026", refresh=False, _cache={}, _codex_days=({}, {}))
+            current = USAGE._annual_estimate(ledger, date(2026, 12, 24))
+            previous = USAGE._annual_estimate(ledger, date(2027, 1, 1))
+        self.assertEqual(current["cost"], expected)
+        self.assertEqual(summary["year_cost"], expected)
+        self.assertEqual(previous, current)
+        self.assertEqual(before, json.dumps(ledger, sort_keys=True))
+
+    def test_live_usage_before_ledger_flush_uses_same_prices_in_all_panels(self):
+        # The scanner already holds the full current day. The disk ledger
+        # can still have its previous version, or no entry for today.
+        day = date.today().isoformat()
+        model = "gemini-3.5-flash"
+        def sample(n):
+            fields = {"in": n, "cached": 0, "out": 0, "thoughts": 0, "cost": n / 1e5}
+            return dict(fields, models={model: dict(fields)})
+
+        cache = {USAGE._GEMINI_DAYS_CACHE_KEY: {day: sample(1000000)}}
+        expected = USAGE.gemini_price(model)["in"]
+        for retained in ({}, {day: sample(300000)}, {day: sample(1000000)}):
+            with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": {"gemini": retained}}), \
+                 mock.patch.object(USAGE, "_load_dashboard_cache", return_value=cache), \
+                 mock.patch.object(USAGE, "compute", side_effect=AssertionError("extra scan")):
+                for period in ("1d", "7d", "30d", "365d", day[:4], "all"):
+                    with self.subTest(period=period, retained=bool(retained)):
+                        data = USAGE.build_dashboard(period, separate_cursor=True)
+                        self.assertEqual(data["wrapped"]["total_tokens"], 1000000)
+                        self.assertEqual(data["wrapped"]["total_cost"], expected)
+                        self.assertEqual(data["models"][0]["cost"], expected)
+                        self.assertNotIn("cost_unverified", data["models"][0])
+        self.assertEqual(cache[USAGE._GEMINI_DAYS_CACHE_KEY][day], sample(1000000))
+
+    def test_period_sum_reconciles_tools_independently_on_the_same_date(self):
+        day = date.today().isoformat()
+        cache = {"claude": {"session": {"days": {day: {"in": 40, "cost": 2}}}}}
+        stored = {"tools": {"claude": {day: {"in": 5, "cost": 0.1}},
+                             "pi": {day: {"in": 50, "cost": 3}}}}
+        with mock.patch.object(USAGE, "_load_ledger", return_value=stored), \
+             mock.patch.object(USAGE, "_load_dashboard_cache", return_value=cache):
+            for period in ("1d", "7d", "30d", "365d", day[:4], "all"):
+                with self.subTest(period=period):
+                    data = USAGE.build_dashboard(period)
+                    self.assertEqual(data["wrapped"]["total_tokens"], 90)
+                    self.assertEqual(sum(v["tokens"] for v in data["daily"]), 90)
+                    self.assertEqual(data["wrapped"]["total_cost"], 5)
+
+            with tempfile.TemporaryDirectory() as root, \
+                 mock.patch.object(USAGE, "_load_tokei_config", return_value={"sync_dir": root, "device_id": "test"}), \
+                 mock.patch.object(USAGE, "_read_scan_view", return_value=cache):
+                self.assertTrue(USAGE._write_configured_sync_snapshot({}))
+                summary = json.loads(Path(root, "test.json").read_text())["_dashboard"]
+                self.assertEqual(set(summary), {"daily", "wrapped"})
+                self.assertEqual(set(summary["wrapped"]), {"1d", "7d", "30d", "365d", "all"})
+                for digest in summary["wrapped"].values():
+                    self.assertEqual((digest["total_tokens"], digest["total_cost"]), (90, 5))
+
+    def test_annual_prices_keep_unattributed_or_currency_specific_records(self):
+        usage = {"in": 200, "out": 300, "cr": 50, "cost": 7.0}
+        row = {**usage, "models": {"gpt-5.5": dict(usage)}}
+        for tool in ("grok", "deepseek_harness", "claude", "codex", "opencode", "pi"):
+            self.assertEqual(USAGE._annual_tool_usd(tool, [row], 7.0), 7.0)
+        # More tokens than the saved models, stale high-water cost, and equal
+        # tokens with the wrong cached fraction must all keep the recorded bill.
+        self.assertEqual(USAGE._annual_tool_usd("minimax", [row], 7.0, 600), 7.0)
+        self.assertEqual(USAGE._annual_tool_usd("minimax", [row], 8.0), 8.0)
+        for changes in ({"in": 150, "cr": 100}, {"models": {}}, {"cost_cny": 20},
+                        {"models": {"x": None}}, {"models": {"x": {"cost": float("inf")}}}):
+            self.assertEqual(USAGE._annual_tool_usd("minimax", [{**row, **changes}], 7.0), 7.0)
+        # Authoritative Hermes prices are retained even with complete token counts.
+        self.assertEqual(USAGE._annual_tool_usd("hermes", [row], 7.0), 7.0)
+
+    def test_annual_only_native_currency_never_creates_usd(self):
+        row = {"in": 10000, "cost": 0, "cost_cny": 29.5465462,
+               "models": {"deepseek": {"in": 10000, "cost": 0, "cost_cny": 29.5465462}}}
+        ledger = {"tools": {"deepseek_harness": {"2026-12-01": row}}}
+        self.assertEqual(USAGE._annual_estimate(ledger, date(2026, 12, 24))["cost"], 0)
+        with mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+            self.assertEqual(USAGE.build_daily_costs("2026", refresh=False, _cache={},
+                                                    _codex_days=({}, {}))["year_cost"], 0)
+
+    def test_home_estimate_is_local_only(self):
+        price = {"year": 2026, "cost": 2.5, "cost_cny": 1}
+        with mock.patch.object(USAGE, "compute", return_value={}), \
+                mock.patch.object(USAGE, "_pricing_metadata", return_value={}), \
+                mock.patch.object(USAGE, "_annual_estimate", return_value=price), \
+                mock.patch.object(USAGE, "_write_configured_sync_snapshot") as sync, \
+                mock.patch.object(USAGE, "_schedule_pricing_refresh") as pricing:
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["collector", "--json", "--no-sync-snapshot"]), contextlib.redirect_stdout(out):
+                USAGE.main_json()
+            self.assertEqual(json.loads(out.getvalue())["_annual_estimate"], price)
+            self.assertNotIn("_annual_estimate", pricing.call_args.args[0])
+            sync.assert_not_called()
+            with mock.patch.object(sys, "argv", ["collector", "--json"]), contextlib.redirect_stdout(io.StringIO()):
+                USAGE.main_json()
+            self.assertNotIn("_annual_estimate", sync.call_args.args[0])
 
     def test_window_answers_both_period_filters(self):
         window = USAGE._period_cutoff("2026")
@@ -96,6 +247,16 @@ class WrappedYearPeriodTests(unittest.TestCase):
                 mock.patch.object(USAGE, "_load_dashboard_cache", return_value=cache):
             self.assertEqual(USAGE.build_dashboard("all")["wrapped_years"], [2027, 2026, 2025])
             self.assertEqual(USAGE.build_wrapped("2026", refresh=False, _cache=cache), wrapped)
+            device = USAGE.build_dashboard("2026", separate_cursor=True)
+            self.assertEqual(device["cursor_account_tokens"], 220)
+            self.assertEqual(device["tool_tokens"], {"claude": 30})
+            self.assertEqual(device["wrapped"]["total_tokens"], 30)
+            self.assertEqual(device["wrapped"]["total_cost"], 1)
+            self.assertEqual([d["tokens"] for d in device["daily"]], [30])
+            self.assertNotIn("cursor", device["tool_months"])
+            self.assertFalse(any(row["tool"] == "cursor" for row in device["models"]))
+            self.assertEqual(device["wrapped"]["total_tokens"] + device["cursor_account_tokens"], 250)
+            self.assertEqual(self.dashboard(cache, tools), result)
 
     def test_same_cursor_account_on_two_devices_never_enters_additive_snapshots(self):
         day = date.today().isoformat()
@@ -170,6 +331,18 @@ class WrappedYearPeriodTests(unittest.TestCase):
         self.assertEqual(payload["models"], [])
         self.assertEqual(payload["wrapped"]["total_cost"], 4)
 
+    def test_model_cost_conflict_keeps_exact_tokens_and_direct_total(self):
+        for price, suspect in [(7, True), (2, True), (4, False)]:
+            with self.subTest(price=price):
+                day = {"in": 900, "cached": 200, "out": 100, "reason": 10, "cost": 4,
+                       "models": {"gpt-5": {"in": 700, "cr": 200, "out": 100, "reason": 10, "cost": price}}}
+                payload = self.dashboard({}, {"codex": {"2026-04-15": day}})
+                self.assertEqual(payload["wrapped"]["total_tokens"], 1000)
+                self.assertEqual(payload["wrapped"]["total_cost"], 4)
+                self.assertEqual(payload["models"][0]["tokens"], 1000)
+                self.assertIs(payload["models"][0].get("cost_unverified", False), suspect)
+                self.assertEqual(day["models"]["gpt-5"]["cost"], price)
+
     def test_year_cache_rebuild_stays_local(self):
         with mock.patch.object(USAGE, "_read_scan_view", return_value=None), \
              mock.patch.object(USAGE, "_load_scan_cache", side_effect=[{"_dirty": True}, {}]), \
@@ -235,6 +408,18 @@ class WrappedYearPeriodTests(unittest.TestCase):
     def test_subcent_annual_charge_is_available_to_usd_formatter(self):
         payload = self.dashboard({}, {"claude": {"2026-03-09": {"in": 5, "cost": 0.001}}})
         self.assertEqual(payload["wrapped"]["total_cost"], 0.001)
+
+    def test_home_and_year_costs_round_half_cents_like_the_receipt(self):
+        for raw, expected in ((0.001, 0.001), (0.005, 0.01), (0.015, 0.02), (1.005, 1.01), (5.995, 6.0)):
+            with self.subTest(raw=raw):
+                tools = {"claude": {"2026-02-15": {"in": 5, "cost": raw}}}
+                self.assertEqual(USAGE._annual_estimate({"tools": tools}, date(2026, 12, 24))["cost"], expected)
+                self.assertEqual(self.dashboard({}, tools)["wrapped"]["total_cost"], expected)
+                day = date.today().isoformat()
+                ledger = {"tools": {"claude": {day: {"in": 5, "cost": raw}}}}
+                with mock.patch.object(USAGE, "_load_ledger", return_value=ledger), \
+                     mock.patch.object(USAGE, "_load_dashboard_cache", return_value={}):
+                    self.assertEqual(USAGE.build_dashboard("365d")["wrapped"]["total_cost"], expected)
 
     def test_fixed_year_cny_amounts_and_empty_days(self):
         days = {key: {"in": amount, "cost_cny": amount,

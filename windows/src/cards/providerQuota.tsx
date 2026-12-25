@@ -183,12 +183,14 @@ export function ProviderTokenUsageContent({
   tint,
   ctx,
   periodLabel,
+  note,
   showModels = true,
 }: {
   r: TokenUsageRange;
   tint: RGB;
   ctx: CardContext;
   periodLabel?: string;
+  note?: string;
   showModels?: boolean;
 }) {
   const r = tokenRange(raw);
@@ -206,7 +208,7 @@ export function ProviderTokenUsageContent({
   return (
     <VStack gap={9}>
       <CostHeadline value={Fmt.human(totalTokens(raw))} caption={L("%@ 账号总量", r.coverage ? data(r.coverage) : label)} />
-      <span style={{ fontSize: fs(8.5), color: T.tertiary }}>{L("账号级用量 · 单列统计，避免与本地工具日志重复计算")}</span>
+      <span style={{ fontSize: fs(8.5), color: T.tertiary }}>{note ?? L("账号级用量 · 单列统计，避免与本地工具日志重复计算")}</span>
       {(top.length > 0 || details.length > 0) && <MetricGrid top={top} hit={r.hit} extra={details} tint={tint} />}
       {showModels && r.models.length > 0 && <ModelDisclosure rows={tokenModelRows(r.models)} tint={tint} periodLabel={label} />}
     </VStack>
@@ -228,7 +230,7 @@ function accountUsage(quota: ProviderQuotaStat, range: CardContext["range"]): To
 interface ProviderQuotaCardConfig {
   id: string;
   key: string;
-  name: string;
+  name: CardSpec["name"];
   visibleKey: string;
   tint: RGB;
   setupHint: () => string;
@@ -240,6 +242,7 @@ interface ProviderQuotaCardConfig {
 
 function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
   const usageOf = (ctx: CardContext) => (config.hasAccountUsage ? accountUsage(quotaOf(ctx, config.key), ctx.range) : EMPTY_TOKEN_RANGE);
+  const isBuild = config.id === "cursor";
   return {
     id: config.id,
     name: config.name,
@@ -250,7 +253,8 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
       if (config.activeWhenVisible) return true;
       const quota = quotaOf(ctx, config.key);
       const r = usageOf(ctx);
-      if (config.id === "cursor") return totalTokens(r) > 0 || (r.requests ?? 0) > 0;
+      if (isBuild) return totalTokens(r) > 0 || (r.requests ?? 0) > 0 ||
+        Boolean(quota.available && (quota.windows?.length || quota.details?.length));
       return Boolean(quota.available) || totalTokens(r) > 0;
     },
     presentation: (ctx) => {
@@ -268,12 +272,18 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
       const hasUsage = totalTokens(r) > 0 || (r.requests ?? 0) > 0;
       return (
         <VStack>
-          <CardHead title={config.name} tint={config.tint} />
-          {hasUsage && <ProviderTokenUsageContent r={r} tint={config.tint} ctx={ctx} />}
+          <CardHead title={typeof config.name === "function" ? config.name() : config.name} tint={config.tint} />
+          {hasUsage && <ProviderTokenUsageContent r={r} tint={config.tint} ctx={ctx}
+            note={isBuild ? L("原 Cursor · 账号用量可能包含 CLI，单列统计") : undefined} />}
+          {isBuild && quota.usage_fetch?.status === "unavailable" && (
+            <span style={{ fontSize: fs(8.5), color: T.tertiary }}>
+              {hasUsage ? L("官方用量暂未更新 · 显示已保存的记录") : L("额度已更新 · 该时段用量明细暂不可用")}
+            </span>
+          )}
           {quota.available ? (
             <>
               {hasUsage && <ThinDivider />}
-              <ProviderQuotaContent quota={quota} tint={config.tint} />
+              <ProviderQuotaContent quota={quota} tint={config.tint} expiresAtReset={isBuild} />
             </>
           ) : (
             !hasUsage && <SetupHint text={config.setupHint()} />
@@ -287,11 +297,11 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
 export const cursorCard = providerQuotaCard({
   id: "cursor",
   key: "cursor",
-  name: "Cursor",
+  name: () => L("Grok Build 账号"),
   visibleKey: "showCursor",
   tint: Theme.cursor,
   hasAccountUsage: true,
-  setupHint: () => L("请确认 Cursor.app 已登录；Tokei 会复用其本地登录态读取额度。"),
+  setupHint: () => L("请先登录 Grok Build 桌面端（原 Cursor）。"),
 });
 
 export const zedCard = providerQuotaCard({

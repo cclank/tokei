@@ -20,6 +20,10 @@ struct UsageSummaryBuilderCheck {
         try checkAccountMask()
 
         let usage = try decodeFixture(Self.fixtureJSON)
+        let models = try JSONDecoder().decode([TokenModelStat].self, from: Data(
+            #"[{"name":"a","in":81,"cr":10,"out":9,"requests":4},{"name":"b","tokens":51}]"#.utf8))
+        try expect(models[0].requests == 4 && models[1].requests == nil,
+                   "keep model call counts optional for older history")
         let allVisible = UsageToolVisibility.allVisible
         let staleReserveQuota = try JSONDecoder().decode(
             CodexReserveQuota.self,
@@ -161,7 +165,7 @@ struct UsageSummaryBuilderCheck {
             forToolID: "cursor", usage: cursorUsage, range: .today, visibility: allVisible
         )
         try expect(cursorLine != nil, "cursor line must resolve by toolID")
-        try expect(cursorLine?.name == "Cursor", "cursor line name")
+        try expect(cursorLine?.name == "Grok Build 账号", "cursor line name")
         try expect(cursorLine?.tokens == 50000, "cursor line tokens")
         try expect(cursorLine?.calls == 42, "cursor line requests")
         try expect(cursorLine?.cost == 0.85, "cursor line cost")
@@ -175,6 +179,24 @@ struct UsageSummaryBuilderCheck {
         try expect(accountLines.contains { $0.id == "zai" }, "z.ai must remain independently shareable")
         try expect(UsageSummaryBuilder.totals(for: accountLines) == UsageSummaryBuilder.totals(for: localLines),
                    "provider account lines must not change any local overview total")
+        var buildUsage = cursorUsage
+        buildUsage.grok.ranges.today = try JSONDecoder().decode(GrokRange.self, from:
+            Data(#"{"usage_available":true,"tokens":109,"in":50,"out":8,"cr":30,"cw":20,"reason":1}"#.utf8))
+        let buildLines = UsageSummaryBuilder.toolLines(usage: buildUsage, range: .today, visibility: allVisible)
+            .filter { $0.id == "cursor" || $0.id == "grok" }
+        let cli = buildLines.first { $0.id == "grok" }
+        try expect(cli?.name == "Grok Build CLI" && cli?.cacheWrite == 20 && cli?.tokens == 109,
+                   "Grok Build CLI must include cache writes")
+        try expect(UsageSummaryBuilder.totals(for: buildLines).tokens == 109,
+                   "CLI usage must not be added twice through the account")
+        buildUsage.grok.ranges.today = try JSONDecoder().decode(GrokRange.self, from:
+            Data(#"{"usage_available":true,"tokens":200}"#.utf8))
+        let totalOnly = UsageSummaryBuilder.line(forToolID: "grok", usage: buildUsage, range: .today, visibility: allVisible)
+        try expect(totalOnly?.tokens == 200, "a metered total can arrive without a breakdown")
+        buildUsage.grok.ranges.today = try JSONDecoder().decode(GrokRange.self, from:
+            Data(#"{"tokens":500,"sessions":1}"#.utf8))
+        let snapshot = UsageSummaryBuilder.line(forToolID: "grok", usage: buildUsage, range: .today, visibility: allVisible)
+        try expect(snapshot?.sessions == 1 && snapshot?.tokens == nil, "context snapshot must not inflate totals")
         var hideAccounts = allVisible
         hideAccounts.cursor = false
         hideAccounts.zai = false
@@ -329,7 +351,7 @@ struct UsageSummaryBuilderCheck {
 
         // 分享图按展示名取主题色；漏登记的工具会掉进默认灰（Muse/Kimi/Prime/DeepSeek 曾全灰）。
         let gray = NSColor(Theme.tTertiary)
-        for name in ["Prime Agent", "DeepSeek Harness", "Kimi Code", "Muse Code", "GitHub Copilot", "Cursor", "Grok Bot", "z.ai"] {
+        for name in ["Prime Agent", "DeepSeek Harness", "Kimi Code", "Muse Code", "GitHub Copilot", "Cursor", "Grok Build 账号", "Grok Build CLI", "Grok Bot", "z.ai"] {
             let tint = NSColor(UsageShareImage.tint(for: name))
             try expect(!tint.isEqual(gray), "\(name) share tint must not be gray")
         }

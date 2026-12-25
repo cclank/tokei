@@ -28,6 +28,7 @@ export interface ModelRow {
   tokCR: number;
   tokCW: number;
   tokReason?: number;
+  requests?: number | null;
   webSearches?: number;
   webFetches?: number;
   /** 输入 / 输出已含缓存、推理（DeepSeek Harness 那种口径）。 */
@@ -87,6 +88,7 @@ export function ModelDetailRow({ row, tint }: { row: ModelRow; tint: RGB }) {
       <div style={{ display: "flex", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
         <DetailTag value={`↓ ${Fmt.human(row.tokIn)}`} label={L("输入")} tint={tint} />
         <DetailTag value={`↑ ${Fmt.human(row.tokOut)}`} label={L("输出")} tint={tint} />
+        {row.requests != null && row.requests > 0 && <DetailTag value={Fmt.human(row.requests)} label={L("调用")} tint={tint} />}
         {row.tokCR > 0 && <DetailTag value={`⚡ ${Fmt.human(row.tokCR)}`} label={sub ? L("其中缓存读") : L("缓存读")} tint={tint} />}
         {row.tokCW > 0 && <DetailTag value={`✎ ${Fmt.human(row.tokCW)}`} label={sub ? L("其中缓存写") : L("缓存写")} tint={tint} />}
         {(row.tokReason ?? 0) > 0 && (
@@ -312,6 +314,7 @@ export function tokenModelRows(
       tokCR: cr,
       tokCW: cw,
       tokReason: reason,
+      requests: m.requests,
       componentsAreSubtotals: inclusiveIO,
       priceRef: m.pref,
       serviceTiers: m.service_tiers,

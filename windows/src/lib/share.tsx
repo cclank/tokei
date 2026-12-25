@@ -199,6 +199,7 @@ interface GrokShareRange {
   in?: number;
   out?: number;
   cr?: number;
+  cw?: number;
   reason?: number;
   cost?: number;
   usage_available?: boolean;
@@ -265,7 +266,7 @@ function tokenToolLine(
     cost: includesCost ? n(r.cost) : null,
     tokens: total,
     sessions: n(r.sessions),
-    calls: null,
+    calls: id === "kimicode" ? positive(r.requests) : null,
     input: outputOnly ? null : n(r.in),
     output: n(r.out),
     cacheRead: outputOnly ? null : n(r.cr),
@@ -365,7 +366,7 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
     const hasComponents = n(r.in) + n(r.out) + n(r.cr) + n(r.cw) + n(r.reason) > 0;
     push({
       id: "cursor",
-      name: "Cursor",
+      name: L("Grok Build 账号"),
       cost_cny: positive(r.cost_cny),
       cost: positive(r.cost),
       tokens: total > 0 ? total : null,
@@ -405,17 +406,18 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
   if (visible("grok")) {
     const r = rangeOf<GrokShareRange>(usage, "grok", range);
     const available = r.usage_available === true;
+    const components = n(r.in) + n(r.out) + n(r.cr) + n(r.cw) + n(r.reason);
     push({
       id: "grok",
-      name: "Grok",
+      name: "Grok Build CLI",
       cost: positive(r.cost),
-      tokens: available ? n(r.in) + n(r.out) + n(r.cr) + n(r.reason) : n(r.tokens),
+      tokens: available ? (components || n(r.tokens)) : null,
       sessions: Math.max(n(r.sessions), n(r.usage_sessions)),
       calls: positive(r.usage_calls),
       input: available ? n(r.in) : null,
       output: available ? n(r.out) : null,
       cacheRead: available ? n(r.cr) : null,
-      cacheWrite: null,
+      cacheWrite: available ? positive(r.cw) : null,
       reason: available ? positive(r.reason) : null,
       hit: available ? positive(r.hit) : null,
     });
@@ -564,6 +566,7 @@ const TINTS: Record<string, RGB> = {
   Cursor: Theme.cursor,
   "z.ai": Theme.zai,
   Grok: Theme.grok,
+  "Grok Build CLI": Theme.grok,
   "Grok Bot": Theme.grokBot,
   "Doubao Work": Theme.doubaoWork,
   "Qoder Desktop": Theme.qoder,
@@ -592,7 +595,7 @@ const TINTS: Record<string, RGB> = {
 };
 
 /** 未知名字退回 tTertiary 那样的灰。 */
-const tintFor = (name: string): RGB => TINTS[name] ?? [0.58, 0.58, 0.6];
+const tintFor = (name: string): RGB => name === L("Grok Build 账号") ? Theme.cursor : TINTS[name] ?? [0.58, 0.58, 0.6];
 
 const darker = (c: RGB): RGB => [c[0] * 0.85, c[1] * 0.85, c[2] * 0.85];
 

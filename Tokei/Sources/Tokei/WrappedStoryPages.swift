@@ -11,6 +11,28 @@ import Foundation
 // MARK: - Highlights
 
 extension WrappedStoryData {
+    var scopeLabel: String {
+        if scope.devices > 1 { return L("%@ 台设备", String(scope.devices)) }
+        return includesCursor ? L("本机") + " + Grok Build" : L("本机")
+    }
+
+    var cursorOnlyLabel: String? {
+        guard wrapped.total_tokens == 0, scope.cursorAccount > 0 else { return nil }
+        return L("Grok Build 账号（另计）") + "  " + Self.grouped(scope.cursorAccount) + " tokens"
+    }
+
+    private var dailyCoverage: String? {
+        guard scope.partialDays, wrapped.total_tokens > 0 else { return nil }
+        let percentage = Self.percent(months.reduce(0, +), of: wrapped.total_tokens)
+        guard percentage < 100 else { return L("明细与汇总有差异") }
+        return L("逐日明细覆盖 %@", Self.coveragePercent(percentage))
+    }
+
+    private static func coveragePercent(_ value: Double) -> String {
+        if value >= 99.95 && value < 100 { return ">99.9%" }
+        return String(format: "%.1f%%", value)
+    }
+
     static func dayCount(_ days: Int) -> String {
         days == 1 ? L("1 天") : L("%@ 天", days)
     }
@@ -228,10 +250,12 @@ extension WrappedStoryData {
                  text: WrappedStoryText = WrappedStoryText()) -> String {
         let chosen = resolved(selection, options: options)
         var lines = [L("我的 %@ 年 AI 编程小票，由 Tokei 打印。", String(year))]
+        if scope.devices > 1 { lines.append(scopeLabel) }
         if let headline = highlight(chosen.headline, options: options, text: text) { lines.append(headline.sentence) }
         let stats = chosen.stats.compactMap { highlight($0, options: options, text: text) }
             .map { L("%@：%@", $0.label, $0.value) }
         if !stats.isEmpty { lines.append(stats.joined(separator: " · ")) }
+        if let dailyCoverage { lines.append(dailyCoverage) }
         lines.append("#TokeiWrapped")
         return lines.joined(separator: "\n")
     }
@@ -262,8 +286,9 @@ extension WrappedStoryData {
     }
 
     private func coverage(_ tokens: Int) -> String? {
-        tokens < wrapped.total_tokens
-            ? L("明细覆盖 %@ 的 token", Self.percentText(Self.percent(tokens, of: wrapped.total_tokens))) : nil
+        let percent = Self.percent(tokens, of: wrapped.total_tokens)
+        return tokens < wrapped.total_tokens
+            ? L("明细覆盖 %@ 的 token", scope.devices > 1 ? Self.coveragePercent(percent) : Self.percentText(percent)) : nil
     }
 
     private func shareValue(_ item: WrappedStoryShare, _ text: WrappedStoryText) -> String {
@@ -285,14 +310,27 @@ extension WrappedStoryData {
         case .cover:
             let opening = highlight(lead, options: options, text: text)
             page.label = L("我的 %@ 年度回顾", String(year))
-            page.hero = opening?.value ?? text.tokens(w.total_tokens)
-            page.caption = opening?.sentence
+            page.hero = text.tokens(w.total_tokens)
+            page.heroSuffix = "TOKENS"
+            page.heroSize = 66
+            if !options.hideCosts {
+                page.estimate = AnnualEstimate(usd: w.total_cost, partial: hasNonUSDCost, forSharing: true)
+            }
+            page.caption = lead == .tokens ? nil : opening?.sentence
             page.note = leadRemark(text: text)
             let end = isClosed ? "12/31" : (today.map { $0.dropFirst(5).replacingOccurrences(of: "-", with: "/") } ?? "12/31")
             page.rows = [Row(name: L("期间"), value: "01/01 – \(end)"),
                          Row(name: L("活跃天数"), value: "\(w.active_days) / \(daysInYear)")]
-            if lead != .tokens { page.rows.append(Row(name: L("token 总量"), value: text.tokens(w.total_tokens))) }
+            page.rows.append(Row(name: L("token 总量"), value: Self.grouped(w.total_tokens), bold: true))
+            // Partial histories carry an explicit coverage note under the chart.
+            if let high = weeks.max(), high > 0 {
+                page.chart = .init(bars: weeks.map { Double($0) / Double(high) }, marked: weeks.firstIndex(of: high),
+                                   ticks: [1: "01", 13: "04", 26: "07", 39: "10", 51: "12"])
+            }
             if toolCount > 0 { page.rows.append(Row(name: L("工具"), value: "\(toolCount)")) }
+            if scope.cursorAccount > 0 {
+                page.rows.append(Row(name: L("Grok Build 账号（另计）"), value: Self.grouped(scope.cursorAccount)))
+            }
             page.stamp = isClosed ? L("年度结清") : L("仍在计数")
 
         case .tokens:
@@ -307,11 +345,15 @@ extension WrappedStoryData {
                 page.hero = text.tokens(w.total_tokens)
             }
             if let split, !outputOnly {
+                func amount(_ count: Int?, _ percent: Double) -> String {
+                    let share = Self.percentText(percent)
+                    return count.map { text.tokens($0) + "  " + share } ?? share
+                }
                 page.rows += [
-                    Row(name: L("缓存读取"), value: Self.percentText(split.cacheRead), circled: split.cacheRead >= 50),
-                    Row(name: L("输入"), value: Self.percentText(split.input)),
-                    Row(name: L("输出"), value: Self.percentText(split.output)),
-                    Row(name: L("缓存写入"), value: Self.percentText(split.cacheWrite)),
+                    Row(name: L("缓存读取"), value: amount(scope.split?.read, split.cacheRead), circled: split.cacheRead >= 50),
+                    Row(name: L("输入"), value: amount(scope.split?.input, split.input)),
+                    Row(name: L("输出"), value: amount(scope.split?.output, split.output)),
+                    Row(name: L("缓存写入"), value: amount(scope.split?.write, split.cacheWrite)),
                 ]
                 if let partial = coverage(splitTokens) {
                     page.caveats.append(partial)
@@ -335,8 +377,9 @@ extension WrappedStoryData {
                                           value: Self.usd(usd.total), bold: true))
                     if usd.partial { page.caveats.append(L("部分费用没有美元记录，未计入")) }
                     page.caveats.append(L("按 API 价格估算"))
-                    let coffees = Int((usd.total / Self.coffeePrice).rounded())
-                    if comparesCosts(options), coffees >= 10 {
+                    if comparesCosts(options),
+                       let coffees = Int(exactly: (Self.roundedUSD(usd.total) / Self.coffeePrice).rounded()),
+                       coffees >= 10 {
                         asides.append(L("≈ %@ 杯咖啡", Self.grouped(coffees)))
                         page.coffeeRing = true
                     }
@@ -347,11 +390,14 @@ extension WrappedStoryData {
             page.caveats += asides
 
         case .tools:
-            page.label = L("年度最常用工具")
-            page.hero = tools.first?.name ?? "-"
+            page.label = toolTokens < w.total_tokens ? L("工具") : L("年度最常用工具")
+            page.hero = tools.first?.name ?? L("未归属工具")
             page.heroSize = 42
             let largest = max(tools.map(\.share).max() ?? 100, 1)
             page.rows = tools.map { Row(name: $0.name, value: shareValue($0, text), bar: $0.share / largest) }
+            if scope.devices > 1 && toolTokens < w.total_tokens {
+                page.rows.append(Row(name: L("未归属工具"), value: text.tokens(w.total_tokens - toolTokens)))
+            }
             switch toolEvolution {
             case let .switched(month, from, to, changes):
                 page.note = L("%@起，%@ 超过了 %@。", text.month(month), to, from)
@@ -367,15 +413,18 @@ extension WrappedStoryData {
                     } else { page.note = L("%@ 个工具雨露均沾，谁也不得罪。", toolCount) }
                 }
             }
-            page.extra.insert(Row(name: L("工具"), value: "\(toolCount)"), at: 0)
-            if includesCursor { page.caveats.append(L("Cursor 按账号统计，跨设备只计一次")) }
+            if toolCount > 0 {
+                let prefix = toolTokens < w.total_tokens ? "≥ " : ""
+                page.extra.insert(Row(name: L("工具"), value: prefix + "\(toolCount)"), at: 0)
+            }
+            if includesCursor { page.caveats.append(L("Grok Build 按账号统计，跨设备只计一次")) }
             if let partial = coverage(toolTokens) { page.caveats.append(partial) }
 
         case .models:
             let rows = modelRows { L("另外 %@ 个", $0) }
             let largest = max(rows.map(\.share).max() ?? 100, 1)
             page.label = modelTokens < w.total_tokens ? L("模型") : L("本命模型")
-            page.hero = text.model(models.first?.name ?? "-")
+            page.hero = models.first.map { text.model($0.name) } ?? L("未归属模型")
             page.heroSize = 56
             page.heroKeepCase = true
             page.rows = rows.enumerated().map { index, item in
@@ -384,6 +433,7 @@ extension WrappedStoryData {
             }
             let ranksCosts = comparesCosts(options)
             if let partial = coverage(modelTokens) {
+                page.rows.append(Row(name: L("未归属模型"), value: text.tokens(w.total_tokens - modelTokens)))
                 page.caveats.append(partial)
             } else if let top = models.first {
                 if models.count == 1 { page.note = L("全年只用一个模型，够专一。") }
@@ -399,7 +449,10 @@ extension WrappedStoryData {
                                       bold: true, circled: true, keepNameCase: true))
                 page.caveats.append(L("账单最高") + " · " + L("按 API 价格估算"))
             }
-            page.extra.append(Row(name: L("模型数"), value: "\(models.count)"))
+            if !models.isEmpty {
+                let prefix = modelTokens < w.total_tokens ? "≥ " : ""
+                page.extra.append(Row(name: L("模型数"), value: prefix + "\(models.count)"))
+            }
 
         case .rhythm:
             page.label = L("编程人格")
@@ -413,7 +466,11 @@ extension WrappedStoryData {
                                    marked: hour, ticks: [0: "00", 6: "06", 12: "12", 18: "18", 23: "23"])
                 page.rows.append(Row(name: L("高峰时段"), value: Self.hourText(hour), bold: true))
                 if timedTokens < w.total_tokens {
-                    page.caveats.append(L("有时段记录的 token 占 %@", Self.percentText(Self.percent(timedTokens, of: w.total_tokens))))
+                    let percent = Self.percent(timedTokens, of: w.total_tokens)
+                    page.caveats.append(L("有时段记录的 token 占 %@", scope.devices > 1
+                        ? Self.coveragePercent(percent) : Self.percentText(percent)))
+                } else if timedTokens > w.total_tokens {
+                    page.caveats.append(L("明细与汇总有差异"))
                 }
             }
             if let weekday = busiestWeekday { page.rows.append(Row(name: L("最忙的星期"), value: weekdayName(weekday))) }
@@ -496,12 +553,13 @@ extension WrappedStoryData {
             }
             if options.hideProjects {
                 page.note = L("项目名已隐藏，你自己心里有数。")
-            } else if let top = rows.first {
+            } else if !scope.partialProjects, let top = rows.first {
                 if hasProjectTotal, top.share >= 50 { page.note = L("%@ 占了 %@，绝对主角。", nameInNote(top.name), Self.percentText(top.share)) }
                 else if projectCount >= 10 { page.note = L("碰过 %@ 个项目，都写完了吗？", projectCount) }
                 else { page.note = L("%@ 是今年的心头好。", nameInNote(top.name)) }
             }
-            page.extra.append(Row(name: L("项目数"), value: "\(projectCount)"))
+            page.extra.append(Row(name: L("项目数"), value: (scope.partialProjects ? "≥ " : "") + "\(projectCount)"))
+            if scope.partialProjects { page.caveats.append(L("仅统计有明细的项目")) }
             if w.max_projs_day > 0 { page.extra.append(Row(name: L("单日最多项目"), value: "\(w.max_projs_day)")) }
             if let tokens = w.project_tokens, let partial = coverage(tokens) { page.caveats.append(partial) }
 
@@ -516,7 +574,7 @@ extension WrappedStoryData {
                 // Money badges print the dollar total in Wrapped's own form.
                 let detail = Self.costBadges[badge.title] != nil
                     ? "≈" + Self.usd(w.total_cost) : text.badgeDetail(badge)
-                return Row(name: "[X] " + text.badgeTitle(badge.title), value: detail, bold: true)
+                return Row(name: "✓  " + text.badgeTitle(badge.title), value: detail, bold: true)
             }
             if earned.contains(where: { Self.costBadges[$0.title] != nil }) {
                 page.caveats.append(L("按 API 价格估算"))
@@ -542,6 +600,9 @@ extension WrappedStoryData {
             if ([chosen.headline] + chosen.stats).contains(.cost) || Self.costBadges[chosen.badge] != nil {
                 page.caveats.append(L("按 API 价格估算"))
             }
+        }
+        if [.cover, .days, .months, .summary].contains(slide), let dailyCoverage {
+            page.caveats.append(dailyCoverage)
         }
         return page
     }

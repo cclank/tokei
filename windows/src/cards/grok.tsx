@@ -138,8 +138,10 @@ function grokQuotaSourceLabel(source?: string | null): string {
 /** 账单 product 字段 → 更可读的名称。 */
 function grokProductLabel(raw: string): string {
   switch (raw.toLowerCase()) {
+    case "cursor":
+      return L("Grok Build（桌面端与 CLI）");
     case "grokbuild":
-      return L("Grok Build（本机 CLI）");
+      return "Grok Build CLI";
     case "api":
       return L("开放 API（api.x.ai）");
     case "grokchat":
@@ -152,8 +154,10 @@ function grokProductLabel(raw: string): string {
 /** 分产品占用说明（悬停）。 */
 function grokProductHelp(raw: string): string {
   switch (raw.toLowerCase()) {
+    case "cursor":
+      return L("统一版桌面端与 CLI 在共享额度中的占比，账单标记为 Cursor。");
     case "grokbuild":
-      return L("Grok Build / 本机 CLI 编程消耗，占用本周统一额度池的比例。");
+      return L("旧版 Grok Build CLI 在共享额度中的占比。");
     case "api":
       return L("通过 xAI 开放 API（api.x.ai / Console 密钥）调用模型的消耗，与 CLI 共用同一周额度池。");
     case "grokchat":
@@ -178,7 +182,7 @@ function GrokProductShareRow({ name, usedPct, tint, help }: { name: string; used
           {L("占用 %@%%", usedPct.toFixed(0))}
         </span>
       </HStack>
-      <MiniBar value={Math.max(0, Math.min(100, 100 - usedPct))} tint={gradient(tint, 0.75)} />
+      <MiniBar value={usedPct} tint={gradient(tint, 0.75)} />
     </div>
   );
 }
@@ -186,8 +190,8 @@ function GrokProductShareRow({ name, usedPct, tint, help }: { name: string; used
 function GrokQuotaStatus({ stat }: { stat: GrokStat }) {
   const updated = stat.q_updated != null ? Fmt.reset(stat.q_updated) : L("更新时间未知");
   const help =
-    stat.source === "live"
-      ? L("已开启 Grok 实时额度查询。Grok Build / API 等为同一周额度池内的占用拆分，共享上方重置时间。")
+    stat.source === "live" || stat.source === "cli"
+      ? L("额度来自当前登录账号。统一订阅的周额度由 Grok Build、Grok 和 Grok Bot 共享。")
       : L("默认只读 ~/.grok 本地日志，不访问网络");
   return (
     <div title={help}>
@@ -222,12 +226,12 @@ function grokMetrics(r: ReturnType<typeof grokRange>): Metric[] {
     if (r.cw > 0) items.push(metric("square.stack", L("缓存写"), Fmt.human(r.cw)));
     items.push(metric("arrow.up", L("输出"), Fmt.human(r.out)));
     if (r.reason > 0) items.push(metric("brain", L("推理"), Fmt.human(r.reason)));
-    items.push(metric("waveform", L("调用"), String(r.usage_calls)));
+    if (r.usage_calls > 0) {
+      items.push(metric("waveform", L("调用"), String(r.usage_calls)));
+    }
   }
-  items.push(
-    metric("arrow.triangle.2.circlepath", L("轮次"), String(r.turns ?? 0)),
-    metric("wrench.and.screwdriver", L("工具"), String(r.tools ?? 0)),
-  );
+  if (r.turns != null && r.turns > 0) items.push(metric("arrow.triangle.2.circlepath", L("轮次"), String(r.turns)));
+  if (r.tools != null && r.tools > 0) items.push(metric("wrench.and.screwdriver", L("工具"), String(r.tools)));
   if (r.duration != null && r.duration > 0) items.push(metric("clock", L("耗时"), Fmt.duration(r.duration * 1000)));
   if (r.ctx != null && r.ctx > 0) items.push(metric("chart.bar.fill", L("窗口"), `${r.ctx.toFixed(0)}%`));
   if (r.ttft != null && r.ttft > 0) {
@@ -259,7 +263,7 @@ function GrokCard({ ctx }: { ctx: CardContext }) {
   const products = periodEnded ? [] : (g.products ?? []).filter((p) => p.pct != null);
   return (
     <VStack>
-      <CardHead title="Grok" tint={Theme.grok} sessions={r.sessions} />
+      <CardHead title="Grok Build CLI" tint={Theme.grok} sessions={r.sessions} />
       {hasUsage ? (
         <>
           <CostHeadline
@@ -300,7 +304,7 @@ function GrokCard({ ctx }: { ctx: CardContext }) {
           <ThinDivider />
           {/* 总剩余：同一周额度池。分产品 usagePercent 是该产品在池内的占用占比，不是独立额度剩余。 */}
           <QuotaRow
-            title={g.window === "month" ? L("月剩余") : L("周剩余")}
+            title={g.window === "month" ? L("月剩余") : L("共享周剩余")}
             pct={100 - used}
             reset={g.reset}
             tint={Theme.grok}
@@ -346,7 +350,7 @@ function GrokCard({ ctx }: { ctx: CardContext }) {
 
 export const grokCard: CardSpec = {
   id: "grok",
-  name: "Grok",
+  name: "Grok Build CLI",
   visibleKey: "showGrok",
   visibleDefault: true,
   tint: Theme.grok,

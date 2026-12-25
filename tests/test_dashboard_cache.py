@@ -224,9 +224,15 @@ class DashboardCacheTests(unittest.TestCase):
             next(model["tokens"] for model in daily["models"] if model["tool"] == "qoderwork"),
             30,
         )
-        self.assertEqual(daily["daily"][0]["total"], 7.25)
+        # Gemini's cached estimate predates the current model rates. The
+        # recorded Hermes and OpenClaw charges remain authoritative.
+        rate = USAGE.gemini_price("gemini-3.5-flash")
+        estimated = (70 * rate["in"] + 30 * rate["cache_read"] + 30 * rate["out"]) / 1e6
+        expected = round(2.50 + 3.50 + estimated, 2)
+        self.assertEqual(daily["daily"][0]["total"], expected)
         self.assertEqual(wrapped["total_tokens"], 255)
-        self.assertEqual(wrapped["total_cost"], 7.25)
+        self.assertEqual(wrapped["total_cost"], expected)
+        self.assertEqual(gemini["cost"], 1.25)
         self.assertEqual(sum(wrapped["hours"]), 255)
 
     def test_qodercli_exact_usage_is_included_once_in_dashboard_and_wrapped(self):
@@ -328,7 +334,10 @@ class DashboardCacheTests(unittest.TestCase):
 
         self.assertIn("var `in`: Int = 0", model)
         self.assertIn("d.in += s.in; d.out += s.out", sync)
-        self.assertIn("+ qoderwork.in + qoderwork.out", dashboard)
+        self.assertIn("usage.dashboardTools(key)", dashboard)
+        breakdown = (root / "Tokei/Sources/Tokei/DashboardTokenBreakdown.swift").read_text()
+        self.assertIn("let qw = qoderwork.ranges.get(key)", breakdown)
+        self.assertIn('put("qoderwork", qw.in, qw.out)', breakdown)
 
     def test_valid_cache_is_loaded_once_without_rescanning(self):
         cache = {"v": USAGE._SCAN_CACHE_VERSION, "_dirty": False}

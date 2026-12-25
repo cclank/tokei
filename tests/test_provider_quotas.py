@@ -479,13 +479,145 @@ class ProviderQuotaTests(unittest.TestCase):
         quota = USAGE._normalize_cursor_quota(summary, identity=session, updated=1_800_000_000)
 
         self.assertTrue(quota["available"])
-        self.assertEqual(quota["plan"], "Cursor Pro")
+        self.assertEqual(quota["plan"], "Pro")
+        self.assertEqual([row["title"] for row in quota["windows"]], ["Grok / Composer", "第三方模型"])
         self.assertEqual([row["id"] for row in quota["windows"]], ["cursor-auto", "cursor-api"])
         self.assertEqual([row["used_pct"] for row in quota["windows"]], [12.5, 7.5])
         self.assertEqual(quota["windows"][0]["reset"], 1_788_220_800)
         self.assertEqual(quota["details"][0]["value"], "$3.88 / $20.00")
         self.assertEqual(quota["details"][1]["value"], "$4.50 / $10.00")
         self.assertIsNone(quota["windows"][1]["detail"])
+
+    def test_build_shared_week_requires_explicit_same_session_flag_and_valid_meter(self):
+        summary = {"membershipType": "ultra", "billingCycleEnd": 1_900_000_000,
+                   "individualUsage": {"plan": {"autoPercentUsed": 2, "apiPercentUsed": 90},
+                                       "onDemand": {"limit": 1000, "used": 500}}}
+        status = {"isUnified": True, "hasNonZeroIncludedLimit": True, "usagePercent": 30.6,
+                  "currentPeriodStart": "1800000000000", "nextResetTimestampUtc": 1_800_604_800,
+                  "cursorPlanName": "Grok Build Premium"}
+        legacy = {"gpt-4": {"numRequests": 9, "maxRequestUsage": 10}}
+        def read(**updates):
+            return USAGE._normalize_cursor_quota(
+                summary, sand_usage={**status, **updates}, request_usage=legacy, updated=1_800_000_100)
+
+        q = read()
+        self.assertEqual(q["plan"], "Premium")
+        self.assertEqual(q["details"], [])
+        self.assertEqual(len(q["windows"]), 1)
+        window = q["windows"][0]
+        self.assertEqual((window["title"], window["used_pct"], window["reset"], window["window_minutes"]),
+                         ("共享周剩余", 30.6, 1_800_604_800, 10080))
+        self.assertEqual(read(usagePercent=0)["windows"][0]["used_pct"], 0)
+        for invalid in ({"usagePercent": None}, {"usagePercent": -1}, {"usagePercent": 105},
+                        {"nextResetTimestampUtc": 1_900_000_000}, {"includedLimitZero": True},
+                        {"hasNonZeroIncludedLimit": False}):
+            value = read(**invalid)["windows"][0]
+            self.assertFalse(value["usage_known"])
+            self.assertIsNone(value["used_pct"])
+        # No migration by matching a plan name or reset timestamp.
+        for flag in (False, None, "true", 1):
+            self.assertEqual(read(isUnified=flag)["windows"][0]["used_pct"], 90)
+
+    def test_build_legacy_aggregate_needs_actual_usage_not_just_a_limit(self):
+        for plan, expected in [({"used": 250, "limit": 1000}, 25), ({"totalPercentUsed": 0}, 0)]:
+            quota = USAGE._normalize_cursor_quota({"individualUsage": {"plan": plan}})
+            self.assertEqual(quota["windows"][0]["used_pct"], expected)
+        quota = USAGE._normalize_cursor_quota({"individualUsage": {"plan": {"limit": 1000}}})
+        self.assertEqual(quota["windows"], [])
+        self.assertEqual(quota["details"], [])
+        quota = USAGE._normalize_cursor_quota({"individualUsage": {"plan": {"limit": 1000, "totalPercentUsed": 2}}})
+        self.assertEqual(quota["details"][0]["value"], "$0.20 / $10.00")
+
+    def test_build_keeps_desktop_and_terminal_events_out_of_bot_usage_and_vice_versa(self):
+        now = int(datetime.now().timestamp() * 1000)
+        def event(client, key=None):
+            return {"timestamp": now, "model": "grok-4.7", "clientType": client, "usageEventId": key,
+                    "tokenUsage": {"inputTokens": 10, "outputTokens": 2, "cacheWriteTokens": 1}}
+        events = [event("cursor", "desktop"), event("cli", "terminal"), event("cli", "terminal"),
+                  event("SAND", "bot"), event(None), event(None)]
+        build = USAGE._normalize_cursor_usage_events(events)["ranges"]["today"]
+        self.assertEqual((build["requests"], build["tokens"], build["cw"]), (4, 52, 4))
+        self.assertEqual(build["models"][0]["requests"], 4)
+        bot = USAGE._grok_bot_usage_from_bridge({"usageFetched": True, "usageEventsDisplay": events[:4]})
+        self.assertEqual(bot["ranges"]["today"]["tokens"], 13)
+        self.assertNotIn("requests", bot["ranges"]["today"]["models"][0])
+
+    def test_build_legacy_day_excludes_partial_model_counts(self):
+        current = datetime.now().date()
+        days = {
+            current.isoformat(): {"tokens": 20, "requests": 1, "models": {
+                "grok-4.7": {"tokens": 20, "requests": 1}}},
+            (current - timedelta(days=1)).isoformat(): {"tokens": 15, "requests": 1, "models": {
+                "grok-4.7": {"tokens": 15}}},
+        }
+        ranges = USAGE._provider_usage_from_days(days)["ranges"]
+        self.assertEqual(ranges["today"]["models"][0]["requests"], 1)
+        self.assertNotIn("requests", ranges["all"]["models"][0])
+
+    def test_build_refresh_leaves_native_bot_cache_alone_even_with_unified_plan(self):
+        def request(url, **kwargs):
+            self.assertTrue(url.startswith("https://cursor.com/api/"))
+            if url.endswith("/usage-summary"):
+                return {"membershipType": "free"}
+            if url.endswith("/get-sand-usage-status"):
+                return {"isUnified": True, "usagePercent": 42, "nextResetTimestampUtc": 2_000_000_000}
+            if url.endswith("/get-filtered-usage-events"):
+                return {"usageEventsDisplay": []}
+            return {}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            native = {"available": True, "source": "grok-bot-api", "plan": "Native Bot"}
+            USAGE._save_provider_quota_cache("grok_bot", "native-marker", native)
+            with mock.patch.object(USAGE, "_provider_json_request", side_effect=request) as calls:
+                quota = USAGE.fetch_cursor_quota({"marker": "desktop", "cookie": "test", "subject": "123"})
+            self.assertEqual(quota["windows"][0]["used_pct"], 42)
+            self.assertEqual([c.args[0].rsplit("/", 1)[-1] for c in calls.call_args_list],
+                             ["get-sand-usage-status", "me", "get-filtered-usage-events"])
+            self.assertEqual(USAGE._cached_provider_quota("grok_bot", "native-marker", 300), native)
+
+    def test_build_incomplete_usage_page_preserves_only_same_login_history(self):
+        event = {"timestamp": int(datetime.now().timestamp() * 1000), "tokenUsage": {"inputTokens": 10}}
+        session = {"marker": "account-a", "cookie": "test"}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.object(USAGE, "_provider_json_request", return_value={"membershipType": "pro"}), \
+                    mock.patch.object(USAGE, "_fetch_cursor_usage_events",
+                                      side_effect=[[event], ValueError(), ValueError()]):
+                fresh = USAGE.fetch_cursor_quota(session)
+                stale = USAGE.fetch_cursor_quota(session, force=True)
+                other = USAGE.fetch_cursor_quota(dict(session, marker="account-b"))
+            self.assertEqual(stale["usage_fetch"]["status"], "unavailable")
+            self.assertEqual(stale["usage"]["ranges"]["today"]["tokens"], 10)
+            self.assertEqual(stale["usage_updated"], fresh["updated"])
+            self.assertNotIn("usage", other)
+
+    def test_build_cached_usage_rolls_over_at_midnight_without_extending_age(self):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2027, 1, 1, 0, 1).astimezone(tz)
+        now = int(Clock.now().timestamp())
+        old = {"updated": now, "usage_updated": now - 100,
+               "usage": {"days": {"2026-12-31": {"tokens": 10}}}}
+        with mock.patch.object(USAGE, "datetime", Clock), \
+                mock.patch.object(USAGE, "_cached_provider_quota", return_value=old):
+            ranges = USAGE._cached_cursor_quota("test", 300)["usage"]["ranges"]
+            self.assertEqual(ranges["today"]["tokens"], 0)
+            self.assertEqual(ranges["yesterday"]["tokens"], 10)
+            self.assertEqual(ranges["all"]["tokens"], 0)
+            self.assertEqual(ranges["all"]["coverage"], "本年")
+            old["usage_updated"] = now - 3601
+            self.assertNotIn("usage", USAGE._cached_cursor_quota("test", 300))
+
+    def test_build_error_does_not_cancel_native_bot_refresh(self):
+        with mock.patch.object(USAGE, "_provider_quota_enabled", side_effect=lambda p: p in ("cursor", "grok_bot")), \
+                mock.patch.object(USAGE, "scan_grok_quota", return_value=None), \
+                mock.patch.object(USAGE, "fetch_cursor_quota", side_effect=TimeoutError), \
+                mock.patch.object(USAGE, "fetch_grok_bot_quota", return_value={"available": True}):
+            errors = {}
+            results = USAGE.scan_provider_quotas(errors)
+        self.assertEqual(results["grok_bot"], {"available": True})
+        self.assertEqual(set(errors), {"cursor_quota"})
 
     def test_cursor_total_spend_uses_percent_when_plan_used_is_allotment(self):
         quota = USAGE._normalize_cursor_quota({
@@ -597,6 +729,7 @@ class ProviderQuotaTests(unittest.TestCase):
         self.assertAlmostEqual(today["cost"], 0.15)
         self.assertEqual(today["models"][0]["name"], "GPT-5.6 Sol")
         self.assertEqual(today["models"][0]["tokens"], 205)
+        self.assertEqual(today["models"][0]["requests"], 2)
 
     def test_zed_maps_limited_and_unlimited_prediction_plans(self):
         payload = {

@@ -1,6 +1,7 @@
 // Calendar-year calculations shared by the receipts and caption. Keep the
 // thresholds in sync with WrappedStory.swift and CALCULATION.md §8.
 import type { DashboardPayload, WrappedPreviousYear } from "../types";
+import { L } from "../../../lib/i18n";
 
 const toolLabels = new Map(
   Object.entries({
@@ -8,9 +9,8 @@ const toolLabels = new Map(
     codex: "Codex",
     codex_reserve: "Codex",
     gemini: "Gemini",
-    cursor: "Cursor",
     antigravity: "Antigravity",
-    grok: "Grok Build",
+    grok: "Grok Build CLI",
     hermes: "Hermes",
     openclaw: "OpenClaw",
     opencode: "OpenCode",
@@ -37,8 +37,8 @@ const toolLabels = new Map(
     qodercli_cn: "Qoder CN",
   }),
 );
-const toolName = (id: string) => toolLabels.get(id) ?? id;
-const suffixes = new Set([...toolLabels.values(), "Codex Reserve"]);
+const toolName = (id: string) => id === "cursor" ? L("Grok Build 账号") : toolLabels.get(id) ?? id;
+const suffixes = new Set([...toolLabels.values(), "Codex Reserve", "Cursor", "Grok Build"]);
 const includesReasoning = new Set(["codex", "codex_reserve", "openclaw", "musecode"]);
 
 function modelName(name: string): string {
@@ -66,8 +66,8 @@ function rankings(payload: DashboardPayload) {
     const name = toolName(key);
     if (n > 0 && key !== "grok_bot") byTool.set(name, (byTool.get(name) ?? 0) + n);
   };
-  // The collector includes the single Cursor account in annual model rows.
-  // Never add provider_models or account-level Grok Bot data on top of it.
+  // The separate account counter and provider_models can overlap local CLI
+  // rows. Neither contributes here. Older payloads may carry inline Cursor rows.
   for (const row of payload.models) {
     if (row.tool === "grok_bot") continue;
     if (positive(row.cost_cny)) partialUSD = true;
@@ -105,6 +105,7 @@ function rankings(payload: DashboardPayload) {
   const modelCost = sum([...byModel.values()].map((m) => m.cost));
   const costliest =
     !partialUSD &&
+    !payload.models.some((m) => m.tool !== "grok_bot" && m.cost_unverified) &&
     w.total_cost > 0 &&
     models.total === w.total_tokens &&
     Math.abs(modelCost - w.total_cost) <= 0.005 * (payload.models.length + 1)
@@ -120,12 +121,12 @@ function rankings(payload: DashboardPayload) {
     splitTotal: input + output + read + write,
     partialUSD,
     costliest,
-    includesCursor: byTool.has("Cursor"),
+    includesCursor: byTool.has(toolName("cursor")),
     includesCopilot: byTool.has("GitHub Copilot"),
   };
 }
 
-function calendar(payload: DashboardPayload, year: number) {
+export function calendar(payload: DashboardPayload, year: number) {
   const today = payload.story?.today;
   const closed = year < (today ? Number(today.slice(0, 4)) : new Date().getFullYear());
   const days = payload.daily
@@ -133,9 +134,14 @@ function calendar(payload: DashboardPayload, year: number) {
     .map((day) => ({ date: day.date, tokens: positive(day.tokens) }))
     .sort((a, b) => b.tokens - a.tokens || byName(a.date, b.date));
   const months = Array<number>(12).fill(0);
+  const weeks = Array<number>(53).fill(0);
   for (const d of days) {
     const month = Number(d.date.slice(5, 7)) - 1;
     if (month >= 0 && month < 12) months[month] += d.tokens;
+    const date = Date.parse(d.date + "T00:00:00Z");
+    if (Number.isFinite(date) && new Date(date).toISOString().slice(0, 10) === d.date) {
+      weeks[Math.floor((date - Date.UTC(year, 0, 1)) / (7 * 86400000))] += d.tokens;
+    }
   }
   // Median active day, retaining the half-token for even-length histories.
   const median = days.length < 14 ? 0 : (days[Math.floor((days.length - 1) / 2)].tokens + days[Math.floor(days.length / 2)].tokens) / 2;
@@ -150,6 +156,7 @@ function calendar(payload: DashboardPayload, year: number) {
     today,
     peaks: days.length ? days.slice(0, 3) : (payload.wrapped.peak_days?.slice(0, 3) ?? []),
     months,
+    weeks,
     median,
     ratio,
     busiest,

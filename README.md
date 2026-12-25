@@ -32,11 +32,11 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Codex CLI** | Token、成本、配额、会话 |
 | **Skydive**（macOS） | 本机会话时长、任务数、Codex 共享周额度和按时长估算的消耗 |
 | **Gemini / Antigravity CLI** | Token、思考量、成本、模型 |
-| **Cursor** | 账号 Token、请求、API 价成本、按模型统计、套餐额度 |
+| **Grok Build 账号（原 Cursor）** | 账号 Token、请求、API 价成本和模型明细。统一订阅显示共享周额度，旧版按原套餐显示 |
 | **Zed** | Edit Predictions、订阅周期、账号与套餐 |
 | **Sub2API** | 日/周/月额度、限流窗口、余额、请求与 Token 摘要 |
 | **z.ai / GLM** | 近 30 天账号 Token、按模型统计、会话/周期/MCP 额度、BigModel CN 余额 |
-| **Grok Build** | Token（输入/输出/缓存/推理）、会话、上下文、延迟、配额（本地日志；可选实时） |
+| **Grok Build CLI** | 本机 Token（输入/输出/缓存/推理）、会话、上下文、延迟和额度，可选实时查询 |
 | **Grok Bot** | 本地会话活动；授权后显示官方 Token、缓存、模型、成本与账号额度 |
 | **豆包工作（Doubao Work）** | 已缓存的 Agent 新建会话数、历史保留；连接豆包账号后可查询当前时段和 7 天额度、重置时间；尚无精确 Token 和速率 |
 | **Qoder Desktop** | Token、缓存、会话、调用次数、模型 |
@@ -59,7 +59,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **千问办公（QwenWork）** | 套餐与加购积分余额、团队共享资源包 |
 | **Qoder** | Token、调用次数、配额 |
 | **QoderWork** | Token、调用次数、配额 |
-| **Kimi Code** | Token（输入/输出/缓存）、会话、模型、项目、配额（5h / 订阅周期） |
+| **Kimi Code** | CLI 和 Kimi 桌面端内置 Kimi Code 的 Token（输入/输出/缓存）、会话、模型、项目，另可读取 CLI 订阅额度 |
 | **Muse 桌面版**（macOS，默认关闭） | 主聊天的输入、输出、平均输出速度、首字延迟和本机历史统计 |
 | **Muse Code** | Token（输入/输出/缓存/推理）、成本、模型、项目 |
 | **Command Code** | Token（输入/输出/缓存）、成本、模型、项目 |
@@ -105,12 +105,19 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - 也可以让 Claude Code 帮你自动完成全部配置
 
 ### 年度回顾（Wrapped）
-- 年度小票把本机工具用量与一份 Cursor 账号用量合并。Cursor 的账号记录已涵盖多台设备，同步时不会随每台设备的用量重复累加。
-- macOS 和 Windows 版全年可从数据面板的「年度小票」入口选择年份打印。12 月和次年 1 月首页另有横幅，1 月默认显示上一年。关闭首页横幅后仍可从数据面板打开。
-- 小票按本机自然年统计，开篇是这一年最值得一提的发现：与去年的增减、最猛的一天是平日的多少倍、最忙的月份、缓存复用、项目专注度等，规则见 [CALCULATION.md](CALCULATION.md#8-年度小票wrapped)。
-- 可用方向键翻页、空格键暂停，点缩略图或「跳到总结」直达任意一张。总结小票的主打数字、三项辅助数据和徽章可以自选，也可以恢复自动。
-- 「隐藏项目名」和「隐藏费用」每次进入、切换年份或重新打开面板时默认开启。眼睛按钮仅供私下查看，返回分享预览后才可复制或保存。总结选项按年份保存在本机，切换隐私设置或年份时清空编辑过的文案。
-- 可保存 9:16（1080 × 1920）或 4:5（1080 × 1350）的 PNG，每次保存整套都会在「下载」中新建文件夹；「文案」可生成并编辑一段分享文字，只复制到剪贴板，不会自动发布。
+- 从数据面板的「年度回顾」选择年份。打开时会一边展示封面，一边读取本机数据。点击封面或按回车可跳过片头。系统开启「减少动态效果」时直接显示静态页面，手动播放。
+- macOS 会在当前屏幕居中打开无框回顾。封面淡出后，小票和海报悬浮在桌面上。宽屏下，两侧的数字和光影会随翻页变化。点顶部的回转箭头可用同一份数据重播。
+- 2026 年回顾的右侧会随翻页依次出现[八个年度热点](docs/annual-moments.md)。点月份可暂停回看，窄窗口点右箭头上方的圆形小图展开。切换热点不改变用量统计，导出图片只保留小票或海报。
+- 第一张小票展示全年用量，播放到最后会揭晓年度总量、黑胶时钟、用量山峰三张海报。也可以随时点「年度海报」跳过小票，再点「年度小票」回到刚才那页。
+- 小票、海报和导出图片共用同一份年度数据。macOS 沿用数据面板的「本机」或「全部」设备范围。Windows 和 Linux 统计本机工具。三端都单列 Grok Build 账号用量，避免与本机 CLI 重复相加。按日和按小时的明细不全时，海报标明覆盖率。
+- 首页仅在本机时间 12 月 1 日至次年 1 月 7 日提醒。打开对应年份的回顾或关闭提示后，本设备本年度不再提醒。1 月默认回顾上一年，过期后仍可从数据面板查看。
+- 首页提示条和第一张小票只显示按 API 单价估算的年度美元金额，并按每杯 4 美元换算成咖啡杯数。其他币种不折算，订阅实付以账单为准。首页复用已加载的数据，缺少对应年份的美元费用时保留原提示，小票省略估价行。
+- 小票首页显示所选自然年的 Token 总量、精确数值和活跃天数。Mac 合并视图会标明每日明细覆盖率，无法核实模型的用量标为「未归属模型」，仍计入全年总量。同比变化、最忙的一天等亮点的选取规则见 [CALCULATION.md](CALCULATION.md#8-年度小票wrapped)。
+- 点两侧箭头或按左右方向键可连续翻页，从第一张海报往回翻就回到总结小票。按空格键暂停，点缩略图或「跳到总结」可直接跳转。总结小票的主打数字、三项辅助数据和徽章可以自选，也可以恢复自动。
+- 「隐藏项目名」和「分享时隐藏费用」每次进入、切换年份或重新打开面板时默认开启。标有「仅自己可见」的估价和咖啡数只在屏幕上显示，复制、保存、分享图片和自动生成的文案都不包含这行。眼睛按钮仅供私下查看，返回分享预览后才可复制或保存。总结选项按年份保存在本机，切换隐私设置或年份时清空编辑过的文案。
+- 「复制单图」复制当前页。「复制长图」在小票页生成一张连续的小票，在海报页按顺序拼接三张海报。Mac 上分别可用 ⌘C 和 ⌘⇧C，海报导出会保留选中的月份、小时和日期。
+- 「分享此页」和「分享长图」打开系统分享菜单，由你选择接收方。Windows 和 Linux 环境支持图片分享时会显示这两个按钮，也可以复制长图后粘贴。
+- 在小票下方点「…」可保存图片、编辑文案或自定义总结。单张小票可保存为 9:16（1080 × 1920）或 4:5（1080 × 1350）的 PNG。每次保存整套都会在「下载」中新建文件夹。「文案」可生成并编辑一段分享文字，只复制到剪贴板，不会自动发布。
 - macOS 回顾卡片和两端的年度小票均以美元显示费用（`US$1,234.56`），按 API 价格估算，不代表订阅实付。只有人民币记录的费用不换算、不相加：美元合计会标注为「部分」，全无美元记录时显示「暂无美元数据」。日志不完整时，小票会注明明细覆盖率。
 
 ### 界面语言（macOS 和 Windows）
@@ -123,19 +130,19 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - 可自定义间隔时间
 
 ### 隐私优先
-- 核心 Token、成本和项目统计均在本机完成，不向 Tokei 服务上传这些用量数据；Cursor 与 z.ai 还可读取对应 Provider 返回的账号级 Token/模型摘要
+- 核心 Token、成本和项目统计均在本机完成，不向 Tokei 服务上传这些用量数据。Grok Build 账号与 z.ai 还可读取对应 Provider 返回的账号级 Token/模型摘要
 - 应用活跃统计默认开启，可在「设置 → 隐私与额度 → 应用活跃统计」关闭；升级保留已明确关闭的选择，重新开启于下次启动生效。启用期间，每次应用启动仅尝试上报一次随机安装 ID、Tokei 版本、系统名称和主次版本；服务端记录首次/最近活跃时间及最近一次来源 IP。关闭后停止发送，已发送的数据不会自动删除。安装 ID 独立保存在本机，不进入多设备同步。详情见 [应用活跃统计说明](docs/activity-statistics.md)
-- Codex 额度使用本机 Codex 登录态读取官方接口；重置卡每天最多自动查询一次
-- Kimi Code 额度使用 Kimi Code CLI 已有的本机登录态读取官方接口。Tokei 只读 `access_token`，从不使用同目录的 `refresh_token` 代为刷新（避免顶掉 CLI 自己的登录态）；登录态过期时直接跳过查询，卡片改为标注读数已过期而不是继续显示旧百分比。可用 `TOKEI_KIMI_LIVE_QUOTA=0` 关闭
+- Codex 重置卡以官方返回的可用张数为准。有卡时检测到额度重置时间明显后移就提前复查，相邻变化会合并。平时有卡每 1 小时、无卡每 6 小时复查
+- Kimi 桌面端只提供本机的会话用量。额度查询使用 Kimi Code CLI 已有的登录态，只读有效的 `access_token`，不代为刷新，也不读取桌面端密钥。可用 `TOKEI_KIMI_LIVE_QUOTA=0` 关闭
 - Grok 实时额度默认关闭，可选择只读本地日志
 - Grok Bot 本地活动直接读取会话快照，快照不含 Token、模型和成本，Tokei 不按文本量估算。官方用量查询默认关闭；用户明确授权后，Tokei 临时解密 Grok Bot 当前登录态，只查询 `sand` 客户端的官方 Token、模型、成本和额度。登录 Token 只在内存中使用
 - Doubao Work 会话统计默认只读 IndexedDB。按 Agent 会话的创建时间统计“新建会话”，普通聊天不计入；仅覆盖客户端已缓存的会话。Tokei 缓存及账本仅保留哈希会话标识和时间信息，清理源缓存后已采集的统计仍保留；多设备同步按标识去重。可选的“豆包工作额度查询”默认关闭：主动连接并登录豆包官网后，Tokei 在自己的持久网站会话中每 5 分钟静默刷新当前账号额度，不导入其他应用的 Cookie 或登录凭据，失效时不自动打开登录窗口。额度只保存百分比和时间，不参与多设备相加；当前没有可核对的 Token、成本和生成耗时
 - 千问办公额度默认关闭；开启后仅调用官方桌面端的 `127.0.0.1` MCP，由已运行并登录的千问办公查询官方额度
 - Tokei 不读取或解密千问办公的 `auth-v2.dat`、浏览器 Cookie 或 `.status.json` 账号资料；仅用 `.status.json` 文件元数据使切换账号后的额度缓存失效，也不会自动启动千问办公
-- Cursor、Zed、Sub2API、z.ai 卡片默认关闭；开启后才查询额度。Sub2API 与 z.ai API Key 保存于 macOS Keychain，不写入 `config.json` 或额度缓存
+- Grok Build 账号、Zed、Sub2API、z.ai 卡片默认关闭，开启后才查询额度。Sub2API 与 z.ai API Key 保存于 macOS Keychain，不写入 `config.json` 或额度缓存
 - MiniMax Code 的 Token 统计只读本机运行时库与日志，不联网；额度查询默认关闭，只有在「设置 → Provider 额度」填入 Token Plan Key 后才调用 MiniMax 官方 remains 接口（Key 存 macOS Keychain）。Tokei 不读取、不复用 MiniMax Code 的登录态
-- Cursor 只读取 Cursor.app 的本地登录态数据库；Zed 以禁止交互的方式读取现有 Keychain 登录态，不会弹出授权框
-- Cursor 与 z.ai 的账号级统计在 Dashboard 中单独展示；Grok Bot 本地快照没有 Token 字段，因此官方模型用量直接并入“模型用量”，额度仅在 Grok Bot 主卡片展示
+- Grok Build 账号卡沿用桌面端的本地登录状态和原 Cursor 开关。Zed 以禁止交互的方式读取现有 Keychain 登录态，不会弹出授权框
+- Grok Build 与 z.ai 的账号级统计在 Dashboard 中单独展示。Grok Bot 本地快照没有 Token 字段，因此官方模型用量直接并入“模型用量”，额度仅在 Grok Bot 主卡片展示
 - 开启多设备同步后，Grok Bot 的官方 Token、模型、费用和额度汇总会进入同步快照；界面采用时间最新的一份账号数据，不会按设备重复相加
 - Grok Bot 额度按实时状态过期；已采集的 Token、模型和费用按日期长期保留，后续成功查询只更新对应日期，不会因授权或网络暂时失效而清空
 - Antigravity 额度只连接已运行客户端的 `127.0.0.1` language server，不会自动启动客户端；CSRF 凭据取自进程环境或 IDE 的 `daemon/ls_*.json`、`daemon/hub_*.json`，端口已失效的旧凭据会被丢弃；接口提供 Gemini 4 Argon 独立周额度时单独展示，与原有 Gemini 共享额度分开
@@ -224,11 +231,11 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` |
 | Skydive | `~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3`。按会话时间戳合并重叠时段，历史统计保存在 `~/.tokei/skydive_history.json`，不参与设备同步。独立消耗为估算值。 |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` |
-| Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 登录态 + Cursor usage summary / usage-events API（卡片默认关闭） |
+| Grok Build 账号（原 Cursor） | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 登录态和官方用量、额度接口（卡片默认关闭） |
 | Zed | `~/.config/zed/settings.json` + Zed Keychain 登录态 + Cloud API（卡片默认关闭） |
 | Sub2API | macOS Keychain API Key + 自定义 Base URL 的 `/v1/usage`（卡片默认关闭） |
 | z.ai / GLM | macOS Keychain API Key + Global/BigModel CN quota / model-usage API（卡片默认关闭） |
-| Grok Build | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`（含真实 token + billing 额度）+ `sessions/*/*/{summary,signals}.json`；可选实时账单接口（设置里默认关闭） |
+| Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`（含真实 token + billing 额度）+ `sessions/*/*/{summary,signals}.json`；可选实时账单接口（设置里默认关闭） |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob`（本地活动）；可选 Sand 官方 usage-events / 额度接口（首次需授权 Grok Bot 钥匙串，设置里默认关闭） |
 | Doubao Work | macOS：`~/Library/Application Support/DoubaoWork/Default/IndexedDB/chrome_doubaowork-{chat,launcher}_0.indexeddb.leveldb`；Windows：自动发现 `%APPDATA%/DoubaoWork`、`%LOCALAPPDATA%/DoubaoWork` 及其 `User Data` / `Default` / `Profile *` 目录；可用 `TOKEI_DOUBAOWORK_DIR` 指定数据根目录、profile 或单个 LevelDB 目录 |
 | Hermes | `~/.hermes/state.db` + `~/.hermes/profiles/*/state.db` |
@@ -244,7 +251,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 | 千问办公（QwenWork） | `~/.qwenworkcn/mcp-adaptor.config` + `.status.json` 文件元数据 + 官方桌面端 `127.0.0.1` MCP（默认关闭；需客户端运行且已登录） |
 | Qoder | `~/.qodo-ai/sessions/*.jsonl` |
 | QoderWork | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
-| Kimi Code | `${KIMI_CODE_HOME:-~/.kimi-code}/sessions/*/*/agents/*/wire.jsonl`；兼容旧版 `${KIMI_SHARE_DIR:-~/.kimi}/sessions/*/*/wire.jsonl`；额度用本机登录态查 `api.kimi.com/coding/v1/usages` |
+| Kimi Code | 默认读取 `~/.kimi-code`、旧版 `~/.kimi` 和桌面应用数据目录下 `kimi-desktop/daimon-share/daimon/runtime/kimi-code/home` 的会话日志。额度由 CLI 登录态查询 `api.kimi.com/coding/v1/usages` |
 | Muse 桌面版 | 在「设置 → 显示卡片」打开 Muse。首次使用在 Muse 主聊天发送一次 `/usage on`，已开启可跳过。Tokei 从本机缓存自动统计 Token 和速度，历史保存在 `~/.tokei/muse_history.sqlite3`。无需辅助功能权限，关闭卡片即停止采集。 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` |
@@ -461,7 +468,7 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 
 **Features:** Real-time monitoring (30s refresh, seven menu bar styles, three density modes) · Cost estimation (317 models, OpenRouter pricing) · Dashboard (daily chart, weekly heatmap) · Time ranges (today/week/month/year) · Project-level tracking · Multi-device sync (Git-based, Mac + Linux) · Annual Wrapped · Keep awake · Sit reminder · Privacy-first (local usage logs, explicit quota controls) · [Compare with CodexBar](https://tokei.lanshuagent.com#compare)
 
-**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Cursor, Zed, Sub2API, z.ai / GLM, Grok Build, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, QwenWork, Devin, MiniMax Code
+**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, QwenWork, Devin, MiniMax Code
 
 For full documentation, visit [tokei.lanshuagent.com](https://tokei.lanshuagent.com).
 

@@ -3,41 +3,97 @@
   align-items: center;
 }
 .yr-entry {
+  position: relative;
   flex-wrap: wrap;
-  gap: 12px 16px;
-  padding: 14px 18px;
-  background: linear-gradient(110deg, #1a1d24, #292c34);
-  border: 1px solid #ffffff1f;
+  gap: 10px 14px;
+  padding: 11px 14px;
+  background: linear-gradient(110deg, #102b50, #131f33 56%, #312626);
+  border: 1px solid #ffce8352;
   border-radius: 14px;
   box-shadow: 0 5px 12px #0002;
 }
 .yr-ticket {
   position: relative;
   flex: none;
-  width: 54px;
-  height: 58px;
-  padding-top: 12px;
+  width: 38px;
+  height: 50px;
+  padding-top: 6px;
+  margin-inline: 4px 8px;
   text-align: center;
-  color: #191a1c;
-  background: #f6f4ed;
-  font: 900 17px/1 var(--mono);
-  transform: rotate(-6deg);
-  mask: linear-gradient(black 0 0) center / 100% calc(100% - 7px) no-repeat,
-    conic-gradient(from 135deg at top, black 90deg, transparent 0) top / 9px 6px repeat-x,
-    conic-gradient(from -45deg at bottom, black 90deg, transparent 0) bottom / 9px 6px repeat-x;
+  color: #ffdcaa;
+  background:
+    radial-gradient(circle at 60% 61%, #ff7136 0 6px, transparent 7px),
+    linear-gradient(-10deg, #174da1 0 23%, #4178ce 24% 26%, #07162f 27%);
+  border: 1px solid #fac6888c;
+  border-radius: 4px;
+  box-shadow: 4px 2px 0 #ffe9c3, 8px 4px 0 #f57845;
+  font: 400 13px/1.2 Georgia, serif;
+  transform: rotate(-9deg);
 }
-.yr-ticket::after {
-  content: "";
-  display: block;
-  margin: 4px 7px;
-  height: 12px;
-  border-top: 2px dotted;
-  padding-top: 3px;
-  background: repeating-linear-gradient(90deg, #24242a 0 1px, transparent 1px 3px, #24242a 3px 6px, transparent 6px 7px) content-box;
+@media (prefers-reduced-motion: no-preference) {
+  .yr-ticket { transition: transform .24s ease-out; }
+  .yr-entry:hover .yr-ticket { transform: rotate(-14deg) translateY(-2px); }
 }
 .yr-entry-copy { flex: 1 1 175px; display: grid; gap: 3px; }
 .yr-entry-copy strong { font-size: 1.2em; }
 .yr-entry-copy span { color: #ffffffad; }
+.yr-entry[data-home=true] {
+  container: annual-invitation / inline-size;
+  flex-wrap: nowrap;
+  padding: 10px;
+  gap: 10px;
+}
+.yr-entry[data-home=true] .yr-entry-copy {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+.yr-entry[data-home=true] .yr-entry-copy strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 1.16em;
+  line-height: 1.4;
+}
+.yr-entry-copy small {
+  padding-inline: 5px;
+  color: #ffffffe0;
+  background: #ffffff19;
+  border-radius: 10px;
+  font-size: .77em;
+  font-weight: 500;
+  white-space: nowrap;
+}
+/* Reserve both lines while the local summary and its lazy renderer arrive. */
+.yr-entry[data-home=true] .yr-entry-copy > span {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  min-height: 2.9em;
+  line-height: 1.35;
+}
+.yr-price { font-variant-numeric: tabular-nums; }
+.yr-price b { color: #ffcd8a; font-size: 1.12em; }
+.yr-price span { color: #ffffffda; font-size: .94em; }
+@container annual-invitation (max-width: 510px) {
+  /* The whole invitation still opens the receipt. Keep a separate close target. */
+  .yr-entry-actions .yr-print {
+    position: absolute;
+    inset: 0;
+    background: transparent;
+    border: 0;
+    font-size: 0;
+  }
+  .yr-print svg { display: none; }
+  .yr-entry[data-home=true] .yr-entry-copy { font-size: clamp(10px, 3.45cqi, 1em); }
+  .yr-ticket { margin-inline: 0 7px; }
+}
+@container annual-invitation (max-width: 315px) {
+  .yr-ticket { width: 32px; height: 43px; font-size: 11px; }
+  .yr-entry[data-home=true] .yr-entry-copy strong { font-size: 1.1em; gap: 4px; }
+  .yr-entry-copy small { padding-inline: 3px; }
+  .yr-price > span { letter-spacing: -.015em; font-size: .92em; }
+}
 .yr-entry-actions { gap: 10px; margin-left: auto; }
 .yr-picker, .yr-print {
   min-height: 34px;
@@ -50,5 +106,9 @@
   font-weight: 600;
   cursor: pointer;
 }
-.yr-print { background: #f6f4ed; color: #1a1d24; gap: 5px; padding-inline: 15px 10px; }
-.yr-print:hover { background: white; }
+.yr-print { background: #eb85661e; color: #ffc29b; gap: 5px; padding-inline: 13px 9px; border-color: #eb856644; }
+/* The stretched button leaves the picker and the close button independent. */
+.yr-print::after { content: ""; position: absolute; inset: 0; border-radius: 14px; }
+.yr-print:hover::after { background: #ffffff08; }
+.yr-print:focus-visible::after { outline: 2px solid currentColor; }
+.yr-entry-actions :is(.circle-button, .yr-picker) { position: relative; z-index: 1; }

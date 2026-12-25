@@ -514,6 +514,20 @@ final class DataLoader {
 
     static func loadSync() -> Usage? { runScript() }
 
+    /// Keep only the local ledger totals needed by the reminder across a cold launch.
+    /// Shared snapshots and unrelated collector metadata never supply this hint.
+    static func usageObject(from data: Data, local: Bool) throws -> [String: Any]? {
+        guard var raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let estimate = raw.removeValue(forKey: "_annual_estimate") as? [String: Any]
+        for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
+        if local, let estimate {
+            raw["_annual_estimate"] = estimate.filter {
+                ["year", "cost", "cost_cny"].contains($0.key) && $0.value is NSNumber
+            }
+        }
+        return raw
+    }
+
     static func loadCachedUsage() -> Usage? {
         var candidates = [lastUsageURL]
         if let config = SyncManager.loadConfig() {
@@ -533,9 +547,8 @@ final class DataLoader {
 
         for url in candidates {
             guard let data = try? Data(contentsOf: url),
-                  var raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                  var raw = try? usageObject(from: data, local: url == lastUsageURL)
             else { continue }
-            for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
             if var claude = raw["claude"] as? [String: Any] {
                 normalizeClaudeQuota(&claude)
                 raw["claude"] = claude
@@ -583,8 +596,7 @@ final class DataLoader {
         }
         let data = result.stdoutData
         do {
-            guard var raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-            for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
+            guard var raw = try usageObject(from: data, local: args.contains("--no-sync-snapshot")) else { return nil }
             if var claude = raw["claude"] as? [String: Any] {
                 let scriptHasQuota = numberValue(claude["q5"]) != nil ||
                     numberValue(claude["q7"]) != nil ||

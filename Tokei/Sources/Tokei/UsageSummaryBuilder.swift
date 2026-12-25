@@ -226,7 +226,7 @@ enum UsageSummaryBuilder {
         if visibility.cursor, let r = usage.cursor.usage?.ranges.get(range) {
             let total = r.totalTokens
             let line = Line(
-                id: "cursor", name: "Cursor",
+                id: "cursor", name: L("Grok Build 账号"),
                 cost_cny: (r.cost_cny ?? 0) > 0 ? r.cost_cny : nil,
                 cost: r.cost > 0 ? r.cost : nil,
                 tokens: total > 0 ? total : nil,
@@ -263,17 +263,19 @@ enum UsageSummaryBuilder {
         }
         if visibility.grok {
             let r = usage.grok.ranges.get(range)
-            let tokens = r.usage_available ? (r.in + r.out + r.cr + r.reason) : r.tokens
+            // Without usage_available, legacy r.tokens is just a context snapshot.
+            let components = r.in + r.out + r.cr + r.cw + r.reason
+            let tokens = r.usage_available ? (components > 0 ? components : r.tokens) : nil
             let sessions = max(r.sessions, r.usage_sessions)
             let line = Line(
-                id: "grok", name: "Grok",
+                id: "grok", name: "Grok Build CLI",
                 cost: r.cost > 0 ? r.cost : nil,
                 tokens: tokens, sessions: sessions,
                 calls: r.usage_calls > 0 ? r.usage_calls : nil,
                 input: r.usage_available ? r.in : nil,
                 output: r.usage_available ? r.out : nil,
                 cacheRead: r.usage_available ? r.cr : nil,
-                cacheWrite: nil,
+                cacheWrite: r.usage_available && r.cw > 0 ? r.cw : nil,
                 reason: r.usage_available && r.reason > 0 ? r.reason : nil,
                 hit: r.usage_available && r.hit > 0 ? r.hit : nil,
                 extra: nil
@@ -486,7 +488,7 @@ enum UsageSummaryBuilder {
         let line = Line(
             id: id, name: name, cost_cny: includesCost ? r.cost_cny : nil,
             cost: includesCost ? r.cost : nil,
-            tokens: total, sessions: r.sessions, calls: nil,
+            tokens: total, sessions: r.sessions, calls: id == "kimicode" && r.requests > 0 ? r.requests : nil,
             input: outputOnly ? nil : r.in, output: r.out, cacheRead: outputOnly ? nil : r.cr, cacheWrite: outputOnly ? nil : r.cw,
             reason: r.reason > 0 ? r.reason : nil,
             hit: !outputOnly && r.hit > 0 ? r.hit : nil, extra: extra

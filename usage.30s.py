@@ -2891,6 +2891,22 @@ def _merge_token_day(bucket, day, session=None):
                          cost_cny=mv.get("cost_cny", 0))
 
 
+def _database_token_ranges(tool, bounds, live_days):
+    """Build the same ranges whether or not the source database still exists."""
+    ranges = _empty_token_ranges()
+    for day_key, day in ledger_reconcile(tool, live_days).items():
+        try:
+            day_date = date.fromisoformat(day_key)
+        except (TypeError, ValueError):
+            continue
+        sessions = day.get("sessions")
+        for key in classify_date(day_date, bounds):
+            _merge_token_day(ranges[key], day)
+            if isinstance(sessions, (list, set, tuple)):
+                ranges[key]["sessions"].update(sessions)
+    return {"ranges": ranges}
+
+
 def _merge_live_token_day(agg, day):
     """跨文件合并同日数据(token 字段/models/hours,均 JSON 兼容),用作 ledger 的 live_days。"""
     _add_token_usage(agg, day.get("in", 0), day.get("out", 0), day.get("cr", 0),
@@ -3824,14 +3840,8 @@ def scan_claude(bounds, cache):
     B = {k: {"in": 0, "out": 0, "cr": 0, "cw": 0, "cost": 0.0, "models": {}, "sessions": set()}
          for k in RANGE_KEYS}
     cur_file, cur_mtime = None, -1.0
-    if not os.path.isdir(CLAUDE_DIR):
-        cache.pop("_claude_quota_view", None)
-        cache.pop("_claude_quota_ref", None)
-        if fc:
-            cache["claude"] = {}
-            cache["_dirty"] = True
-        return {"ranges": B, "cur": {"in": 0, "out": 0, "cr": 0, "cw": 0, "name": "-"}}
-
+    # A removed project root is an empty live scan. Retain the daily ledger,
+    # and let the normal stale-file path clear sessions and the quota view.
     today_d = bounds["today"].date()
     yest_d = bounds["yesterday"].date()
     week_d = bounds["week"].date()
@@ -3876,7 +3886,13 @@ def scan_claude(bounds, cache):
         changed = True
 
     ref = cache.get("_claude_quota_ref")
-    if changed or not ref or ref[1].get("zone") != zone:
+    if not fc and not files:
+        # A missing installation has no live quota events. Avoid rewriting empty shards.
+        cache.pop("_claude_links", None)
+        cache.pop("_claude_quota_view", None)
+        cache.pop("_claude_quota_ref", None)
+        changed = changed or ref is not None
+    elif changed or not ref or ref[1].get("zone") != zone:
         previous = cache.pop("_claude_quota_view", None)
         cache.pop("_claude_quota_ref", None)
         if not ref or ref[1].get("zone") != zone or cache.get("_pricing_changed"):
@@ -13831,11 +13847,11 @@ def scan_qoder_ide(bounds, cache):
         if fc:
             fc.clear()
             cache["_dirty"] = True
-        return empty
+        return _qoder_ide_ranges(bounds, {})
 
     sqlite_sig = _sqlite_signature(qoder_ide_db)
     if not sqlite_sig:
-        return empty
+        return _qoder_ide_ranges(bounds, {})
     sig = f"{os.path.realpath(qoder_ide_db)}|{sqlite_sig}"
 
     entry = fc.get("data")
@@ -13929,10 +13945,12 @@ def scan_qoder_ide(bounds, cache):
         cache["_dirty"] = True
         entry = fc["data"]
 
-    # 按时间范围聚合（sessions/sub_agents 用 set 去重，避免跨天会话被多算）
-    # 仅 enabled 且正常扫描才会走到这里,disabled 分支在上方早已返回,绝不触碰账本
-    B = {k: {"in": 0, "out": 0, "cached": 0, "sessions": 0, "sub_agents": 0,
-             "calls": 0, "messages": 0, "duration": 0} for k in RANGE_KEYS}
+    return _qoder_ide_ranges(bounds, entry)
+
+
+def _qoder_ide_ranges(bounds, entry):
+    # The caller checks the opt-in before allowing any access to the ledger.
+    B = _empty_qoder_ide()["ranges"]
     session_sets = {k: set() for k in RANGE_KEYS}
     sub_agent_sets = {k: set() for k in RANGE_KEYS}
 
@@ -14685,13 +14703,6 @@ def scan_hermes(bounds, cache):
     changed = False
 
     db_paths = _hermes_db_paths()
-    if not db_paths:
-        if fc:
-            fc.clear()
-            cache["_dirty"] = True
-        return {"ranges": {k: {"in": 0, "out": 0, "cr": 0, "cw": 0, "reason": 0, "cost": 0.0,
-                                "sessions": 0, "models": {}} for k in RANGE_KEYS}}
-
     stale = set(fc.keys())
     for db_path in db_paths:
         stale.discard(db_path)
@@ -14750,7 +14761,7 @@ def scan_hermes(bounds, cache):
                 for key in TOKEN_FIELDS:
                     mm[key] += mv.get(key, 0)
                 mm["cost"] += mv.get("cost", 0)
-    for day_key, perf in _hermes_log_perf(cache).items():
+    for day_key, perf in (_hermes_log_perf(cache) if db_paths else {}).items():
         try:
             d = date.fromisoformat(day_key)
         except ValueError:
@@ -17392,18 +17403,11 @@ def scan_deepseek_harness(bounds, cache):
     # 其余平台没有原生解压方，退回直接流式读原始 .jsonl.zstd。缓存签名按源文件
     # 的 mtime/size，未变更的会话不会重复解压解析。
     if os.path.isdir(DEEPSEEK_HARNESS_DIR):
-        source_dir = DEEPSEEK_HARNESS_DIR
-        pattern = "**/*.jsonl"
+        files = set(glob.glob(os.path.join(DEEPSEEK_HARNESS_DIR, "**/*.jsonl"), recursive=True))
     elif os.path.isdir(DEEPSEEK_HARNESS_RAW_DIR):
-        source_dir = DEEPSEEK_HARNESS_RAW_DIR
-        pattern = "**/*.jsonl.zstd"
+        files = set(glob.glob(os.path.join(DEEPSEEK_HARNESS_RAW_DIR, "**/*.jsonl.zstd"), recursive=True))
     else:
-        if fc:
-            fc.clear()
-            cache["_dirty"] = True
-        return {"ranges": B}
-
-    files = set(glob.glob(os.path.join(source_dir, pattern), recursive=True))
+        files = set()
     stale = set(fc.keys())
     for path in sorted(files):
         stale.discard(path)
@@ -17810,15 +17814,8 @@ def scan_opencode(bounds, cache):
     ledger_touch("opencode")
     fc = cache.setdefault("opencode", {})
     changed = False
-    B = _empty_token_ranges()
     db_paths = _opencode_db_paths()
     json_dirs = _opencode_json_dirs()
-    if not db_paths and not json_dirs:
-        if fc:
-            fc.clear()
-            cache["_dirty"] = True
-        return {"ranges": B}
-
     stale = set(fc.keys())
     db_message_ids = set()
     live_days = {}
@@ -17915,18 +17912,9 @@ def scan_opencode(bounds, cache):
         day["sessions"] = sorted(live_sessions.get(day_key, set()))
         day["_cost_version"] = _OPENCODE_COST_CACHE_VERSION
 
-    for day_key, day in ledger_reconcile("opencode", live_days).items():
-        try:
-            day_date = date.fromisoformat(day_key)
-        except ValueError:
-            continue
-        for range_key in classify_date(day_date, bounds):
-            _merge_token_day(B[range_key], day)
-            B[range_key]["sessions"].update(day.get("sessions", []))
-
     if changed:
         cache["_dirty"] = True
-    return {"ranges": B}
+    return _database_token_ranges("opencode", bounds, live_days)
 
 
 # ---------- ZCode ----------
@@ -17998,12 +17986,11 @@ def _scan_zcode_database(path):
 def scan_zcode(bounds, cache):
     ledger_touch("zcode")
     fc = cache.setdefault("zcode", {})
-    B = _empty_token_ranges()
     if not os.path.isfile(ZCODE_DB):
         if fc:
             fc.clear()
             cache["_dirty"] = True
-        return {"ranges": B}
+        return _database_token_ranges("zcode", bounds, {})
 
     cache_key = "db:" + os.path.realpath(ZCODE_DB)
     signature = _sqlite_signature(ZCODE_DB)
@@ -18015,15 +18002,7 @@ def scan_zcode(bounds, cache):
         fc[cache_key] = entry
         cache["_dirty"] = True
 
-    for day_key, day in ledger_reconcile("zcode", entry.get("days", {})).items():
-        try:
-            day_date = date.fromisoformat(day_key)
-        except ValueError:
-            continue
-        for range_key in classify_date(day_date, bounds):
-            _merge_token_day(B[range_key], day)
-            B[range_key]["sessions"].update(day.get("sessions", []))
-    return {"ranges": B}
+    return _database_token_ranges("zcode", bounds, entry.get("days", {}))
 
 
 # ---------- Devin CLI ----------
@@ -18293,13 +18272,12 @@ def _scan_devin_cli_database(path, partitions=None):
 def scan_devin(bounds, cache):
     ledger_touch("devin")
     fc = cache.setdefault("devin", {})
-    B = _empty_token_ranges()
     db_path = _devin_cli_db_path()
     if not db_path:
         if fc:
             fc.clear()
             cache["_dirty"] = True
-        return {"ranges": B}
+        return _database_token_ranges("devin", bounds, {})
 
     db_path = os.path.realpath(db_path)
     cache_key = "db:" + db_path
@@ -18327,15 +18305,7 @@ def scan_devin(bounds, cache):
         fc[cache_key] = entry
         cache["_dirty"] = True
 
-    for day_key, day in ledger_reconcile("devin", entry.get("days", {})).items():
-        try:
-            day_date = date.fromisoformat(day_key)
-        except ValueError:
-            continue
-        for range_key in classify_date(day_date, bounds):
-            _merge_token_day(B[range_key], day)
-            B[range_key]["sessions"].update(day.get("sessions", []))
-    return {"ranges": B}
+    return _database_token_ranges("devin", bounds, entry.get("days", {}))
 
 
 # ---------- MiniMax Code ----------
@@ -18727,13 +18697,12 @@ def _scan_minimax_database(path, pending, runs, through):
 def scan_minimax(bounds, cache):
     ledger_touch("minimax")
     fc = cache.setdefault("minimax", {})
-    B = _empty_token_ranges()
     db_path = _minimax_db_path()
     if not db_path:
         if fc:
             fc.clear()
             cache["_dirty"] = True
-        return {"ranges": B}
+        return _database_token_ranges("minimax", bounds, {})
 
     db_path = os.path.realpath(db_path)
     cache_key = "db:" + db_path
@@ -18766,15 +18735,7 @@ def scan_minimax(bounds, cache):
         entry.update({"sig": signature, "days": days, "runs": runs, "through": through})
         cache["_dirty"] = True
 
-    for day_key, day in ledger_reconcile("minimax", entry.get("days", {})).items():
-        try:
-            day_date = date.fromisoformat(day_key)
-        except ValueError:
-            continue
-        for range_key in classify_date(day_date, bounds):
-            _merge_token_day(B[range_key], day)
-            B[range_key]["sessions"].update(day.get("sessions", []))
-    return {"ranges": B}
+    return _database_token_ranges("minimax", bounds, entry.get("days", {}))
 
 
 # ---------- MiMoCode ----------
@@ -18823,13 +18784,12 @@ _MIMOCODE_SCAN_VERSION = 5
 def scan_mimocode(bounds, cache):
     ledger_touch("mimocode")
     fc = cache.setdefault("mimocode", {})
-    B = _empty_token_ranges()
     db_paths = _mimocode_db_paths()
     if not db_paths:
         if fc:
             fc.clear()
             cache["_dirty"] = True
-        return {"ranges": B}
+        return _database_token_ranges("mimocode", bounds, {})
 
     db_path = db_paths[0]
     cache_key = "db:" + db_path
@@ -18843,15 +18803,7 @@ def scan_mimocode(bounds, cache):
         fc[cache_key] = entry
         cache["_dirty"] = True
 
-    for day_key, day in ledger_reconcile("mimocode", entry.get("days", {})).items():
-        try:
-            day_date = date.fromisoformat(day_key)
-        except ValueError:
-            continue
-        for range_key in classify_date(day_date, bounds):
-            _merge_token_day(B[range_key], day)
-            B[range_key]["sessions"].update(day.get("sessions", []))
-    return {"ranges": B}
+    return _database_token_ranges("mimocode", bounds, entry.get("days", {}))
 
 
 # ---------- DevEco Code ----------
@@ -19232,15 +19184,13 @@ def scan_qwencode(bounds, cache):
     summary_file = QWEN_CODE_USAGE if os.path.isfile(QWEN_CODE_USAGE) else None
     sources = token_files + ([summary_file] if summary_file else [])
     sig = _qwen_source_signature(sources)
+    # 3：没有公开价的模型不再按 Opus 兜底价估美元；4：不带厂商前缀的模型名按名字查价；
+    # 5：没有的沿用上一个版本的价；6：附上每次调用的计时
     if sig is None:
         if fc:
             fc.clear()
             cache["_dirty"] = True
-        return {"ranges": B}
-
-    # 3：没有公开价的模型不再按 Opus 兜底价估美元；4：不带厂商前缀的模型名按名字查价；
-    # 5：没有的沿用上一个版本的价；6：附上每次调用的计时
-    if fc.get("sig") != sig or fc.get("accounting_version") != 6:
+    elif fc.get("sig") != sig or fc.get("accounting_version") != 6:
         entries = _qwen_entries(token_files, summary_file)
         fc.clear()
         fc.update({"sig": sig, "entries": entries, "accounting_version": 6})

@@ -576,6 +576,29 @@ body::after{
   transform:rotate(45deg);
   box-shadow:0 0 12px rgba(235,133,102,.4);
 }
+/* Contributors */
+.community{
+  position:relative;scroll-margin-top:66px;padding:88px 0;
+  background:radial-gradient(ellipse at 72% 38%,rgba(235,133,102,.09),transparent 51%);
+}
+.community .container{display:grid;grid-template-columns:1.22fr 1fr;gap:7%;align-items:center}
+.community .sec-title{line-height:1.2}
+.community .sec-sub{margin:16px 0 28px;line-height:1.8;text-wrap:pretty}
+.community-poster{width:min(100%,322px);justify-self:center}
+.community-poster img{
+  display:block;width:100%;height:auto;border-radius:14px;
+  box-shadow:0 0 0 1px var(--border-h),0 25px 70px rgba(0,0,0,.38);
+}
+.community a:focus-visible{outline:2px solid var(--coral);outline-offset:5px;border-radius:12px}
+@media(max-width:1040px){.nav-links{gap:16px}.nav-right{gap:16px}}
+@media(max-width:912px){.nav-links{display:none}}
+@media(max-width:680px){
+  .community{padding:64px 0}
+  .community .container{grid-template-columns:1fr;text-align:center;gap:32px}
+  .community .sec-sub{margin:14px auto 24px}
+  .community-poster{width:min(100%,284px)}
+  .footer-r{flex-wrap:wrap;justify-content:center;gap:10px 16px}
+}
 </style>
 </head>
 <body>
@@ -592,6 +615,7 @@ body::after{
         <a href="#privacy"><span class="en">Privacy</span><span class="zh">隐私</span></a>
         <a href="#compare"><span class="en">Compare</span><span class="zh">对比</span></a>
         <a href="#help"><span class="en">Help</span><span class="zh">帮助</span></a>
+        <a href="#contributors"><span class="en">Contributors</span><span class="zh">贡献者</span></a>
       </div>
       <button class="lang-btn" onclick="toggleLang()">
         <span class="en">中文</span><span class="zh">EN</span>
@@ -641,14 +665,14 @@ body::after{
     </p>
 
     <div class="hero-btns rv rv-d4">
-      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.64.dmg?build=20261225" class="btn-p">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.65.dmg?build=20261225" class="btn-p">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 1v10M4 7l4 4 4-4M2 14h12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span class="en">Download for Mac</span><span class="zh">下载 macOS 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.64_x64-setup.exe?build=20261225" class="btn-s">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.65_x64-setup.exe?build=20261225" class="btn-s">
         <span class="en">Download for Windows</span><span class="zh">下载 Windows 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.64_amd64.deb?build=20261225" class="btn-s">
+      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.65_amd64.deb?build=20261225" class="btn-s">
         <span class="en">Linux (.deb)</span><span class="zh">下载 Linux 版</span>
       </a>
       <a href="https://github.com/cclank/tokei" class="btn-s" target="_blank" rel="noopener">
@@ -1316,6 +1340,24 @@ body::after{
 
 <div class="div-diamond"></div>
 
+<!-- ═══ CONTRIBUTORS ═══ -->
+<section class="community" id="contributors">
+  <div class="container">
+    <div class="community-note">
+      <p class="sec-label"><span class="en">Contributors · 2026</span><span class="zh">开源贡献者 · 2026</span></p>
+      <h2 class="sec-title"><span class="en">The people behind Tokei</span><span class="zh">一起打磨 Tokei 的人</span></h2>
+      <p class="sec-sub">
+        <span class="en">The quota timeline and the Year in Review receipt both came from the community. Thank you to everyone who contributed code, tested a build or reported an issue.</span>
+        <span class="zh">额度轨迹和年度小票都来自社区。谢谢每一位写代码、试用和反馈问题的朋友。</span>
+      </p>
+      <a class="en btn-p" href="/contributors/?lang=en">Meet the contributors ↗</a><a class="zh btn-p" href="/contributors/">查看贡献者墙 ↗</a>
+    </div>
+    <a class="community-poster" href="/contributors/?lang=en">
+      <img src="/contributors/preview.webp" alt="Tokei · 2026 Contributors" width="640" height="960" loading="lazy" decoding="async">
+    </a>
+  </div>
+</section>
+
 <!-- ═══ CTA ═══ -->
 <section class="cta" id="download">
   <div class="cta-fluid"></div>
@@ -1329,14 +1371,14 @@ body::after{
       <span class="zh">免费、开源，为在意自己工具的开发者而建。</span>
     </p>
     <div class="hero-btns" style="margin-top:44px">
-      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.64.dmg?build=20261225" class="btn-p" target="_blank" rel="noopener">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei-v1.0.65.dmg?build=20261225" class="btn-p" target="_blank" rel="noopener">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 1v10M4 7l4 4 4-4M2 14h12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span class="en">Download for macOS</span><span class="zh">下载 macOS 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.64_x64-setup.exe?build=20261225" class="btn-s" target="_blank" rel="noopener">
+      <a href="https://dl.lanshuagent.com/tokei/Tokei_1.0.65_x64-setup.exe?build=20261225" class="btn-s" target="_blank" rel="noopener">
         <span class="en">Download for Windows</span><span class="zh">下载 Windows 版</span>
       </a>
-      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.64_amd64.deb?build=20261225" class="btn-s" target="_blank" rel="noopener">
+      <a href="https://dl.lanshuagent.com/tokei/tokei-desktop_1.0.65_amd64.deb?build=20261225" class="btn-s" target="_blank" rel="noopener">
         <span class="en">Linux (.deb)</span><span class="zh">下载 Linux 版</span>
       </a>
       <a href="https://github.com/cclank/tokei" class="btn-s" target="_blank" rel="noopener">
@@ -1356,6 +1398,7 @@ body::after{
     </div>
     <div class="footer-r">
       <a href="https://github.com/cclank/tokei" target="_blank" rel="noopener">GitHub</a>
+      <a class="en" href="/contributors/?lang=en">Contributors</a><a class="zh" href="/contributors/">贡献者墙</a>
       <a href="#features"><span class="en">Features</span><span class="zh">功能</span></a>
       <a href="#privacy"><span class="en">Privacy</span><span class="zh">隐私</span></a>
     </div>
@@ -1368,7 +1411,10 @@ function toggleLang(){
   const h=document.documentElement;
   h.dataset.lang=h.dataset.lang==='en'?'zh':'en';
   h.lang=h.dataset.lang;
+  document.querySelector('.community-poster').href=h.dataset.lang==='zh'?'/contributors/':'/contributors/?lang=en';
 }
+
+if (new URLSearchParams(location.search).get('lang') === 'zh' && document.documentElement.dataset.lang !== 'zh') toggleLang();
 
 // ── Reveal on scroll ──
 const obs=new IntersectionObserver(es=>{

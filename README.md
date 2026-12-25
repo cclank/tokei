@@ -13,7 +13,7 @@
 <p align="center">
   <strong>macOS / Windows AI 编程用量监控</strong><br>
   <sub>了然于心，掌控全局。</sub><br><br>
-  <a href="https://tokei.lanshuagent.com">🌐 官网</a> · <a href="https://github.com/cclank/tokei/releases/latest">⬇️ 下载</a> · <a href="#english">English</a>
+  <a href="https://tokei.lanshuagent.com">🌐 官网</a> · <a href="https://github.com/cclank/tokei/releases/latest">⬇️ 下载</a> · <a href="#contributors">贡献者墙</a> · <a href="#english">English</a>
 </p>
 
 ---
@@ -450,6 +450,22 @@ macOS 上打开「设置 → 显示卡片 → 自定义日志目录」，选 Pi�
 - feat: 设置页增加「检查更新」按钮 + "已是最新"反馈
 - fix: 应用内自动更新支持
 
+<a id="contributors"></a>
+
+## 贡献者墙 · 2026
+
+从[额度轨迹](https://github.com/cclank/tokei/pull/37)到[年度小票](https://github.com/cclank/tokei/pull/194)，谢谢每一位为 Tokei 写代码、试用新版本和反馈问题的朋友。
+
+<p align="center">
+  <a href="https://tokei.lanshuagent.com/contributors/">
+    <img src="site/contributors/tokei-2026.webp" width="620" alt="Tokei 2026 贡献者墙，收录 38 个 GitHub 账号，点击进入互动版">
+  </a>
+</p>
+
+[打开互动版，点击头像访问贡献者主页](https://tokei.lanshuagent.com/contributors/) · [下载高清海报](https://dl.lanshuagent.com/tokei/community/Tokei-Contributors-2026-12-25.png)
+
+截至 [2026 年 12 月 25 日的主分支快照](https://github.com/cclank/tokei/tree/c609fca20889af5a5907381ae503ebdedc83f019)，图墙收录公开的提交作者、共同署名者和已合并 PR 的作者，按 GitHub 账号去重，排除自动化账号。
+
 ## Star History
 
 <p align="center">
@@ -469,6 +485,8 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 **Features:** Real-time monitoring (30s refresh, seven menu bar styles, three density modes) · Cost estimation (317 models, OpenRouter pricing) · Dashboard (daily chart, weekly heatmap) · Time ranges (today/week/month/year) · Project-level tracking · Multi-device sync (Git-based, Mac + Linux) · Annual Wrapped · Keep awake · Sit reminder · Privacy-first (local usage logs, explicit quota controls) · [Compare with CodexBar](https://tokei.lanshuagent.com#compare)
 
 **Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, QwenWork, Devin, MiniMax Code
+
+Meet [the contributors behind Tokei](https://tokei.lanshuagent.com/contributors/?lang=en).
 
 For full documentation, visit [tokei.lanshuagent.com](https://tokei.lanshuagent.com).
 

@@ -4064,14 +4064,63 @@ def _window_from_codex_live(window):
     return out or None
 
 
+_CODEX_MONTH_MINUTES = (28 * 1440, 29 * 1440, 30 * 1440, 31 * 1440)
+
+
+def _codex_spend_window(details, reached):
+    """Normalize a finite workspace member limit, never its balance, amount or workspace ID."""
+    if (not isinstance(details, dict) or details.get("unit") not in (None, "credit", "usd")
+            or str(details.get("limit") or "").strip().lower() == "unlimited"):
+        return None
+    remaining = details.get("remaining_percent")
+    reset = details.get("reset_at", details.get("resets_at"))
+    if (type(remaining) not in (int, float) or not 0 <= remaining <= 100
+            or type(reset) is not int or not 0 < reset < 253402300800):
+        return None
+    return {"remaining": remaining, "reset": reset,
+            "below_one": remaining == 0 and reached is False}
+
+
+def _codex_monthly_quota(limits, now_epoch, updated):
+    if not isinstance(limits, dict):
+        return None
+    # The service nests the limit in spend_control. Recent session logs flatten it.
+    window = _codex_spend_window(limits.get("individual_limit"), limits.get("spend_control_reached"))
+    if not window and isinstance(limits.get("monthly_quota"), dict):
+        cached = limits["monthly_quota"]
+        window = _codex_spend_window({"remaining_percent": cached.get("remaining"),
+                                      "reset_at": cached.get("reset")},
+                                     False if cached.get("below_one") is True else None)
+    if not window and not _codex_is_reserve_limits(limits):
+        for slot in (limits.get("primary"), limits.get("secondary")):
+            if not isinstance(slot, dict) or slot.get("window_minutes") not in _CODEX_MONTH_MINUTES:
+                continue
+            used = slot.get("used_percent")
+            if type(used) in (int, float) and 0 <= used <= 100:
+                window = _codex_spend_window({"remaining_percent": 100 - used,
+                                              "reset_at": slot.get("resets_at")}, None)
+                if window:
+                    break
+    if not window:
+        return None
+    # Other devices may have spent quota already. Never infer a full monthly balance.
+    window["stale"] = (now_epoch >= window["reset"] or (updated is not None
+                       and not -300 <= now_epoch - updated <= _QUOTA_EXHAUSTED_RECHECK_TTL))
+    return window
+
+
 def _codex_live_to_limits(data):
     rl = (data or {}).get("rate_limit") or {}
     primary = _window_from_codex_live(rl.get("primary_window"))
     secondary = _window_from_codex_live(rl.get("secondary_window"))
-    if not primary and not secondary:
+    control = data.get("spend_control") if isinstance(data, dict) else None
+    monthly = (_codex_spend_window(control.get("individual_limit"), control.get("reached"))
+               if isinstance(control, dict) else None)
+    if not primary and not secondary and not monthly:
         return None
     return {
         "limit_id": "codex",
+        **({"monthly_quota": monthly} if monthly else {}),
         "limit_name": None,
         "primary": primary,
         "secondary": secondary,
@@ -4083,6 +4132,9 @@ def _codex_live_to_limits(data):
 
 def _codex_limits_have_active_window(limits, now_epoch=None):
     now = float(now_epoch if now_epoch is not None else datetime.now().timestamp())
+    monthly = _codex_monthly_quota(limits, now, None)
+    if monthly and not monthly["stale"]:
+        return True
     for slot_name in ("primary", "secondary"):
         slot = (limits or {}).get(slot_name) or {}
         reset = slot.get("resets_at")
@@ -7230,9 +7282,11 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
               "p5_stale": False, "pw_stale": False}
     for slot_name in ("primary", "secondary"):
         slot = (limits or {}).get(slot_name) or {}
-        if not slot:
+        if not isinstance(slot, dict) or not slot:
             continue
         minutes = slot.get("window_minutes")
+        if minutes in _CODEX_MONTH_MINUTES and not _codex_is_reserve_limits(limits):
+            continue
         # Older logs use primary=5h and secondary=7d. Newer plans may expose
         # the 7d window as primary with no secondary, so duration is canonical.
         is_week = minutes == 7 * 24 * 60 or (minutes is None and slot_name == "secondary")
@@ -7241,6 +7295,9 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
         values[reset_key] = slot.get("resets_at")
 
     now_epoch = now_epoch if now_epoch is not None else int(datetime.now().timestamp())
+    monthly = _codex_monthly_quota(limits, now_epoch, updated)
+    if monthly:
+        values["monthly_quota"] = monthly
     for pct_key, reset_key in (("p5", "r5"), ("pw", "rw")):
         reset = values[reset_key]
         if not reset or now_epoch <= reset:
@@ -21703,6 +21760,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
             "p5": p5, "pw": pw, "r5": r5, "rw": rw,
             "q_updated": cx.get("limits_updated"),
             "p5_stale": quota["p5_stale"], "pw_stale": quota["pw_stale"],
+            **({"monthly_quota": quota["monthly_quota"]} if "monthly_quota" in quota else {}),
             "plan": cx["plan"],
             "reset_cards": codex_reset_cards if codex_reset_cards.get("count", 0) > 0 else None,
         },
@@ -21996,6 +22054,9 @@ def _sync_safe_usage_payload(payload):
     # contain an email/login label. Keep them in the local cache only.
     for key in ("cursor", "zed", "sub2api", "zai", "antigravity", "skydive", "muse"):
         snapshot.pop(key, None)
+    codex = snapshot.get("codex")
+    if isinstance(codex, dict) and "monthly_quota" in codex:
+        snapshot["codex"] = {key: value for key, value in codex.items() if key != "monthly_quota"}
     gemini = snapshot.get("gemini")
     if isinstance(gemini, dict) and "profiles" in gemini:
         snapshot["gemini"] = {key: value for key, value in gemini.items() if key != "profiles"}
@@ -22148,6 +22209,11 @@ def main():
             print(f"周额度   已过期 {F}")
         else:
             print(f"周额度   {pw:5.1f}%  reset {fmt_reset(rw)} {F}")
+    monthly = x.get("monthly_quota")
+    if monthly:
+        label = "<1%" if monthly["below_one"] else f"{monthly['remaining']:.0f}%"
+        print(f"月剩余   已过期 {F}" if monthly["stale"] else
+              f"月剩余   {label}  reset {fmt_reset(monthly['reset'])} {F}")
     if x["plan"]:
         print(f"plan: {x['plan']} {F}")
     print("---")

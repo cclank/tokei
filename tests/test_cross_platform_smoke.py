@@ -96,7 +96,15 @@ class CrossPlatformSmokeTests(unittest.TestCase):
         day = now.strftime("%Y/%m/%d").split("/")
         codex = home / ".codex" / "sessions" / day[0] / day[1] / day[2] / "rollout-smoke.jsonl"
         codex.parent.mkdir(parents=True)
-        rollout = "\n".join(_codex_lines(now)) + "\n"
+        lines = _codex_lines(now)
+        final = json.loads(lines[-1])
+        final["payload"]["rate_limits"] = {
+            "limit_id": "codex", "plan_type": "enterprise", "spend_control_reached": False,
+            "individual_limit": {"unit": "credit", "limit": "5000", "used": "650",
+                                 "remaining_percent": 87, "resets_at": int(now.timestamp()) + 86400},
+        }
+        lines[-1] = json.dumps(final)
+        rollout = "\n".join(lines) + "\n"
         if os.environ.get("TOKEI_SMOKE_COMPRESSED_CODEX") == "1":
             compressed = subprocess.check_output(["zstd", "-q", "-c"], input=rollout.encode("utf-8"), timeout=10)
             codex.with_suffix(".jsonl.zst").write_bytes(compressed)
@@ -145,13 +153,18 @@ class CrossPlatformSmokeTests(unittest.TestCase):
             self.assertEqual(claude["cr"], 82_000)
             self.assertEqual(claude["cw"], 2_000)
             self.assertEqual([m["name"] for m in claude["models"]], ["Opus 5.5"])
+            self.assertEqual(payload["codex"]["monthly_quota"]["remaining"], 87)
+            self.assertIsNone(payload["codex"]["p5"])
+            self.assertIsNone(payload["codex"]["pw"])
             codex = payload["codex"]["ranges"]["today"]
             self.assertEqual((codex["in"], codex["cached"], codex["out"]), (2000, 7000, 900))
             self.assertEqual([m["name"] for m in codex["models"]], ["GPT-6 Sol"])
 
         snapshot = self.sync_dir / "smoke-pc.json"
         self.assertTrue(snapshot.is_file(), "同步快照没写出来")
-        json.loads(snapshot.read_text(encoding="utf-8"))
+        peer = json.loads(snapshot.read_text(encoding="utf-8"))
+        self.assertNotIn("monthly_quota", peer["codex"])
+        self.assertNotIn("individual_limit", peer["codex"])
         self.assertTrue((self.home / ".tokei" / "ledger.json").is_file(), "账本没落盘")
 
     def test_projects_keep_windows_style_working_directories(self):

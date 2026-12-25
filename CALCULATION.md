@@ -496,6 +496,7 @@ CodeBuddy 的 `Credit` 是产品原生消耗单位，不等同于美元。Tokei 
 - `pw` — 周窗口已用百分比(`window_minutes=10080`)
 - `r5` / `rw` — 重置时间
 - `plan_type` — 套餐类型
+- `monthly_quota` — Codex 工作区月额度。读取[官方客户端使用的成员限额](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs)字段 `spend_control.individual_limit.remaining_percent`，或本地日志中的 `individual_limit.remaining_percent`。该数值直接代表剩余比例。明确标注 28 至 31 整天的窗口按已用比例换算。无限额、未知单位或缺少有效读数时不估算。月额度只在本机显示，不参与周预测和跨设备同步。
 
 兼容 Codex 新旧返回结构:旧结构通常是 primary=5h、secondary=周;新结构可能只有 primary=周。
 

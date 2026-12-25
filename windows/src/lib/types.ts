@@ -160,6 +160,7 @@ export interface CodexStat {
   ranges: Ranges<CodexRange>;
   reserve_ranges?: Ranges<CodexRange> | null;
   reserve_quota?: CodexReserveQuota | null;
+  monthly_quota?: { remaining: number; reset: number; below_one: boolean; stale: boolean } | null;
   p5?: number | null;
   pw?: number | null;
   r5?: number | null;

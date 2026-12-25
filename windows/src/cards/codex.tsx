@@ -36,7 +36,7 @@ function hasCodexUsage(range: CodexRange): boolean {
 }
 
 function hasCodexQuota(stat: Usage["codex"]): boolean {
-  return stat.p5 != null || stat.pw != null || stat.reserve_quota != null || (stat.reset_cards?.count ?? 0) > 0;
+  return stat.p5 != null || stat.pw != null || stat.monthly_quota != null || stat.reserve_quota != null || (stat.reset_cards?.count ?? 0) > 0;
 }
 
 const MONO = "var(--mono)";
@@ -127,6 +127,10 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
         <QuotaRow title={L("周剩余")} pct={100 - x.pw} reset={x.rw} tint={Theme.codex} stale={x.pw_stale === true} />
         <CycleSpendRow payload={ctx.quotaDetail} tool="codex" reset={x.rw} />
       </>}
+      {x.monthly_quota != null && (
+        <QuotaRow title={L("月剩余")} pct={x.monthly_quota.remaining} reset={x.monthly_quota.reset}
+          tint={Theme.codex} stale={x.monthly_quota.stale} belowOne={x.monthly_quota.below_one} />
+      )}
       {reserveQuota?.used_percent != null && (
         <QuotaRow
           title={L("Reserve 剩余")}
@@ -175,7 +179,7 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
           periodLabel={ctx.rangeLabel}
         />
       )}
-      {(x.p5_stale === true || x.pw_stale === true || reserveQuota?.stale === true) && (
+      {(x.p5_stale === true || x.pw_stale === true || x.monthly_quota?.stale === true || reserveQuota?.stale === true) && (
         <StaleQuotaFootnote
           updated={x.q_updated}
           help={(x.p5_stale && x.r5 != null && x.r5 < Date.now() / 1000)

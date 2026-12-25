@@ -323,6 +323,7 @@ struct CodexStat: Codable {
     var ranges: CodexRanges
     var reserveRanges: CodexRanges?
     var reserveQuota: CodexReserveQuota?
+    var monthlyQuota: CodexMonthlyQuota?
     var p5: Double?
     var pw: Double?
     var r5: Int?
@@ -342,15 +343,23 @@ struct CodexStat: Codable {
     var excludesSkydive: Bool { subscription == .plus }
 
     var hasQuotaData: Bool {
-        p5 != nil || pw != nil || reserveQuota != nil || (reset_cards?.count ?? 0) > 0
+        p5 != nil || pw != nil || monthlyQuota != nil || reserveQuota != nil || (reset_cards?.count ?? 0) > 0
     }
 
     enum CodingKeys: String, CodingKey {
         case ranges
         case reserveRanges = "reserve_ranges"
         case reserveQuota = "reserve_quota"
+        case monthlyQuota = "monthly_quota"
         case p5, pw, r5, rw, q_updated, p5_stale, pw_stale, plan, reset_cards
     }
+}
+
+struct CodexMonthlyQuota: Codable {
+    var remaining: Double
+    var reset: Int
+    var below_one: Bool
+    var stale: Bool
 }
 
 struct CodexResetCards: Codable {

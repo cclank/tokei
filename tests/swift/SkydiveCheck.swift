@@ -13,6 +13,13 @@ struct SkydiveCheck {
         let empty = CodexRange()
         let ranges = CodexRanges(today: empty, yesterday: empty, week: empty, last_week: empty,
                                  month: empty, year: empty)
+        var enterprise = CodexStat(ranges: ranges, plan: "enterprise")
+        precondition(!enterprise.hasQuotaData)
+        enterprise.monthlyQuota = CodexMonthlyQuota(remaining: 87, reset: 900, below_one: false, stale: false)
+        let stored = try JSONEncoder().encode(enterprise)
+        let monthly = try JSONDecoder().decode(CodexStat.self, from: stored)
+        precondition(monthly.monthlyQuota?.remaining == 87 && monthly.hasQuotaData)
+        precondition(monthly.p5 == nil && monthly.pw == nil && stat.sharedWeek(monthly, now: now) == nil)
         var codex = CodexStat(ranges: ranges, pw: 18, rw: 101)
         // Only the speed survives between snapshots. Changing the account
         // must change both the label and the calculation immediately.

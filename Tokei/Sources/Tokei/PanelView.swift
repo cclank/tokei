@@ -1048,6 +1048,10 @@ struct PanelView: View {
                          tint: Theme.codex, stale: x.pw_stale == true)
                 CycleSpendRow(tool: "codex", reset: x.rw)
             }
+            if let month = x.monthlyQuota {
+                quotaRow(title: L("月剩余"), pct: month.remaining, reset: month.reset,
+                         tint: Theme.codex, stale: month.stale, belowOne: month.below_one)
+            }
             // Reserve 常驻:额度行跟 5h/周排在一起;按模型紧跟额度行,不跟重置卡/plan隔开。
             if let q = x.reserveQuota, let pct = q.usedPercent {
                 quotaRow(title: L("Reserve 剩余"), pct: 100 - pct, detail: L("常规额度外"),
@@ -1057,7 +1061,7 @@ struct PanelView: View {
             if let reserve, reserve.hasUsage {
                 codexReserveBlock(reserve)
             }
-            if x.p5_stale == true || x.pw_stale == true || x.reserveQuota?.stale == true {
+            if x.p5_stale == true || x.pw_stale == true || x.monthlyQuota?.stale == true || x.reserveQuota?.stale == true {
                 let now = Int(Date().timeIntervalSince1970)
                 let resetPassed = (x.p5_stale == true && (x.r5 ?? Int.max) < now)
                     || (x.pw_stale == true && (x.rw ?? Int.max) < now)
@@ -3610,7 +3614,8 @@ struct PanelView: View {
     /// 缓存读数保留到窗口重置。Claude 卡片用下方的更新时间提示新鲜度，
     /// 同一窗口内沿用正常条色。
     func quotaRow(title: String, pct: Double, detail: String? = nil, reset: Int?,
-                  tint: Color, stale: Bool = false, dimWhenStale: Bool = true) -> some View {
+                  tint: Color, stale: Bool = false, dimWhenStale: Bool = true,
+                         belowOne: Bool = false) -> some View {
         let low = pct <= 15 && !stale
         let dimmed = stale && dimWhenStale
         let resetSinceReading = SubscriptionQuotaPresentation.hasResetSinceReading(
@@ -3629,7 +3634,7 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(11), weight: .semibold))
                         .foregroundStyle(Theme.tTertiary)
                 } else {
-                    Text(SubscriptionQuotaPresentation.remainingLabel(pct))
+                    Text(belowOne ? "<1%" : SubscriptionQuotaPresentation.remainingLabel(pct))
                         .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
                         .foregroundStyle(low ? AnyShapeStyle(.red)
                                              : AnyShapeStyle(dimmed ? Theme.tTertiary : Theme.tPrimary))

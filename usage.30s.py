@@ -414,6 +414,8 @@ _DEFAULT_PRICES = {
     "google/gemini-4-carbon":      {"in": 4.0,   "out": 20.0, "cache_read": 0.2,    "cache_write": 0.0},
     "google/gemini-4-argon":       {"in": 4.0,   "out": 20.0, "cache_read": 0.2,    "cache_write": 0.0},
     "google/gemini-4-hydrogen":    {"in": 1.5,   "out": 7.5,  "cache_read": 0.075,  "cache_write": 0.0},
+    # Antigravity's gemini-4-helium uses https://aistudio.google.com/docs/pricing#gemini-helium
+    "google/gemini-helium":        {"in": 1.5,   "out": 7.5,  "cache_read": 0.075,  "cache_write": 0.0},
     "x-ai/grok-4.6":                 {"in": 2.0,   "out": 6.0,  "cache_read": 0.5,    "cache_write": 0.0},
     "x-ai/grok-4.5":                 {"in": 2.0,   "out": 6.0,  "cache_read": 0.3,    "cache_write": 0.0},
     "tencent/hy3":                   {"in": 0.14,  "out": 0.58, "cache_read": 0.035,  "cache_write": 0.0},
@@ -621,7 +623,7 @@ _ANTIGRAVITY_MODEL_ALIASES = {
     "gemini-flash-worker-agy": "google/gemini-4-hydrogen",
 }
 _ANTIGRAVITY_PRICING_MODELS = frozenset(
-    (*_ANTIGRAVITY_MODEL_ALIASES.values(), *_ANTIGRAVITY_EFFORT_ALIASES.values())
+    ("google/gemini-helium", *_ANTIGRAVITY_MODEL_ALIASES.values(), *_ANTIGRAVITY_EFFORT_ALIASES.values())
 )
 _catalog_meta = _PRICING_CATALOG.get("_meta")
 _catalog_updated = _catalog_meta.get("updated_at") if isinstance(_catalog_meta, dict) else None
@@ -914,10 +916,27 @@ def _normalize(model: str):
     return _catalog_id_for_bare_name(m) or m
 
 
+def _antigravity_variant_model(normalized):
+    """Only known Google experiment names borrow the base price. An exact price wins."""
+    if not normalized or not normalized.startswith("google/gemini-") or _in_catalog(normalized):
+        return None
+    base = re.sub(r"-(?:control|trial|[a-z])$", "", normalized)
+    if base == "google/gemini-4-helium":
+        return "google/gemini-helium"
+    if base == normalized:
+        return None
+    if base in _ANTIGRAVITY_PRICING_MODELS:
+        return base
+    return _ANTIGRAVITY_EFFORT_ALIASES.get(base.split("/", 1)[1])
+
+
 def _override_alias(model: str):
     value = (model or "").strip()
-    return (_OV_ALIASES.get(value) or _OV_ALIASES.get(value.lower())
-            or _OV_ALIASES.get(_normalize(value)))
+    explicit = _OV_ALIASES.get(value) or _OV_ALIASES.get(value.lower())
+    if explicit:
+        return explicit
+    normalized = _normalize(value)
+    return _OV_ALIASES.get(normalized) or _antigravity_variant_model(normalized)
 
 
 def _resolve_id(model: str):
@@ -1111,6 +1130,9 @@ def price_for(model: str):
 
 def gemini_price(model: str):
     """Gemini 成本用:in/out/cache_read 取统一查价(OpenRouter 已分版本,比正则更准)。"""
+    # An unresolved checkpoint enum supplies tokens but cannot establish a billable model.
+    if model == "unknown" and not _pricing_id(model):
+        return _raw_price("<synthetic>")
     return _raw_price(model)
 
 
@@ -7555,12 +7577,17 @@ def _decode_proto_varint(data, offset):
 
 
 def _parse_proto_fields(data):
+    # Large records can contain unrelated multi-MiB fields. Skip those by view.
+    if len(data) > 65536 and not isinstance(data, memoryview):
+        data = memoryview(data)
     i = 0
     fields = []
     while i < len(data):
         try:
             key, i = _decode_proto_varint(data, i)
             field_num = key >> 3
+            if not field_num or len(fields) >= 4096:
+                return []
             wire_type = key & 0x7
             if wire_type == 0:
                 val, i = _decode_proto_varint(data, i)
@@ -7600,10 +7627,11 @@ _ANTIGRAVITY_DEDUP_LEDGER_SCHEMA = 1
 
 
 def _antigravity_response_id(raw):
-    if not isinstance(raw, bytes) or not raw:
+    if (not isinstance(raw, (bytes, memoryview)) or not raw
+            or len(raw) > 4 * _ANTIGRAVITY_MAX_RESPONSE_ID_LEN):
         return None
     try:
-        value = raw.decode("utf-8")
+        value = bytes(raw).decode("utf-8")
     except UnicodeDecodeError:
         return None
     if not value or len(value) > _ANTIGRAVITY_MAX_RESPONSE_ID_LEN:
@@ -7634,17 +7662,35 @@ def _proto_duration_seconds(data):
     return seconds + nanos / 1e9 if nanos < 1_000_000_000 else None
 
 
-def _antigravity_gen_step(record, fallback_ts=None):
-    """解一条生成记录 → (model, input, output, cached, thoughts, ts_sec, timing, response_id);解不出返回 None。
+def _antigravity_model_usage(data, *, allow_empty=False):
+    """ModelUsageStats shared by generations, checkpoint summaries and retries."""
+    counts, ids = {}, {}
+    for field, wire, value in _parse_proto_fields(data):
+        if wire == 0 and field in (1, 2, 3, 5, 9, 10):
+            if field != 1 and value > _ANTIGRAVITY_MAX_TOKENS:
+                return None
+            counts[field] = value
+        elif wire == 2 and field in (7, 11, 12):
+            identity = _antigravity_response_id(value)
+            if identity:
+                ids[field] = hashlib.sha256(("resp:" + identity).encode()).hexdigest()[:32]
+    # Output (3) already includes thinking (9). Prefer explicit reply tokens (10).
+    cached = counts.get(5, 0)
+    thoughts = counts.get(9, 0)
+    tokens = {"input": counts.get(2, 0) + cached, "cached": cached,
+              "output": counts.get(10, max(counts.get(3, 0) - thoughts, 0)), "thoughts": thoughts}
+    if tokens["input"] > _ANTIGRAVITY_MAX_TOKENS or (not allow_empty and not any(tokens.values())):
+        return None
+    # Keep the old message ID first for compatibility with already retained events.
+    keys = tuple(ids[k] for k in (7, 11, 12) if k in ids)
+    return counts.get(1), tokens, keys
 
-    output 只算回复部分（字段 4.3 已含思考，再加 thoughts 会算两遍）；
-    timing = (首字延迟秒, 流式秒)，记录里没有就是 None。"""
+
+def _antigravity_gen_step(record, fallback_ts=None):
+    """Return the named model, timestamp, timing and usage of one generation."""
     model = "unknown"
-    inp = out = cached = thoughts = 0
-    response = None
-    response_id = None
-    ts_sec = None
-    ttft = stream = None
+    enum = ts_sec = ttft = stream = None
+    usage_data = b""
     for sfn, swt, sval in _parse_proto_fields(record):
         if sfn in (11, 12) and swt == 2:
             value = _proto_duration_seconds(sval)
@@ -7652,71 +7698,91 @@ def _antigravity_gen_step(record, fallback_ts=None):
                 ttft = value
             else:
                 stream = value
-        elif sfn == 19 and swt == 2:
+        elif sfn == 19 and swt == 2 and len(sval) <= 480:
             try:
-                model = sval.decode("utf-8")
+                model = bytes(sval).decode("utf-8")
             except UnicodeDecodeError:
                 pass
+        elif sfn == 3 and swt == 0:
+            enum = sval
         elif sfn == 4 and swt == 2:
-            for tfn, twt, tval in _parse_proto_fields(sval):
-                if tfn == 7 and twt == 2:
-                    response_id = _antigravity_response_id(tval)
-                    continue
-                if twt != 0:
-                    continue
-                if tfn == 2:
-                    inp = tval
-                elif tfn == 3:
-                    out = tval
-                elif tfn == 5:
-                    cached = tval
-                elif tfn == 9:
-                    thoughts = tval
-                elif tfn == 10:
-                    response = tval
+            usage_data = sval
         elif sfn == 9 and swt == 2:
             for tfn, twt, tval in _parse_proto_fields(sval):
                 if tfn == 4 and twt == 2:
                     for stfn, stwt, stval in _parse_proto_fields(tval):
                         if stfn == 1 and stwt == 0:
                             ts_sec = stval
-    # 账本是逐日高水位,虚高数字一旦写进去就永久留着且无法纠正 —— 宁可丢也不能记错。
     if not isinstance(ts_sec, int) or not (_ANTIGRAVITY_MIN_TS <= ts_sec <= 1 << 34):
         ts_sec = fallback_ts
-    if not isinstance(ts_sec, int) or not (_ANTIGRAVITY_MIN_TS <= ts_sec <= 1 << 34):
-        return None
-    if max(inp, out, cached, thoughts, response or 0) > _ANTIGRAVITY_MAX_TOKENS:
+    # Zero-usage records still occupy an index in the old fallback identity.
+    # Dropping them would make a later ID-less generation look like a new call.
+    usage = _antigravity_model_usage(usage_data, allow_empty=True)
+    if not usage or not isinstance(ts_sec, int) or not (_ANTIGRAVITY_MIN_TS <= ts_sec <= 1 << 34):
         return None
     if not model or len(model) > 120 or not model.isprintable():
         model = "unknown"
-    out = response if response is not None else max(out - thoughts, 0)
     timing = (ttft, stream) if ttft is not None and stream is not None else None
-    return model, inp, out, cached, thoughts, ts_sec, timing, response_id
+    model_enum, tokens, keys = usage
+    return model, ts_sec, timing, enum or model_enum, tokens, keys
 
 
-def _decode_packed_varints(data):
-    values = []
-    offset = 0
-    while offset < len(data):
-        value, offset = _decode_proto_varint(data, offset)
-        values.append(value)
-    return values
+def _antigravity_referenced_timestamp(fields, step_timestamps):
+    """Look up packed step indices lazily. Never expand a large blob into an integer list."""
+    if not step_timestamps:
+        return None
+    for fn, wt, data in fields:
+        if fn == 2 and wt == 2 and len(data) <= 1_048_576:
+            offset = 0
+            try:
+                while offset < len(data):
+                    idx, offset = _decode_proto_varint(data, offset)
+                    if idx in step_timestamps:
+                        return step_timestamps[idx]
+            except ValueError:
+                continue
+    return None
 
 
-def _antigravity_step_timestamp(metadata):
-    """Current Antigravity stores a google.protobuf.Timestamp in steps.metadata field 1."""
-    for field_num, wire_type, value in _parse_proto_fields(metadata or b""):
-        if field_num != 1 or wire_type != 2:
+def _antigravity_step_timestamp(fields):
+    """Use created_at (1), falling back to completed_at (8)."""
+    completed = None
+    for field_num, wire_type, value in fields:
+        if field_num not in (1, 8) or wire_type != 2:
             continue
         for sub_num, sub_wire, sub_value in _parse_proto_fields(value):
             if sub_num == 1 and sub_wire == 0 \
                     and _ANTIGRAVITY_MIN_TS <= sub_value <= 1 << 34:
-                return sub_value
-    return None
+                if field_num == 1:
+                    return sub_value
+                completed = sub_value
+    return completed
+
+
+def _antigravity_checkpoint_usages(fields):
+    # A completed checkpoint may repeat its main usage inside retry_infos.
+    # Count additional attempts only when they have independent evidence.
+    primary = next((_antigravity_model_usage(v) for f, w, v in fields if f == 9 and w == 2), None)
+    if primary:
+        yield primary
+    for field, wire, info in fields:
+        if field != 28 or wire != 2:
+            continue
+        for f, w, v in _parse_proto_fields(info):
+            if f != 2 or w != 2:
+                continue
+            retry = _antigravity_model_usage(v)
+            if not retry:
+                continue
+            if not primary:
+                primary = retry
+            elif not retry[2] or (not primary[2] and retry[:2] == primary[:2]):
+                continue
+            yield retry
 
 
 def _load_antigravity_db(path):
-    """从 Antigravity conversations/*.db 的 gen_metadata 表解析逐步 token 用量"""
+    """Read generation and checkpoint usage from metadata only, never step payloads."""
     sid = os.path.splitext(os.path.basename(path))[0]
     conn = None
     try:
@@ -7725,19 +7791,27 @@ def _load_antigravity_db(path):
         # Only stream typed, bounded metadata. A damaged database must not
         # suppress good sessions or replace a previously complete snapshot.
         step_timestamps = {}
-        try:
+        checkpoints = []
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(steps)")}
+        if columns:
+            kind = "step_type" if "step_type" in columns else "NULL"
             steps = conn.execute(
-                "SELECT idx, metadata FROM steps WHERE typeof(idx)='integer' "
+                f"SELECT idx, metadata, {kind} FROM steps WHERE typeof(idx)='integer' "
                 "AND typeof(metadata)='blob' AND length(metadata) BETWEEN 1 AND 1048576")
-            for index, (step_idx, metadata) in enumerate(steps):
+            for index, (step_idx, metadata, step_type) in enumerate(steps):
                 if index >= 250_000:
                     return None
-                stamp = _antigravity_step_timestamp(metadata)
-                if stamp is not None:
-                    step_timestamps[step_idx] = stamp
-        except sqlite3.OperationalError as error:
-            if "no such table" not in str(error):
-                return None
+                fields = _parse_proto_fields(metadata)
+                stamp = _antigravity_step_timestamp(fields)
+                if stamp is None:
+                    continue
+                step_timestamps[step_idx] = stamp
+                # CORTEX_STEP_TYPE_CHECKPOINT only. Ordinary step 15 mirrors gen_metadata.
+                if step_type == 23:
+                    for attempt, usage in enumerate(_antigravity_checkpoint_usages(fields)):
+                        if len(checkpoints) >= 100_000:
+                            return None
+                        checkpoints.append((step_idx, attempt, stamp, *usage))
         try:
             ids = conn.execute("SELECT DISTINCT cascade_id FROM trajectory_meta "
                                "WHERE typeof(cascade_id)='text' AND length(cascade_id) BETWEEN 1 AND 256 "
@@ -7750,9 +7824,14 @@ def _load_antigravity_db(path):
             # Older Orca profiles may reuse the same database basename.
             profile = Path(path).parent.parent.name
             sid = "orca-" + hashlib.sha256((profile + "/" + sid).encode()).hexdigest()[:32]
-        rows = conn.execute("SELECT idx, data FROM gen_metadata WHERE typeof(idx)='integer' "
-                            "AND typeof(data)='blob' AND length(data) BETWEEN 1 AND 4194304 ORDER BY idx")
-        return _antigravity_metadata_events(rows, sid, step_timestamps)
+        try:
+            rows = conn.execute("SELECT idx, data FROM gen_metadata WHERE typeof(idx)='integer' "
+                                "AND typeof(data)='blob' AND length(data) BETWEEN 1 AND 16777216 ORDER BY idx")
+        except sqlite3.OperationalError as error:
+            if not checkpoints or "no such table" not in str(error):
+                return None
+            rows = ()
+        return _antigravity_metadata_events(rows, sid, step_timestamps, checkpoints)
     except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
         return None
     finally:
@@ -7760,9 +7839,28 @@ def _load_antigravity_db(path):
             conn.close()
 
 
-def _antigravity_metadata_events(rows, sid, step_timestamps):
+def _antigravity_metadata_events(rows, sid, step_timestamps, checkpoints=()):
     events = []
-    max_ts = ""
+    model_names = {}
+    seen = set()
+    # Only checkpoint IDs need cross-table comparison. Generator events are
+    # already deduplicated across forks by the retained usage store.
+    checkpoint_keys = {key for _, _, _, _, _, keys in checkpoints for key in keys}
+
+    def append_event(identity, stamp, model, tokens, timing, keys):
+        event = {
+            "timing": list(timing) if timing else None,
+            "id": identity,
+            "timestamp": datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "model": model,
+            "tokens": tokens,
+        }
+        if keys:
+            event["response_key"] = keys[0]
+            if checkpoint_keys:
+                seen.update(key for key in keys if key in checkpoint_keys)
+        events.append(event)
+
     budget = 128 * 1024 * 1024
     for row_index, (idx, data) in enumerate(rows):
         if row_index >= 100_000:
@@ -7770,18 +7868,8 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
         budget -= len(data)
         if budget < 0:
             return None
-        if not data:
-            continue
         fields = _parse_proto_fields(data)
-        referenced_steps = []
-        for fn, wt, val in fields:
-            if fn == 2 and wt == 2:
-                try:
-                    referenced_steps.extend(_decode_packed_varints(val))
-                except ValueError:
-                    pass
-        fallback_ts = next((step_timestamps.get(step_idx) for step_idx in referenced_steps
-                            if step_timestamps.get(step_idx) is not None), None)
+        fallback_ts = _antigravity_referenced_timestamp(fields, step_timestamps)
         record_index = 0
         for fn, wt, val in fields:
             if fn != 1 or wt != 2:
@@ -7793,28 +7881,29 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
                 step = None
             if step is None:
                 continue
-            model, inp, out, cached, thoughts, ts_sec, timing, response_id = step
-            iso_ts = datetime.fromtimestamp(ts_sec, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            if iso_ts > max_ts:
-                max_ts = iso_ts
+            model, stamp, timing, enum, tokens, keys = step
             if len(events) >= 100_000:
                 return None
-            event = {
-                "timing": list(timing) if timing else None,
-                "id": f"{sid}.db:{idx}:{record_index}",
-                "timestamp": iso_ts,
-                "model": model,
-                "tokens": {
-                    "input": inp + cached,
-                    "output": out,
-                    "cached": cached,
-                    "thoughts": thoughts,
-                },
-            }
-            if response_id is not None:
-                event["response_key"] = hashlib.sha256(("resp:" + response_id).encode()).hexdigest()[:32]
-            events.append(event)
+            append_event(f"{sid}.db:{idx}:{record_index}", stamp, model, tokens, timing, keys)
             record_index += 1
+            if checkpoints and enum and model != "unknown":
+                previous = model_names.setdefault(enum, model)
+                if previous != model and previous != "unknown":
+                    # Two experiments can identify the same model. Never guess
+                    # between different models or infer from another DB/account.
+                    base = _override_alias(model) or _normalize(model)
+                    same = base and base == (_override_alias(previous) or _normalize(previous))
+                    model_names[enum] = base if same else "unknown"
+
+    for idx, attempt, stamp, enum, tokens, keys in checkpoints:
+        if not seen.isdisjoint(keys):
+            seen.update(keys)
+            continue
+        if len(events) >= 100_000:
+            return None
+        # A checkpoint has no response stream. Do not synthesize speed or TTFT.
+        append_event(f"{sid}.db:checkpoint:{idx}:{attempt}", stamp, model_names.get(enum, "unknown"),
+                     tokens, None, keys)
 
     if not events:
         return None
@@ -7822,7 +7911,8 @@ def _antigravity_metadata_events(rows, sid, step_timestamps):
         "sid": sid,
         "db_identity_checked": True,
         "response_id_checked": True,
-        "updated": max_ts,
+        "checkpoint_usage_checked": True,
+        "updated": max(event["timestamp"] for event in events),
         "rank": 3,
         "events": events,
     }
@@ -7941,7 +8031,7 @@ _GEMINI_PACKED_LIMIT = 32 * 1024 * 1024
 _GEMINI_PACKED_VERSION = f"{_GEMINI_PARSE_VERSION}-packed2"
 # Pricing migration is independent of token parsing: existing source DBs may
 # contain only part of a retained day and must not replace its historical total.
-_ANTIGRAVITY_ROLE_PRICING_VERSION = 2
+_ANTIGRAVITY_ROLE_PRICING_VERSION = 3
 
 
 def _gemini_event_cost(price, inp, out, cached, thoughts):
@@ -8199,6 +8289,7 @@ def scan_gemini(bounds, cache):
         if (entry and entry.get("sig") == signature and entry.get("v") in (_GEMINI_PARSE_VERSION, _GEMINI_PACKED_VERSION)
                 and (not is_db or (entry.get("db_identity_checked")
                                    and entry.get("response_id_checked")
+                                   and entry.get("checkpoint_usage_checked")
                                    and entry.get("reply_timing_v") != 1))):
             continue
         parsed = _load_gemini_usage_file(path)
@@ -21680,7 +21771,8 @@ def _gemini_range_models(usage_by_model):
         normalized = _normalize(model) or ""
         bare = normalized.rsplit("/", 1)[-1]
         reference = _override_alias(model)
-        if reference == _ANTIGRAVITY_EFFORT_ALIASES.get(bare) and reference is not None:
+        if reference and (reference == _ANTIGRAVITY_EFFORT_ALIASES.get(bare)
+                          or reference == _antigravity_variant_model(normalized)):
             return reference
         if reference and bare in _ANTIGRAVITY_MODEL_ALIASES:
             return bare
@@ -24880,7 +24972,8 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None, 
     # Normal collection only retains events. A cycle-detail request needs the rows themselves.
     sources = None
     if scan_cache is not None and all(entry.get("sig") for _, entry in selected.values()):
-        versions = sorted((sid, rank, entry["sig"], bool(entry.get("response_id_checked")))
+        versions = sorted((sid, rank, entry["sig"], bool(entry.get("response_id_checked")),
+                           bool(entry.get("checkpoint_usage_checked")))
                           for sid, (rank, entry) in selected.items())
         sources = hashlib.sha256(json.dumps(versions, separators=(",", ":")).encode()).hexdigest()
     import tempfile
@@ -24926,6 +25019,8 @@ def _remember_antigravity_quota_usage(file_cache, now=None, *, scan_cache=None, 
                     # first DB reparse. Let that reparse upgrade the same files.
                     if signature and entry.get("response_id_checked"):
                         signature = "resp:" + signature
+                    if signature and entry.get("checkpoint_usage_checked"):
+                        signature = "checkpoint:" + signature
                     previous = state["sources"].get(source)
                     previous_signature = previous.get("sig") if isinstance(previous, dict) else previous
                     if legacy_v1 is None and signature and previous_signature == signature:

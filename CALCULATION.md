@@ -9,7 +9,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 | 工具 | 日志路径 | 格式 |
 |------|---------|------|
 | Claude Code | `~/.claude/*/*.jsonl` | JSONL, `type=assistant` 行含 `message.usage` |
-| Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` | SQLite (`gen_metadata` protobuf) / JSON (`messages[].tokens`) |
+| Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` | SQLite (`gen_metadata` 与 `steps.metadata` protobuf) / JSON (`messages[].tokens`) |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`、`sessions/*/*/{summary,signals,usage}.json`、`agent-host*/sessions/*/usage.json` | 逐调用事件、会话指标和逐轮用量 |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | JSON 快照；会话、消息、响应、工具调用、时间 |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | SQLite, `chat_message.token_info` / `model_info` |
@@ -443,7 +443,7 @@ Codex 经 Magpie 请求 `group/…` 时，Tokei 只在本机按路由组、会�
 按该模型和请求档位估算费用。缺记录、冲突或模型未识别时仍保留 Token，显示「路由模型未识别」，
 该部分不计入估算费用。日志轮转不会清除已经确认的历史归属。
 
-### Gemini CLI 成本公式
+### Gemini CLI 与 Antigravity 成本公式
 
 ```
 cost = non_cached_input/1M × price_in
@@ -453,7 +453,9 @@ cost = non_cached_input/1M × price_in
 
 思考 token 按输出价计费。
 
-Antigravity Orchestrator 的内部名称需要映射到实际模型：
+Antigravity 的常规生成用量来自 `gen_metadata`。上下文压缩（`step_type = 23`）还会单独写入 `steps.metadata`。Tokei 只解析元数据中的用量、时间与模型标识，跳过普通步骤中重复的用量。压缩调用没有可靠的流式计时，不计入平均输出速度和首字延迟。模型编号只在同一会话库内匹配，归属不明确时保留 Token，费用和分额度池的统计不做推断。
+
+Antigravity 的部分日志名称需要映射到实际模型。
 
 | 日志模型 | API 价格参照 | 输入 / 输出 / 缓存读（美元 / 百万 token） |
 | --- | --- | --- |
@@ -461,10 +463,11 @@ Antigravity Orchestrator 的内部名称需要映射到实际模型：
 | `gemini-pro-orchestrator` | Gemini 4 Carbon | 4 / 20 / 0.20 |
 | `gemini-pro-orchestrator-neon` | Gemini 4 Neon | 3 / 15 / 0.15 |
 | `gemini-flash-worker-agy` | Gemini 4 Hydrogen | 1.5 / 7.5 / 0.075 |
+| `gemini-4-helium` | [Gemini Helium](https://aistudio.google.com/docs/pricing#gemini-helium) | 1.5 / 7.5 / 0.075 |
 
-直接使用这些 Gemini 模型时，思考档位归入各自的基础模型。Claude Opus 5.5 和 Sonnet 5.5 也按基础模型汇总，输入、输出和缓存读分别为 4 / 20 / 0.20 和 2 / 10 / 0.10 美元每百万 Token。
+直接使用这些 Gemini 模型时，思考档位归入各自的基础模型。已知型号的 `-control`、`-trial` 和单字母实验后缀沿用基础型号的标准价，例如 `gemini-4-neon-control` 参照 [Gemini Neon](https://aistudio.google.com/docs/pricing#gemini-4-neon)。精确单价和自定义映射优先。Claude Opus 5.5 和 Sonnet 5.5 也按基础模型汇总，输入、输出和缓存读分别为 4 / 20 / 0.20 和 2 / 10 / 0.10 美元每百万 Token。
 
-旧账本会按当前 API 等价价格更新上述模型的成本，同时保留 Token、计时与其他模型记录。订阅额度及实际扣款以服务方为准。以上价格于 2026-12-07 核对。[Antigravity 模型说明](https://antigravity.google/docs/models/#orchestrator) · [Google 价目表](https://aistudio.google.com/docs/pricing) · [Claude 价目表](https://platform.claude.com/docs/en/about-claude/pricing)
+旧账本会按当前 API 等价价格更新上述模型的成本，同时保留 Token、计时与其他模型记录。订阅额度及实际扣款以服务方为准。Neon 和 Helium 的标准价于 2026-12-26 核对，其他价格沿用 2026-12-07 的记录。[Antigravity 模型说明](https://antigravity.google/docs/models/#orchestrator) · [Google 价目表](https://aistudio.google.com/docs/pricing) · [Claude 价目表](https://platform.claude.com/docs/en/about-claude/pricing)
 
 ### Qwen Code 成本公式
 
@@ -718,7 +721,7 @@ session_total = input + output + cache_read + cache_write
 - 当前周优先匹配 Antigravity 返回的重置时刻。同一个有消耗的窗口在一次短暂的零用量读数前后都被观测到时，历史统计仍把这段用量计入同一周。
 - 临时刷新失败时，同一窗口最近一小时的缓存可以带「上次读到」时间展示额度条。有效的新读数到达后恢复容量估算。
 - 周期统计、预测和额度轨迹与现有周额度口径保持一致，仅记录 Gemini、Claude/GPT 的周额度；官方单列 Argon 周额度时，Argon 用量从共享 Gemini 池中分离。
-- 周期 Token 与 API 成本仅统计本机 Antigravity conversation DB 的生成事件，排除 Gemini CLI JSON/JSONL。存在响应 ID（`gen_metadata` 中 `field 4.7`）时优先按响应 ID 跨分叉会话去重，缺失时回退为按会话与事件身份去重，以秒级时间戳精确截取 `[周期开始, min(周期结束, 当前秒 + 1))`。
+- 周期 Token 与 API 成本仅统计本机 Antigravity conversation DB 的生成事件，排除 Gemini CLI JSON/JSONL。优先使用 `ModelUsageStats` 中的消息或响应标识（字段 7、11、12）摘要对生成、压缩、重试和分叉会话去重。缺失标识时按会话与事件位置去重，以秒级时间戳精确截取 `[周期开始, min(周期结束, 当前秒 + 1))`。
 - 输入计数已含缓存读取，Token 总数为 `input + output + thoughts`，缓存不再重复相加。费用沿用各事件模型的当前价格。
 - `antigravity_quota_usage.json` 仅保留事件身份哈希、时间、模型与 Token 元数据，独立于合并 Gemini 账本，避免重复计入全局统计；源数据清理后仍可重算最近约一年的周期，价格更新也可重新计价。合并 Gemini 账本中 Antigravity DB 也使用同一份去重后的事件快照，避免分叉会话重复复制父库历史时被多次累加。
 - 升级时按旧会话和事件标识核对仍可读取的原始记录，只有能对应到同一响应 ID 的记录才会合并。已清理的会话缺少响应 ID 时，即使同一秒内的模型和 Token 数相同也保留，原库恢复后再核对。历史汇总已无来源明细的日期不会强制调低。

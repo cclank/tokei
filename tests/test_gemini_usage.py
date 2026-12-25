@@ -143,8 +143,46 @@ class GeminiUsageTests(unittest.TestCase):
                         self.assertEqual(tuple(price[k] for k in ("in", "out", "cache_read")), rates)
                         self.assertEqual(USAGE._resolve_id(USAGE.nice_model(raw)), model)
 
+    def test_experiment_alias_uses_known_family_only_and_respects_exact_prices(self):
+        cases = {
+            "gemini-4-neon-control": "google/gemini-4-neon",
+            "Google/Gemini-4-Neon-A": "google/gemini-4-neon",
+            "gemini-4-neon-tiered-high-trial": "google/gemini-4-neon",
+            "gemini-4-carbon-trial": "google/gemini-4-carbon",
+            "gemini-4-argon-e": "google/gemini-4-argon",
+            "gemini-4-helium": "google/gemini-helium",
+            "gemini-helium-control": "google/gemini-helium",
+        }
+        with mock.patch.object(USAGE, "_PRICING_DB", {}):
+            for raw, canonical in cases.items():
+                self.assertEqual(USAGE._pricing_id(raw), canonical)
+                self.assertEqual(USAGE.gemini_price(raw), USAGE.gemini_price(canonical))
+        for other in ("gemini-4-neon-preview", "other/gemini-4-neon-a",
+                      "gemini-4-neon-batch", "gemini-4-other-e", "gemini-4-neon-aa"):
+            self.assertIsNone(USAGE._override_alias(other))
+        with mock.patch.dict(USAGE._OV_MODELS, {"google/gemini-4-neon-a": {"in": 17}}):
+            self.assertEqual(USAGE.gemini_price("gemini-4-neon-a")["in"], 17)
+        with mock.patch.dict(USAGE._OV_ALIASES, {"gemini-4-neon-a": "google/gemini-4-argon"}):
+            self.assertEqual(USAGE._pricing_id("gemini-4-neon-a"), "google/gemini-4-argon")
+
+    def test_experiment_alias_reprices_archives_without_inventing_checkpoint_usage(self):
+        raw = "gemini-4-neon-control"
+        usage = {"in": 403_166_233, "cached": 362_272_561, "out": 1_896_233,
+                 "thoughts": 1_625_773, "cost": 147.37944615}
+        day = {**usage, "_role_pricing_version": 2, "models": {raw: usage.copy()}}
+        day["_sources"] = {"deleted": deepcopy(day)}
+        USAGE._load_ledger()["tools"]["gemini"] = {"2026-12-25": day}
+        USAGE._reprice_antigravity_ledger()
+        for record in (day, day["_sources"]["deleted"]):
+            self.assertAlmostEqual(record["cost"], 229.85199015)
+            self.assertEqual(USAGE._gemini_token_total(record), 406_688_239)
+            self.assertAlmostEqual(record["models"][raw]["cost"], record["cost"])
+
+
     def test_current_models_keep_correct_prices_in_ui_and_sync_snapshot(self):
         samples = (
+            ("gemini-4-neon-control", "Gemini 4 Neon", "google/gemini-4-neon", (3, 15, 0.15)),
+            ("gemini-4-helium", "Gemini Helium", "google/gemini-helium", (1.5, 7.5, 0.075)),
             ("gemini-4-neon-xhigh", "Gemini 4 Neon", "google/gemini-4-neon", (3, 15, 0.15)),
             ("gemini-pro-orchestrator-neon", "Gemini Pro Orchestrator Neon", "google/gemini-4-neon", (3, 15, 0.15)),
             ("gemini-4-carbon-medium", "Gemini 4 Carbon", "google/gemini-4-carbon", (4, 20, 0.2)),
@@ -185,7 +223,7 @@ class GeminiUsageTests(unittest.TestCase):
         self.assertEqual(payload["gemini"], snapshot["gemini"])
         self.assertNotIn("antigravity", snapshot)
         result = payload["gemini"]["ranges"]["all"]
-        self.assertEqual(len(result["models"]), 6)
+        self.assertEqual(len(result["models"]), 7)
         rows = {row["name"]: row for row in result["models"]}
         expected_total = 0.0
         for _, name, identity, rates in samples:
@@ -195,7 +233,7 @@ class GeminiUsageTests(unittest.TestCase):
             self.assertEqual((row["pin"], row["pout"], row["pcr"]), rates)
             cost = (800 * inp + 30 * out + 200 * cache_read) / 1e6
             expected_total += cost
-            self.assertAlmostEqual(row["cost"], cost * (2 if name == "Opus 5.5" else 1))
+            self.assertAlmostEqual(row["cost"], cost * (2 if name in ("Opus 5.5", "Gemini 4 Neon") else 1))
         self.assertEqual(rows["Opus 5.5"]["in"], 1_600)
         self.assertAlmostEqual(result["cost"], expected_total)
 
@@ -912,6 +950,172 @@ class AntigravityRobustnessTests(unittest.TestCase):
                 return f(1, 0, seconds) + f(2, 0, nanos)
             record += f(11, 2, duration(timing_ns[0])) + f(12, 2, duration(timing_ns[1]))
         return f(1, 2, record)
+
+    def _model_usage(self, enum, identity, amounts=(100, 900, 10, 5), id_field=7):
+        f = self._field
+        inp, cached, reply, thinking = amounts
+        return (f(1, 0, enum) + f(2, 0, inp) + f(5, 0, cached)
+                + f(3, 0, reply + thinking) + f(9, 0, thinking) + f(10, 0, reply)
+                + (f(id_field, 2, identity) if identity else b""))
+
+    def _generation(self, stamp, enum, model, usage):
+        f = self._field
+        return f(1, 2, f(3, 0, enum) + f(19, 2, model) + f(4, 2, usage)
+                 + f(9, 2, f(4, 2, f(1, 0, stamp))) + f(11, 2, f(1, 0, 1)) + f(12, 2, f(1, 0, 500)))
+
+    def _add_steps(self, path, rows):
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, payload BLOB)")
+            conn.executemany("INSERT INTO steps VALUES (?,?,?,?)", (
+                (index, kind, metadata, b"private-fixture-payload")
+                for index, (kind, metadata) in enumerate(rows)))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_checkpoint_issue_200_totals_cache_upgrade_and_retention(self):
+        isolate_ledger(self)
+        f = self._field
+        stamp = int(datetime.now().timestamp())
+        model = "gemini-4-neon-control"
+
+        def split(total, n):
+            for i in range(n):
+                yield [value // n + (i < value % n) for value in total]
+
+        # Aggregate counts from #200, spread over bounded synthetic calls.
+        base = (40_893_672, 362_272_561, 1_896_233, 1_625_773)
+        missed = (4_427_416, 19_503_762, 380_395, 97_194)
+        main = [self._generation(stamp, 1535, model, self._model_usage(1535, f"gen-{i}", amounts))
+                for i, amounts in enumerate(split(base, 8))]
+        path = self._write_db(main)
+        when = f(1, 2, f(1, 0, stamp))
+        steps = [(23, when + f(9, 2, self._model_usage(1535, f"private-fixture-{i}", amounts)))
+                 for i, amounts in enumerate(split(missed, 42))]
+        self._add_steps(path, steps)
+        cache = {}
+        bounds = USAGE.range_bounds()
+        with mock.patch.object(USAGE, "_gemini_session_files", return_value=[path]):
+            # Upgrade an old warm DB and a retained source with the same signature.
+            old = USAGE._load_antigravity_db(path)
+            old["events"] = old["events"][:8]
+            old.pop("checkpoint_usage_checked", None)
+            old.update(sig=USAGE._sqlite_signature(path), mtime=os.stat(path).st_mtime_ns,
+                       v=USAGE._GEMINI_PARSE_VERSION)
+            cache["gemini"] = {path: old}
+            USAGE._remember_antigravity_quota_usage(cache["gemini"], scan_cache=cache)
+            current = USAGE.scan_gemini(bounds, cache)["ranges"]["all"]
+            self.assertEqual((current["in"] - current["cached"], current["cached"],
+                              current["out"], current["thoughts"]), tuple(map(sum, zip(base, missed))))
+            self.assertEqual(USAGE._gemini_token_total(current), 431_097_006)
+            self.assertAlmostEqual(current["cost"], 253.22363745)
+            self.assertEqual(USAGE._perf_summary(current["perf"])["n"], 8)
+            self.assertNotIn("private-fixture", json.dumps(cache))
+            retained = USAGE._remember_antigravity_quota_usage(cache["gemini"])
+            self.assertEqual(len(retained), 50)
+            with mock.patch.object(USAGE, "_load_antigravity_db", side_effect=AssertionError("warm DB read")):
+                self.assertEqual(USAGE.scan_gemini(bounds, cache)["ranges"]["all"], current)
+        with mock.patch.object(USAGE, "_gemini_session_files", return_value=[]):
+            archived = USAGE.scan_gemini(bounds, cache)["ranges"]["all"]
+            self.assertEqual(USAGE._gemini_token_total(archived), 431_097_006)
+            self.assertAlmostEqual(archived["cost"], current["cost"])
+
+    def test_checkpoint_retries_and_alias_ids_deduplicate_without_reading_other_step_types(self):
+        f = self._field
+        stamp = int(datetime.now().timestamp())
+        when = f(8, 2, f(1, 0, stamp))
+        gen = self._model_usage(0, "message") + f(11, 2, "response")
+        path = self._write_db([self._generation(stamp, 1535, "gemini-4-neon-a", gen)])
+        main = self._model_usage(1535, "unique", id_field=11)
+        retry = self._model_usage(1535, "retry", id_field=12)
+        self._add_steps(path, [
+            (15, when + f(9, 2, self._model_usage(1535, "unrelated"))),
+            (23, when + f(9, 2, self._model_usage(1535, "response"))),
+            (23, when + f(9, 2, main) + f(28, 2, f(2, 2, main)) + f(28, 2, f(2, 2, retry))),
+            (23, when + f(9, 2, retry)),
+            (23, when + f(28, 2, f(2, 2, self._model_usage(1535, "only-in-retry")))),
+            (23, f(9, 2, self._model_usage(1535, "no-time"))),
+            (23, when + f(9, 2, self._model_usage(1535, "invalid", (100_000_001, 0, 0, 0)))),
+        ])
+        parsed = USAGE._load_antigravity_db(path)
+        self.assertEqual(len(parsed["events"]), 4)
+        self.assertEqual(len({event["response_key"] for event in parsed["events"]}), 4)
+        self.assertEqual(sum(bool(e["timing"]) for e in parsed["events"]), 1)
+        for event in parsed["events"]:
+            self.assertEqual(USAGE._pricing_id(event["model"]), "google/gemini-4-neon")
+            self.assertEqual(event["tokens"], {"input": 1000, "cached": 900, "output": 10, "thoughts": 5})
+
+    def test_checkpoint_ambiguous_model_counts_tokens_without_guessing_price(self):
+        f = self._field
+        stamp = int(datetime.now().timestamp())
+        path = self._write_db([
+            self._generation(stamp, 5, name, self._model_usage(5, name))
+            for name in ("gemini-4-neon", "claude-opus-5-5")])
+        when = f(1, 2, f(1, 0, stamp))
+        self._add_steps(path, [(23, when + f(9, 2, self._model_usage(enum, key)))
+                               for enum, key in [(5, "conflicting"), (6, "absent")]])
+        parsed = USAGE._load_antigravity_db(path)
+        missing = [e for e in parsed["events"] if e["model"] == "unknown"]
+        self.assertEqual(len(missing), 2)
+        day, = USAGE._gemini_session_days(missing, USAGE.gemini_price).values()
+        self.assertEqual(USAGE._gemini_token_total(day), 2030)
+        self.assertEqual(day["cost"], 0)
+
+    def test_checkpoint_forks_stay_unassigned_and_only_new_usage_enters_the_week(self):
+        isolate_ledger(self)
+        f = self._field
+        now = int(datetime.now().timestamp())
+        reset = now + 7 * 86400 - 3600
+        key = "antigravity-gemini-weekly"
+        quota = {"antigravity": {"available": True, "windows": [
+            {"id": key, "used_pct": 2, "reset": reset, "usage_known": True}]}}
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, key, reset, 2, now)
+        cache = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = {label: str(Path(tmp, label)) for label in ("a", "b")}
+            for i, root in enumerate(roots.values()):
+                gen = self._generation(now - 7200, 9, "gemini-4-neon-a", self._model_usage(9, f"gen{i}"))
+                path = self._write_db([gen], path=Path(root, "fork.db"), cascade_id=f"fork-{i}")
+                self._add_steps(path, [(23, f(1, 2, f(1, 0, now - 1))
+                                        + f(9, 2, self._model_usage(9, "shared", id_field=11 + i)))])
+            with mock.patch.object(USAGE, "_tokei_config", return_value={"gemini_usage_profiles": roots}), \
+                    mock.patch.object(USAGE, "_gemini_app_databases", return_value=[]):
+                scanned = USAGE.scan_gemini(USAGE.range_bounds(), cache)
+            by_profile = {p["label"]: p["tokens"]["all"] for p in scanned["profiles"]}
+            self.assertEqual(by_profile, {"a": 1015, "b": 1015, None: 1015})
+            cycle, = USAGE._quota_antigravity_cycles(quota, cache, anchors, now)
+            self.assertEqual(cycle["tokens"], 1015)
+            self.assertAlmostEqual(cycle["cost"], 0.0007)
+            self.assertTrue(cycle["projection_available"])
+            quota["antigravity"]["mixed_since"] = now
+            quota["antigravity"]["accounts"] = [{"account_id": "a"}, {"account_id": "b"}]
+            self.assertEqual(USAGE._quota_antigravity_cycles(quota, cache, anchors, now), [])
+
+    def test_checkpoint_no_id_fallback_does_not_duplicate_retry_or_shift_old_event_ids(self):
+        f = self._field
+        stamp = int(datetime.now().timestamp())
+        empty = self._generation(stamp, 8, "gemini-4-neon", self._model_usage(8, None, (0, 0, 0, 0)))
+        path = self._write_db([empty + self._generation(
+            stamp, 8, "gemini-4-neon", self._model_usage(8, None))])
+        usage = self._model_usage(8, None)
+        self._add_steps(path, [(23, f(1, 2, f(1, 0, stamp)) + f(9, 2, usage) + f(28, 2, f(2, 2, usage)))])
+        parsed = USAGE._load_antigravity_db(path)
+        live = [e for e in parsed["events"] if e["tokens"]["input"]]
+        self.assertEqual(len(live), 2)
+        self.assertEqual(live[0]["id"], "conv.db:0:1")
+        self.assertNotIn("response_key", live[1])
+
+
+    def test_checkpoint_large_generator_skips_unused_blob_and_bounded_malformed_row(self):
+        stamp = int(datetime.now().timestamp())
+        large = self._field(30, 2, b"x" * (9 * 1024 * 1024))
+        path = self._write_db([large + self._step(stamp), b"\x08\x00" * 100_000])
+        event, = USAGE._load_antigravity_db(path)["events"]
+        self.assertEqual(event["tokens"]["input"], 1000)
+        self.assertLess(len(json.dumps(event)), 512)
+
 
     def test_forked_antigravity_dbs_deduplicate_by_response_id_across_deletes_and_profiles(self):
         import hashlib

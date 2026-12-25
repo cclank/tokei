@@ -170,7 +170,8 @@ def append_claude_request(state, now, index, claude_turns=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", default="f5caf18")
+    # v1.0.66 main includes Codex service_tiers. Older schemas fail the strict JSON comparison.
+    parser.add_argument("--baseline", default="1c4d8c6ff30f70627c632d6d66f1e9cc4b1f2acc")
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--events-per-session", type=int, default=128)
     parser.add_argument("--gemini-events-per-session", type=int, default=0)

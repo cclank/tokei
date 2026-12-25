@@ -45,7 +45,7 @@ jobs:
         run: python scripts/benchmark_project_and_journal.py | tee "$RUNNER_TEMP/measurements/project-journal.txt"
       - name: Local collection and subscription detail with 50,000 retained events
         run: |
-          python scripts/benchmark_collector_pages.py --baseline 5ff13e3 --samples 30 \
+          python scripts/benchmark_collector_pages.py --samples 30 \
             --events-per-session 8 --antigravity-history 50000 | tee "$RUNNER_TEMP/measurements/collector.txt"
       - name: Check window aggregation and compare cold week queries on the same runner
         if: ${{ !cancelled() }}

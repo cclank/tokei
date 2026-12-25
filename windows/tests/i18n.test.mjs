@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { loadConfigFromFile, normalizePath } from "vite";
 import { testRuntime } from "./runtime.mjs";
 import { compactStrings } from "../scripts/compact-strings.mjs";
 
@@ -29,6 +31,35 @@ test("raw localization imports do not add CRLF escapes to startup bundles", () =
   for (const name of tables) {
     const bytes = readFileSync(new URL(name + "/Localizable.strings", root));
     assert.equal(bytes.includes("\r\n"), false, name + " must use LF on checkout");
+  }
+});
+
+test("production dictionary compaction preserves every translated key and value", async () => {
+  const runtime = await testRuntime();
+  try {
+    const { parseStrings } = await runtime.load("src/lib/i18n.ts");
+    const config = await loadConfigFromFile({ command: "build", mode: "production" },
+      fileURLToPath(new URL("../vite.config.ts", import.meta.url)));
+    const plugin = config.config.plugins.find(item => item.name === "tokei-compact-dictionaries");
+    assert.equal(plugin.apply, "build");
+    assert.equal(plugin.config().define.__TOKEI_BUNDLED_ENGLISH__, "true");
+    const english = fileURLToPath(new URL("../../Tokei/Localization/en.lproj/Localizable.strings", import.meta.url));
+    const fallback = parseStrings(readFileSync(english, "utf8"));
+    const root = new URL("../../Tokei/Localization/", import.meta.url);
+    for (const name of readdirSync(root).filter(label => label.endsWith(".lproj"))) {
+      const path = fileURLToPath(new URL(name + "/Localizable.strings", root));
+      const source = readFileSync(path, "utf8");
+      const watched = [];
+      const module = await plugin.load.call({ addWatchFile: file => watched.push(file) }, normalizePath(path) + "?raw");
+      const bilingual = ["ja.lproj", "ko.lproj", "fr.lproj"].includes(name);
+      const files = bilingual ? [path, english] : [path];
+      assert.deepEqual(watched.map(normalizePath), files.map(normalizePath));
+      const compact = JSON.parse(module.slice("export default ".length));
+      const own = parseStrings(source);
+      assert.deepEqual(parseStrings(compact), bilingual ? { ...fallback, ...own } : own, name);
+    }
+  } finally {
+    await runtime.close();
   }
 });
 

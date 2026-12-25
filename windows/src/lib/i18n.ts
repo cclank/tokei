@@ -84,9 +84,14 @@ function loadTable(lang: Exclude<Lang, "zh">): Promise<void> {
   return promise;
 }
 
+// The production Vite plugin fills missing fr/ja/ko entries at build time.
+// Development and tests load the raw, separate source tables.
+declare const __TOKEI_BUNDLED_ENGLISH__: boolean;
+const bundledEnglish = typeof __TOKEI_BUNDLED_ENGLISH__ !== "undefined" && __TOKEI_BUNDLED_ENGLISH__;
+
 function ready(lang: Lang) {
   if (lang === "zh") return true;
-  return tables[lang] && (lang === "zh-Hant-HK" ? tables["zh-Hant"] : lang === "zh-Hant" || tables.en);
+  return tables[lang] && (lang === "zh-Hant-HK" ? tables["zh-Hant"] : lang === "zh-Hant" || bundledEnglish || tables.en);
 }
 
 let loadedLanguage: Lang | undefined;
@@ -94,7 +99,7 @@ export async function prepareLanguage(lang = requestedLanguage()): Promise<void>
   if (lang === "zh") { loadedLanguage = "zh"; return; }
   const required = [loadTable(lang)];
   if (lang === "zh-Hant-HK") required.push(loadTable("zh-Hant"));
-  else if (lang !== "zh-Hant" && lang !== "en") required.push(loadTable("en"));
+  else if (!bundledEnglish && lang !== "zh-Hant" && lang !== "en") required.push(loadTable("en"));
   try { await Promise.all(required); }
   catch (err) { console.error("Tokei language load failed", err); }
   if (ready(lang)) loadedLanguage = lang;
@@ -181,7 +186,9 @@ let dataPatterns: { key: string; regex: RegExp }[] | null = null;
 function patterns() {
   if (dataPatterns) return dataPatterns;
   const result: { key: string; regex: RegExp }[] = [];
-  for (const key of Object.keys(table(isChinese() ? "zh-Hant" : "en"))) {
+  const lang = currentLanguage();
+  const templates = lang === "zh" || lang.startsWith("zh-") ? "zh-Hant" : bundledEnglish ? lang : "en";
+  for (const key of Object.keys(table(templates))) {
     if (!key.includes("%@")) continue;
     const pieces = key.split("%@");
     if (!templateCJK.test(pieces.join(""))) continue;

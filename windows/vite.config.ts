@@ -5,7 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
-import { compactStrings } from "./scripts/compact-strings.mjs";
+import { compactStrings, withEnglishFallback } from "./scripts/compact-strings.mjs";
 
 const host = process.env.TAURI_DEV_HOST;
 const repoRoot = path.resolve(__dirname, "..");
@@ -60,12 +60,21 @@ function compactDictionaries(): Plugin {
   return {
     name: "tokei-compact-dictionaries",
     apply: "build",
+    config: () => ({ define: { __TOKEI_BUNDLED_ENGLISH__: "true" } }),
     enforce: "pre",
     load(id) {
       if (!id.endsWith(".lproj/Localizable.strings?raw")) return;
       const file = id.slice(0, -"?raw".length);
       this.addWatchFile(file);
-      const text = compactStrings(fs.readFileSync(file, "utf8"));
+      const source = fs.readFileSync(file, "utf8");
+      let text: string;
+      if (["ja.lproj", "ko.lproj", "fr.lproj"].includes(path.basename(path.dirname(file)))) {
+        const english = path.resolve(path.dirname(file), "../en.lproj/Localizable.strings");
+        this.addWatchFile(english);
+        text = withEnglishFallback(fs.readFileSync(english, "utf8"), source);
+      } else {
+        text = compactStrings(source);
+      }
       return "export default " + JSON.stringify(text);
     },
   };

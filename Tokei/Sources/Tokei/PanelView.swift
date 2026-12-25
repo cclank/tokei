@@ -555,31 +555,43 @@ struct PanelView: View {
         }
     }
 
+    private var compactControls: Bool { pageWidth(for: mode) <= 420 }
+
     var header: some View {
-        HStack(spacing: 9) {
+        // Keep one header height when peer snapshots arrive after the panel opens.
+        let compact = compactControls
+        let scope = hasMultipleDevices && !customDates
+        return HStack(spacing: compact ? 5 : 9) {
             Button {
                 if mode != .cards { withAnimation(.easeInOut(duration: 0.35)) { mode = .cards } }
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "timer")
-                        .font(.system(size: Theme.fontSize(16), weight: .bold))
-                        .foregroundStyle(Theme.brand)
-                        .overlay(alignment: .topTrailing) {
-                            if let e = Self.festiveEmoji() {
-                                Text(e).font(.system(size: Theme.fontSize(11))).offset(x: 7, y: -7)
+                    if !compact || !scope || mode != .cards {
+                        Image(systemName: "timer")
+                            .font(.system(size: Theme.fontSize(16), weight: .bold))
+                            .foregroundStyle(Theme.brand)
+                            .overlay(alignment: .topTrailing) {
+                                if let e = Self.festiveEmoji() {
+                                    Text(e).font(.system(size: Theme.fontSize(11))).offset(x: 7, y: -7)
+                                }
                             }
-                        }
+                    }
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Tokei")
                             .font(.system(size: Theme.fontSize(15), weight: .bold, design: .rounded))
                             .tracking(0.5)
                             .lineLimit(1)
-                        Text(L("知度 · AI 用量"))
-                            .font(.system(size: Theme.fontSize(9)))
-                            .foregroundStyle(Theme.tTertiary)
-                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        if compact {
+                            updateStamp
+                        } else {
+                            Text(L("知度 · AI 用量"))
+                                .font(.system(size: Theme.fontSize(9)))
+                                .foregroundStyle(Theme.tTertiary)
+                                .lineLimit(1)
+                        }
                     }
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: !compact, vertical: true)
                 }
                 .contentShape(Rectangle())
             }
@@ -592,14 +604,10 @@ struct PanelView: View {
                     .foregroundStyle(.orange)
                     .help(L("多设备同步已连续失败 %@ 次：%@\n%@", store.syncFailStreak, store.syncStatus, store.syncDetail))
             }
-            Spacer()
+            Spacer(minLength: 0)
             if mode == .dashboard && !customDates && store.usage != nil { dateRangeButton }
-            if hasMultipleDevices && !customDates {
-                deviceScopePicker
-            }
-            Text(store.lastUpdated)
-                .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
-                .foregroundStyle(Theme.tTertiary)
+            if scope { deviceScopePicker }
+            if !compact { updateStamp }
             Button {
                 withAnimation(.easeInOut(duration: 0.35)) { mode = mode == .projects ? .cards : .projects }
             } label: {
@@ -649,6 +657,16 @@ struct PanelView: View {
             .buttonStyle(.plain)
             .tip(L("设置"))
         }
+        .frame(minHeight: compact ? Theme.fontSize(30) : nil)
+    }
+
+    private var updateStamp: some View {
+        Text(store.lastUpdated)
+            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+            .foregroundStyle(Theme.tTertiary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .help(store.lastUpdated)
     }
 
     var deviceScopePicker: some View {
@@ -677,7 +695,7 @@ struct PanelView: View {
         if let u = displayUsage(with: quota) {
             let cards = toolCards(for: u)
             HStack(spacing: 6) {
-                SegmentedTabs(sel: $sel)
+                SegmentedTabs(sel: $sel, compact: compactControls)
                 dateRangeButton
             }
             toolCardsLayout(cards.filter { $0.visible && $0.active }, usage: u)
@@ -3696,21 +3714,24 @@ struct PanelView: View {
     }
 
     var footer: some View {
-        HStack(spacing: 4) {
+        let compact = compactControls
+        return HStack(spacing: 4) {
             disclaimer
-            Spacer()
-            KeepAwakeMenu(ka: store.keepAwake)
+                .lineLimit(compact ? 3 : 2)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+            KeepAwakeMenu(ka: store.keepAwake, compact: compact)
             IconButton(
                 icon: copyFeedback ? "checkmark" : "photo.on.rectangle",
-                label: copyFeedback ? L("已复制") : L("复制")
+                label: copyFeedback ? L("已复制") : L("复制"), compact: compact
             ) {
                 copyUsageImage()
             }
             .disabled(customDates)
-            IconButton(icon: "arrow.clockwise", label: L("刷新")) {
+            IconButton(icon: "arrow.clockwise", label: L("刷新"), compact: compact) {
                 store.refresh(forceAntigravityQuota: true)
             }
-            IconButton(icon: "power", label: L("退出")) { NSApp.terminate(nil) }
+            IconButton(icon: "power", label: L("退出"), compact: compact) { NSApp.terminate(nil) }
         }
     }
 

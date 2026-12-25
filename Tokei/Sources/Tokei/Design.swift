@@ -363,16 +363,21 @@ struct SegmentedTabs: View {
     @State private var highlighted: RangeKey
     @Namespace private var ns
 
-    init(sel: Binding<RangeKey>) {
+    let compact: Bool
+
+    init(sel: Binding<RangeKey>, compact: Bool) {
+        self.compact = compact
         _sel = sel
         _highlighted = State(initialValue: sel.wrappedValue)
     }
 
-    var body: some View {
+    private func row(_ keys: ArraySlice<RangeKey>) -> some View {
         HStack(spacing: 2) {
-            ForEach(RangeKey.displayCases) { k in
+            ForEach(keys) { k in
                 let on = k == highlighted
                 Text(k.label)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .font(.system(size: Theme.fontSize(12), weight: on ? .semibold : .regular))
                     .foregroundStyle(on ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                     .frame(maxWidth: .infinity)
@@ -408,6 +413,19 @@ struct SegmentedTabs: View {
                     }
             }
         }
+    }
+
+    var body: some View {
+        let keys = RangeKey.displayCases
+        // Keep the same row count when the selected label changes weight.
+        VStack(spacing: 2) {
+            if compact && keys.contains(where: { $0.label.count > 4 }) {
+                row(keys.prefix(3))
+                row(keys.dropFirst(3))
+            } else {
+                row(keys[...])
+            }
+        }
         .padding(3)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -424,13 +442,16 @@ struct SegmentedTabs: View {
 struct IconButton: View {
     var icon: String
     var label: String
+    var compact = false
     var action: () -> Void
     @State private var hover = false
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: Theme.fontSize(10), weight: .semibold))
-                Text(label).font(.system(size: Theme.fontSize(11), weight: .medium))
+                Image(systemName: icon).font(.system(size: Theme.fontSize(compact ? 12 : 10), weight: .semibold))
+                if !compact {
+                    Text(label).font(.system(size: Theme.fontSize(11), weight: .medium))
+                }
             }
             .foregroundStyle(hover ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             .padding(.horizontal, 9)
@@ -442,6 +463,8 @@ struct IconButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
+        .help(label)
         .onHover { hover = $0 }
     }
 }

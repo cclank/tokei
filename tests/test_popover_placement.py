@@ -78,6 +78,25 @@ class PopoverPlacementTests(unittest.TestCase):
         self.assertIn("layout.pageDidChange(next.rawValue, width: pageWidth(for: next))",
                       panel_source)
 
+    def test_narrow_header_and_footer_leave_room_for_the_device_picker(self):
+        # #110: the fixed-size brand plus picker and four buttons once displaced the entire grid.
+        src = ROOT / "Tokei/Sources/Tokei"
+        panel = (src / "PanelView.swift").read_text()
+        header = panel[panel.index("var header: some View"):panel.index("var deviceScopePicker: some View")]
+        footer = panel[panel.index("var footer: some View"):panel.index("private func copyUsageImage")]
+        self.assertIn("compactControls: Bool { pageWidth(for: mode) <= 420 }", panel)
+        self.assertIn("let scope = hasMultipleDevices && !customDates", header)
+        self.assertIn(".fixedSize(horizontal: !compact, vertical: true)", header)
+        self.assertIn("if !compact { updateStamp }", header)
+        self.assertIn(".frame(minHeight: compact ?", header)
+        self.assertEqual(footer.count("compact: compact"), 4)
+        design = (src / "Design.swift").read_text()
+        self.assertIn(".accessibilityLabel(Text(label))", design)
+        self.assertIn("SegmentedTabs(sel: $sel, compact: compactControls)", panel)
+        self.assertIn("row(keys.prefix(3))", design)
+        self.assertIn("row(keys.dropFirst(3))", design)
+        self.assertIn(".accessibilityLabel(", (src / "KeepAwake.swift").read_text())
+
     def test_open_panel_follows_the_status_item_when_its_width_changes(self):
         """面板开着时在设置里切到「仅图标」，菜单栏按钮变窄、图标挪了位置，箭头却还指着原处。
 

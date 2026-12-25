@@ -111,6 +111,7 @@ final class KeepAwake: ObservableObject {
 // footer 咖啡按钮:点击一键开关,展开选时长 / 模式 / 低电保护。
 struct KeepAwakeMenu: View {
     @ObservedObject var ka: KeepAwake
+    var compact = false
     var body: some View {
         Button {
             ka.toggle()
@@ -118,8 +119,11 @@ struct KeepAwakeMenu: View {
             HStack(spacing: 4) {
                 Image(systemName: ka.active ? "cup.and.saucer.fill" : "cup.and.saucer")
                     .font(.system(size: Theme.fontSize(10), weight: .semibold))
-                Text(ka.active ? ka.statusLabel : L("防休眠"))
-                    .font(.system(size: Theme.fontSize(11), weight: .medium))
+                if !compact || ka.active {
+                    Text(ka.active ? ka.statusLabel : L("防休眠"))
+                        .font(.system(size: Theme.fontSize(11), weight: .medium))
+                        .lineLimit(1)
+                }
             }
             .foregroundStyle(ka.active ? AnyShapeStyle(Theme.claude) : AnyShapeStyle(.secondary))
             .padding(.horizontal, 9).padding(.vertical, 4)
@@ -128,7 +132,8 @@ struct KeepAwakeMenu: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(L("左键开关 · 右键配置时长/模式"))
+        .accessibilityLabel(Text(ka.active ? L("关闭防休眠") : L("防休眠")))
+        .help(L("防休眠") + " · " + L("左键开关 · 右键配置时长/模式"))
         .contextMenu {
             Button { ka.start(minutes: nil) } label: { Label(L("无限期"), systemImage: "infinity") }
             Button { ka.start(minutes: 15) }  label: { Text(L("15 分钟")) }

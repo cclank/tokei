@@ -9,7 +9,7 @@ import json
 import tempfile
 import unittest
 from unittest import mock
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 from test_codex_limits import USAGE
@@ -68,7 +68,9 @@ class ClaudeSideUsageTests(unittest.TestCase):
         self.old_dir = USAGE.CLAUDE_DIR
         USAGE.CLAUDE_DIR = self.tmp.name
         self.cache = {"v": USAGE._SCAN_CACHE_VERSION}
-        self.now = datetime.now().astimezone().replace(microsecond=0)
+        # Most cases require all fixture offsets (-10 to +5 minutes) to stay on the same day.
+        self.bounds = USAGE.range_bounds()
+        self.now = self.bounds["today"].replace(hour=12)
 
     def tearDown(self):
         USAGE.CLAUDE_DIR = self.old_dir
@@ -82,7 +84,7 @@ class ClaudeSideUsageTests(unittest.TestCase):
         return path
 
     def scan(self, key="all"):
-        return USAGE.scan_claude(USAGE.range_bounds(), self.cache)["ranges"][key]
+        return USAGE.scan_claude(self.bounds, self.cache)["ranges"][key]
 
     def test_haiku_search_counted_from_cost_state(self):
         self.write("project/s1.jsonl", [
@@ -187,6 +189,22 @@ class ClaudeSideUsageTests(unittest.TestCase):
         usage = self.scan()
         self.assertEqual(set(usage["models"]), {OPUS})
         self.assertEqual(usage["in"], 100)
+
+    def test_incremental_cache_reads_straddling_midnight_keep_their_local_day(self):
+        before = self.bounds["today"] - timedelta(minutes=2)
+        after = before + timedelta(minutes=5)
+        self.write("project/midnight.jsonl", [
+            assistant("a", before, cr=3_500_000),
+            cost_state("midnight", {OPUS: {"cr": 3_500_000}}),
+        ])
+        self.assertEqual(self.scan("yesterday")["cr"], 3_500_000)
+        self.write("project/midnight.jsonl", [
+            assistant("b", after, cr=1_000_000),
+            cost_state("midnight", {OPUS: {"cr": 4_500_000}}),
+        ], append=True)
+        self.assertEqual(self.scan("today")["cr"], 1_000_000)
+        self.assertEqual(self.scan("yesterday")["cr"], 3_500_000)
+        self.assertEqual(self.scan("all")["cr"], 4_500_000)
 
     def test_resumed_session_counts_each_segment_once_on_its_own_day(self):
         earlier = self.now - timedelta(days=1)

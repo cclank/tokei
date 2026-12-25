@@ -19,6 +19,7 @@ struct QuotaCycle: Codable, Identifiable {
     var usage_scope: String?
     var projection_available: Bool?
     var cached_reading_at: Int?
+    var inferred_refill: Bool?
 
     var id: String { "\(tool)-\(window_id ?? "")-\(start)" }
     var isMonthly: Bool { window == "month" }

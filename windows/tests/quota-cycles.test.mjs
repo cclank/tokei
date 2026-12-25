@@ -48,6 +48,14 @@ test("Antigravity appears in the leading cycle section with per-pool statistics 
   assert.match(html, /Claude\/GPT 周/);
   assert.doesNotMatch(html, /Gemini 5h|Claude\/GPT 5h/);
   assert.match(html, /本机会话/);
+  const refill = { ...ag, inferred_refill: true, tokens: 12000, cost: 2.5 };
+  const before = { ...ag, current: false, start: ag.start - 3600, end: ag.start, tokens: 34000 };
+  const afterHtml = section([refill, before]);
+  assert.match(afterHtml, /额度提前回升，约从 \d\d-\d\d \d\d:\d\d/);
+  assert.match(afterHtml, /本机过去几个周期/);
+  assert.equal(detail.projectedTotal(decode([refill, before]).cycles[0]), 48000);
+  assert.equal(detail.decodeQuotaDetail(JSON.stringify(payload([{ ...ag, inferred_refill: "false" }]))), null);
+  assert.doesNotMatch(html, /额度提前回升/);
   assert.ok(html.indexOf("Antigravity ·") < html.indexOf("Codex 周额度"));
   for (const override of [{ projection_available: false }, { used_pct: 0 }]) {
     const point = decode([cycle({ ...ag, ...override })]).cycles[0];

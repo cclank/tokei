@@ -134,7 +134,13 @@ function CycleCard({ cycle }: { cycle: QuotaCycle }) {
           {breakdown.map((item) => `${data(item.name)} ${Fmt.human(item.tokens)}`).join("  ·  ")}
         </span>
       )}
-      {cycle.usage_scope === "local" && <span style={{ fontSize: fs(9), color: T.tertiary }}>{L("Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。")}</span>}
+      {cycle.usage_scope === "local" && (
+        <span style={{ fontSize: fs(9), color: T.tertiary }}>
+          {cycle.inferred_refill
+            ? L("额度提前回升，约从 %@ 起算本机用量。额度为账号级读数。", Fmt.reset(cycle.start))
+            : L("Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。")}
+        </span>
+      )}
     </VStack>
   );
 }
@@ -165,7 +171,7 @@ function CompletedCycles({
         {cycles[0]?.usage_scope === "local" ? L("本机过去几个周期") : compactTitle ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool))}
       </span>
       {uneven && (
-        <span style={{ fontSize: fs(9), color: T.tertiary }}>{L("不足 7 天的是重置时间被提前重锚，额度提前回满，长度不一样不能直接比。")}</span>
+        <span style={{ fontSize: fs(9), color: T.tertiary }}>{L("额度提前回满时，周期可能不足 7 天。建议比较时长相近的周期。")}</span>
       )}
       {visible.map((cycle) => (
         <HStack key={`${cycle.tool}-${cycle.window_id ?? ""}-${cycle.start}`} gap={8}>

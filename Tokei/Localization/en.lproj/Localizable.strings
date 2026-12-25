@@ -116,7 +116,7 @@
 "上次读到的额度，尚未刷新" = "Last known quota, not refreshed yet";
 "下载中 %@%%" = "Downloading %@%%";
 "不是有效 JSON 对象" = "Not a valid JSON object";
-"不足 7 天的是重置时间被提前重锚，额度提前回满，长度不一样不能直接比。" = "Cycles shorter than 7 days had their reset time re-anchored early, so quota reset early; lengths differ and cannot be compared directly.";
+"额度提前回满时，周期可能不足 7 天。建议比较时长相近的周期。" = "An early refill can shorten a cycle to less than 7 days. Compare cycles of similar length.";
 "不限量" = "Unlimited";
 "专一" = "Focused";
 "个人可用积分" = "Personal available credits";
@@ -610,6 +610,7 @@
 "额度用满时本机约" = "This device at limit ≈";
 "本机过去几个周期" = "Past cycles on this device";
 "Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。" = "Antigravity tokens and costs come from sessions on this device; quota is account-wide.";
+"额度提前回升，约从 %@ 起算本机用量。额度为账号级读数。" = "Quota rose early. Local usage starts around %@. Quota is account-wide.";
 "Antigravity 额度来自本机定时快照；不同额度窗口分别记录，缺失或过期读数会跳过。历史从开始采集后逐步积累。" = "Antigravity quota is sampled on this device. Each quota window is recorded separately; missing or expired readings are skipped. History builds up as sampling continues.";
 "首字延迟：从发出请求到收到第一个 token 的时间" = "Time to first token: from sending the request to receiving the first token";
 "平均输出速度" = "Avg output speed";

@@ -229,9 +229,25 @@ final class DataLoader {
     /// 缓存目录里两万多个文件，扫一遍要几百毫秒；一次刷新要用两遍，面板开着时 10 秒刷新一次。
     /// 而这份额度要等 Claude 桌面版自己去刷新才会变（几分钟一次），所以 60 秒内直接复用上次的结果。
     private static let claudeQuotaScanReuse: TimeInterval = 60
-    private static var lastClaudeQuotaScan: (at: Date, result: [String: Any]?)?
+    private static var lastClaudeQuotaScan: (at: Date, result: ClaudeQuotaSnapshot?)?
 
     static func scanClaudeQuota(now: Date = Date()) -> [String: Any]? {
+        // Cache the expensive Desktop directory scan only. The CLI may have
+        // finished in the meantime, or a 5h window may just have rolled over.
+        let desktopQuota = scanClaudeDesktopQuota(now: now).map {
+            claudeQuotaDictionary($0, now: Int(now.timeIntervalSince1970))
+        }
+        guard !hasFreshClaudeCoreQuota(desktopQuota),
+              let cliQuota = ClaudeCLIQuotaBridge.cachedQuota(now: now, enabled: { claudeCLIQuotaEnabled }) else {
+            return desktopQuota
+        }
+        guard let desktopQuota else { return cliQuota }
+        let desktopUpdated = intValue(desktopQuota["q_updated"]) ?? 0
+        let cliUpdated = intValue(cliQuota["q_updated"]) ?? 0
+        return cliUpdated >= desktopUpdated ? cliQuota : desktopQuota
+    }
+
+    private static func scanClaudeDesktopQuota(now: Date) -> ClaudeQuotaSnapshot? {
         claudeQuotaScanLock.lock()
         defer { claudeQuotaScanLock.unlock() }
         if let last = lastClaudeQuotaScan {
@@ -243,7 +259,7 @@ final class DataLoader {
         return result
     }
 
-    private static func scanClaudeQuotaNow(now: Date) -> [String: Any]? {
+    private static func scanClaudeQuotaNow(now: Date) -> ClaudeQuotaSnapshot? {
         let nowEpoch = Int(now.timeIntervalSince1970)
         let horizon = now.timeIntervalSince1970 + claudeQuotaFutureSkew
         let records = claudeCacheRecords().filter { $0.modified <= horizon }
@@ -289,7 +305,7 @@ final class DataLoader {
             }
         }
 
-        let desktopQuota = finishClaudeQuotaScan(
+        return finishClaudeQuotaScan(
             records: records,
             original: original,
             state: &state,
@@ -299,15 +315,6 @@ final class DataLoader {
             initialScan: initialScan,
             nowEpoch: nowEpoch
         )
-        guard claudeCLIQuotaEnabled,
-              !hasFreshClaudeCoreQuota(desktopQuota),
-              let cliQuota = ClaudeCLIQuotaBridge.fetchQuota(now: now) else {
-            return desktopQuota
-        }
-        guard let desktopQuota else { return cliQuota }
-        let desktopUpdated = intValue(desktopQuota["q_updated"]) ?? 0
-        let cliUpdated = intValue(cliQuota["q_updated"]) ?? 0
-        return cliUpdated >= desktopUpdated ? cliQuota : desktopQuota
     }
 
     private static func hasFreshClaudeCoreQuota(_ quota: [String: Any]?) -> Bool {
@@ -325,7 +332,7 @@ final class DataLoader {
         candidateInvalid: Bool,
         initialScan: Bool,
         nowEpoch: Int
-    ) -> [String: Any]? {
+    ) -> ClaudeQuotaSnapshot? {
         if initialScan { state.lastFullScan = nowEpoch }
         let retryInterval = state.snapshot == nil
             ? claudeQuotaRetryScanInterval
@@ -361,8 +368,7 @@ final class DataLoader {
             state.scanBoundary = []
         }
         if state != original { saveClaudeQuotaState(state) }
-        guard let snapshot = state.snapshot else { return nil }
-        return claudeQuotaDictionary(snapshot, now: nowEpoch)
+        return state.snapshot
     }
 
     private static func zstdDecompress(_ src: Data) -> Data? {

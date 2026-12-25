@@ -30,6 +30,7 @@ export interface QuotaCycle {
   usage_scope?: string | null;
   projection_available?: boolean | null;
   cached_reading_at?: number | null;
+  inferred_refill?: boolean;
 }
 
 export interface QuotaDetailPayload {
@@ -106,6 +107,7 @@ function decodeCycle(value: unknown): QuotaCycle | null {
     if (value[key] != null && typeof value[key] !== "string") return null;
   }
   if (value.projection_available != null && typeof value.projection_available !== "boolean") return null;
+  if (value.inferred_refill != null && typeof value.inferred_refill !== "boolean") return null;
   if (value.cached_reading_at != null && !Number.isSafeInteger(value.cached_reading_at)) return null;
   if (typeof value.approx !== "boolean" || typeof value.current !== "boolean" || !isRecord(value.devices)) return null;
   const devices: Record<string, number> = {};
@@ -129,6 +131,7 @@ function decodeCycle(value: unknown): QuotaCycle | null {
     usage_scope: typeof value.usage_scope === "string" ? value.usage_scope : null,
     projection_available: typeof value.projection_available === "boolean" ? value.projection_available : null,
     cached_reading_at: isNumber(value.cached_reading_at) ? value.cached_reading_at : null,
+    inferred_refill: value.inferred_refill === true,
   };
 }
 

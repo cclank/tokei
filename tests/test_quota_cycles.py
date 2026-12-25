@@ -784,6 +784,12 @@ class SyncSnapshotAnchorTests(unittest.TestCase):
         anchors = {"codex": [_anchor(5 * WEEK, 40.0)]}
         self.assertEqual(self._snapshot(anchors)["_quota_anchors"], anchors)
 
+    def test_antigravity_refill_evidence_and_account_scope_stay_local(self):
+        key = "antigravity-gemini-weekly"
+        row = _anchor(5 * WEEK, 38)
+        local = dict(row, _refill={"scope": "a" * 64, "cuts": [[4 * WEEK + 300, 38]]})
+        self.assertEqual(self._snapshot({key: [local]})["_quota_anchors"], {key: [row]})
+
     def test_key_is_omitted_when_there_is_nothing_to_share(self):
         self.assertNotIn("_quota_anchors", self._snapshot({}))
 

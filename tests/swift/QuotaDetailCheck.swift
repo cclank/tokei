@@ -50,6 +50,20 @@ struct QuotaDetailCheck {
         expect(antigravity.window == "week" && antigravity.projectedTotal == 400,
                "Antigravity uses the same weekly projection as the other tools")
         expect(antigravity.projectedCost == 50, "Antigravity price projection uses the same quota denominator")
+        var refilled = antigravity
+        refilled.start = 970
+        refilled.tokens = 30
+        refilled.cost = 2.5
+        refilled.inferred_refill = true
+        var prior = antigravity
+        prior.current = false
+        prior.end = refilled.start
+        prior.projection_available = false
+        let split = try JSONDecoder().decode([QuotaCycle].self, from: JSONEncoder().encode([refilled, prior]))
+        let splitGroup = QuotaCycleIndex(split).group(for: "antigravity", window: antigravity.window_id)
+        expect(splitGroup?.current?.inferred_refill == true && splitGroup?.current?.projectedTotal == 120 &&
+               splitGroup?.current?.projectedCost == 10 && splitGroup?.completed.first?.end == 970 &&
+               splitGroup?.completed.first?.inferred_refill == nil, "only post-refill usage drives the estimate")
         var cached = antigravity
         cached.cached_reading_at = 980
         let agRoundTrip = try JSONDecoder().decode(QuotaCycle.self, from: JSONEncoder().encode(cached))

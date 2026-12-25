@@ -90,7 +90,7 @@
 "上次读到 · %@" = "Dernière lecture · %@";
 "下载中 %@%%" = "Téléchargement en cours %@%%";
 "不是有效 JSON 对象" = "N'est pas un objet JSON valide";
-"不足 7 天的是重置时间被提前重锚，额度提前回满，长度不一样不能直接比。" = "Les cycles de moins de 7 jours ont vu leur heure de réinitialisation devancée ; les durées diffèrent et ne peuvent être comparées directement.";
+"额度提前回满时，周期可能不足 7 天。建议比较时长相近的周期。" = "Une recharge anticipée peut réduire le cycle à moins de 7 jours. Comparez des cycles de durée similaire.";
 "个人可用积分" = "Crédits personnels disponibles";
 "个人积分明细" = "Détails des crédits personnels";
 "主页" = "Accueil";
@@ -519,6 +519,7 @@
 "额度用满时本机约" = "Sur cet appareil à la limite ≈";
 "本机过去几个周期" = "Cycles passés sur cet appareil";
 "Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。" = "Les tokens et coûts Antigravity proviennent des sessions de cet appareil ; le quota concerne tout le compte.";
+"额度提前回升，约从 %@ 起算本机用量。额度为账号级读数。" = "Le quota a remonté plus tôt. Consommation locale estimée depuis le %@. Le quota couvre tout le compte.";
 "Antigravity 额度来自本机定时快照；不同额度窗口分别记录，缺失或过期读数会跳过。历史从开始采集后逐步积累。" = "Le quota Antigravity est relevé sur cet appareil. Chaque fenêtre est enregistrée séparément ; les relevés absents ou périmés sont ignorés. L’historique se constitue au fil des relevés.";
 "首字延迟：从发出请求到收到第一个 token 的时间" = "Délai du premier token : de l'envoi de la requête à la réception du premier token";
 "平均输出速度" = "Vitesse de sortie moy.";

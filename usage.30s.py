@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=55
+# TOKEI_COLLECTOR_REVISION=56
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -22477,6 +22477,12 @@ def write_sync_snapshot():
     # 周期边界推不出来,只有观测到的那台机器知道 —— 不发布,别的机器就永远补不齐历史。
     anchors = _load_quota_anchors()
     if anchors:
+        # Refill evidence is local to the account and its local session ledger.
+        for key, rows in anchors.items():
+            if key.startswith("antigravity-") and isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        row.pop("_refill", None)
         d["_quota_anchors"] = anchors
     return 0 if _write_configured_sync_snapshot(d) else 1
 
@@ -24717,14 +24723,88 @@ def _quota_antigravity_readings(payload, now, *, allow_cached=False):
     return readings
 
 
+def _observe_antigravity_week(state, stamp, used, *, minute_history=False):
+    """Detect a refill that leaves the scheduled weekly deadline unchanged."""
+    last = state.get("at", 0)
+    if stamp <= last:
+        return
+    # A single zero can be a transient provider response. Minute history may
+    # repeat one cached response for five minutes, so require corroboration.
+    pending = state.get("pending")
+    if pending:
+        elapsed = stamp - pending["at"]
+        if elapsed > 3 * _PROVIDER_QUOTA_TTL or used > 5:
+            state.pop("pending")
+        elif elapsed >= 60 and (not minute_history or used != pending["used"]
+                                or elapsed > _PROVIDER_QUOTA_TTL):
+            state.setdefault("cuts", []).append([pending["at"], state["peak"]])
+            state["peak"] = pending["used"]
+            state.pop("pending")
+    # Match the chart's 10-point recovery threshold, but only cut the week
+    # near full and never across a long gap in observations.
+    elif (last and stamp - last <= 3 * _PROVIDER_QUOTA_TTL
+          and used <= 2 and state["used"] - used >= 10):
+        state["pending"] = {"at": stamp, "used": used}
+    state.update(at=stamp, used=used, peak=max(used, state.get("peak", 0)))
+
+
+def _antigravity_week_history(points, key, start, stop):
+    # Use only the selected account and pool. Never stitch the legacy anonymous
+    # series to a named account, or infer boundaries from another device.
+    samples = {}
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        stamp, readings = point.get("timestamp"), point.get("antigravityRemaining")
+        if (type(stamp) not in (int, float) or not start <= stamp < stop
+                or not isinstance(readings, dict)):
+            continue
+        remaining = readings.get(key)
+        if type(remaining) in (int, float) and 0 <= remaining <= 100:
+            samples[int(stamp)] = 100 - remaining
+    return sorted(samples.items())
+
+
 def _record_antigravity_weekly_readings(anchors, payload, now):
     # The provider can serve the same successful sample to several refreshes.
     # Its acquisition time keeps the order of competing reset observations intact.
-    updated = ((payload or {}).get("antigravity") or {}).get("updated")
+    quota = (payload or {}).get("antigravity") or {}
+    updated = quota.get("updated")
     observed = updated if type(updated) is int and 0 < updated <= now else now
+    # Match the native history keys. A labelled account must have a valid
+    # pseudonymous identifier. Never write its label to the cycle ledger.
+    scope = quota.get("account_id") if quota.get("account") is not None else ""
+    scoped = bool(quota.get("account") and isinstance(scope, str) and re.fullmatch("[0-9a-f]{64}", scope))
+    valid_sample = (updated is None or (type(updated) is int and updated == observed
+                                        and now - observed <= _PROVIDER_QUOTA_TTL + _QUOTA_ANCHOR_JITTER))
     dirty = False
+    points = None
     for key, (used, reset) in _quota_antigravity_readings(payload, now).items():
         dirty |= _record_quota_anchor(anchors, key, reset, used, observed, window="week")
+        if not valid_sample or (quota.get("account") is not None and not scoped):
+            continue
+        row = next(r for r in anchors[key] if r.get("window") == "week"
+                   and abs(r["reset"] - reset) <= _QUOTA_ANCHOR_JITTER)
+        if observed < row["last_seen"]:
+            continue
+        state = row.get("_refill")
+        if not state or state.get("scope") != scope:
+            # Only migrated, already-active weeks need a replay. New anchors
+            # track changes even if the history tab is never opened.
+            state = {"scope": scope}
+            if "_refill" not in row and row.get("first_seen", observed) < observed:
+                if points is None:
+                    points = _load_quota_history_points()
+                history_key = scope + ":" + key if scope else key
+                start = max(row["first_seen"], _quota_cycle_start(row["reset"]))
+                for ts, value in _antigravity_week_history(points, history_key, start, observed):
+                    _observe_antigravity_week(state, ts, value, minute_history=True)
+            row["_refill"] = state
+        if observed > state.get("at", 0):
+            _observe_antigravity_week(state, observed, used, minute_history=updated is None)
+            if not state.get("cuts"):
+                state["peak"] = max(state["peak"], row["max_used"])
+            dirty = True
     return dirty
 
 
@@ -24888,6 +24968,27 @@ def _quota_has_multiple_antigravity_accounts(payload):
     return bool(quota.get("mixed_since")) or len(quota.get("accounts") or []) > 1
 
 
+def _antigravity_week_segments(anchors, key, now, active_reset):
+    """Split only after resolving genuine re-anchors, keeping the official end."""
+    weeks = _quota_anchor_cycles(anchors, key, _QUOTA_CYCLE_HISTORY, now, active_reset=active_reset)
+    rows = {row["reset"]: row for row in anchors.get(key, ())}
+    for start, end, peak, current, window in weeks:
+        reset = start + _QUOTA_WEEK_HOURS * 3600
+        row = rows.get(reset)
+        if row is None and current:  # An expired deadline corrected within jitter.
+            row = next((r for t, r in rows.items() if abs(t - reset) <= _QUOTA_ANCHOR_JITTER), None)
+        state = (row or {}).get("_refill", {})
+        previous = []
+        for at, before in state.get("cuts", ()):
+            if start < at < end and at <= now:
+                previous.append((start, at, before, False, window, True, False))
+                start = at
+        if previous:
+            peak = state["peak"]
+        yield start, end, peak, current, window, bool(previous), bool(state.get("pending"))
+        yield from reversed(previous)
+
+
 def _quota_antigravity_cycles(payload, cache, anchors, now):
     # Session events have no account binding. Keep completed pre-switch cycles
     # visible, and never use a mixed window to predict an individual allowance.
@@ -24957,8 +25058,8 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
             if not latest or any(abs(row["reset"] - reading[1]) > _QUOTA_ANCHOR_JITTER
                                  for row in observed if row.get("last_seen", 0) == latest):
                 reading = None
-        for start, end, peak, current, window in _quota_anchor_cycles(
-                anchors, key, _QUOTA_CYCLE_HISTORY, now, active_reset=reading[1] if reading else None):
+        for start, end, peak, current, window, inferred, pending in _antigravity_week_segments(
+                anchors, key, now, reading[1] if reading else None):
             if cutoff and (current or end > cutoff):
                 continue
             through = min(end, now + 1)
@@ -24974,9 +25075,12 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
                 "tool": "antigravity", "window": window, "window_id": key, "window_title": title,
                 "start": start, "end": end, "used_pct": used, "tokens": totals[hi] - totals[lo],
                 "cost": round(max(0.0, costs[hi] - costs[lo]), 4),
-                "devices": {_QUOTA_SELF_DEVICE: totals[hi] - totals[lo]}, "approx": not complete,
-                "current": current, "usage_scope": "local", "projection_available": matched and cached_at is None,
+                "devices": {_QUOTA_SELF_DEVICE: totals[hi] - totals[lo]}, "approx": inferred or not complete,
+                "current": current, "usage_scope": "local",
+                "projection_available": matched and cached_at is None and not pending,
             }
+            if inferred and current:
+                cycle["inferred_refill"] = True
             if matched and cached_at is not None:
                 cycle["cached_reading_at"] = cached_at
             cycles.append(cycle)

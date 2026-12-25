@@ -473,9 +473,12 @@ struct QuotaHistoryView: View {
                     .minimumScaleFactor(0.7)
             }
             if cycle.usage_scope == "local" {
-                Text(L("Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。"))
+                Text(cycle.inferred_refill == true
+                     ? L("额度提前回升，约从 %@ 起算本机用量。额度为账号级读数。", Fmt.reset(cycle.start))
+                     : L("Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。"))
                     .font(.system(size: Theme.fontSize(9)))
                     .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -525,7 +528,7 @@ struct QuotaHistoryView: View {
                 .font(.system(size: Theme.fontSize(11), weight: .semibold))
                 .foregroundStyle(Theme.tSecondary)
             if group.hasShortWeek {
-                Text(L("不足 7 天的是重置时间被提前重锚，额度提前回满，长度不一样不能直接比。"))
+                Text(L("额度提前回满时，周期可能不足 7 天。建议比较时长相近的周期。"))
                     .font(.system(size: Theme.fontSize(9)))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)

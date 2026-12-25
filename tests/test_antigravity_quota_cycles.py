@@ -15,6 +15,7 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.now = 1_800_000_000
         for name, file in [("_QUOTA_ANCHOR_FILE", "cycles.json"),
+                           ("_QUOTA_HISTORY_FILE", "history.json"),
                            ("_ANTIGRAVITY_QUOTA_USAGE_FILE", "events.json")]:
             patcher = mock.patch.object(USAGE, name, str(Path(self.tmp.name) / file))
             patcher.start(); self.addCleanup(patcher.stop)
@@ -235,6 +236,119 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.cycles(payload, self.cache([]))
         anchor, = USAGE._load_quota_anchors()[key]
         self.assertEqual((anchor["first_seen"], anchor["last_seen"]), (quota["updated"], quota["updated"]))
+
+    def test_same_deadline_refill_replays_history_and_preserves_exact_event_boundaries(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="test", account_id="a" * 64, updated=self.now)
+        window = quota["windows"][0]
+        key, reset = window["id"], window["reset"]
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, key, reset, 38.31, self.now - 3300)
+        USAGE._save_quota_anchors(anchors)
+        at = self.now - 1200
+        series = [(at - 60, 61.69), (at, 99.87), (at + 60, 99.87), (at + 300, 99.32)]
+        points = [{"timestamp": ts, "antigravityRemaining": {quota["account_id"] + ":" + key: value}}
+                  for ts, value in reversed(series)]
+        history = Path(USAGE._QUOTA_HISTORY_FILE)
+        history.write_text(json.dumps({"version": 1, "points": points}))
+        cache = self.cache([self.event("before", amount=300, offset=-1201),
+                            self.event("exact", amount=200, offset=-1200),
+                            self.event("recent", amount=100),
+                            self.event("other", model="claude-opus-5-5", offset=-2200)])
+        cycles = self.all_cycles(payload, cache)
+        current, earlier = [c for c in cycles if c["window_id"] == key]
+        self.assertEqual((current["start"], current["end"], current["tokens"]), (at, reset, 350))
+        self.assertEqual((earlier["end"], earlier["tokens"], earlier["current"]), (at, 325, False))
+        self.assertAlmostEqual(earlier["used_pct"], 38.31)
+        self.assertEqual(current["used_pct"], 10)
+        self.assertTrue(current["inferred_refill"] and current["projection_available"])
+        self.assertTrue(current["approx"] and earlier["approx"])
+        self.assertFalse(earlier["projection_available"])
+        self.assertEqual([c["tokens"] for c in cycles if c["window_id"] != key], [125])
+        history.unlink()
+        with mock.patch.object(USAGE, "_load_quota_history_points", side_effect=AssertionError("replayed twice")):
+            self.assertEqual(self.all_cycles(payload, {}), cycles)
+        # Future peaks belong to the shorter, post-refill segment alone.
+        self.now += 600
+        quota["updated"] = self.now
+        window["used_pct"] = 25
+        self.all_cycles(payload, {})
+        self.now = reset + 100
+        quota["updated"] = self.now
+        window.update(reset=reset + 7 * 86400, used_pct=0)
+        new, past, old = [c for c in self.all_cycles(payload, {}) if c["window_id"] == key]
+        self.assertEqual((new["start"], past["end"], past["used_pct"]), (reset, reset, 25))
+        self.assertAlmostEqual(old["used_pct"], 38.31)
+        self.assertEqual(old["tokens"] + past["tokens"] + new["tokens"], 675)
+
+    def test_live_refill_needs_independent_readings_and_tracks_multiple_cuts(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="A", account_id="a" * 64)
+        window = quota["windows"][0]
+        key = window["id"]
+        def record(offset, value):
+            window["used_pct"] = value
+            quota["updated"] = self.now + offset
+            USAGE._record_local_quota_readings(payload, self.now + offset)
+        record(-3000, 39)
+        record(-2700, 0.1)
+        # Reusing one cached observation cannot confirm a refill.
+        USAGE._record_local_quota_readings(payload, self.now - 2400)
+        pending = self.cycles(payload, {})[key]
+        self.assertFalse(pending["projection_available"])
+        self.assertNotIn("inferred_refill", pending)
+        record(-2400, 0.3)
+        record(-1800, 25)
+        record(-1200, 0.2)
+        record(-900, 0.2)
+        record(-1000, 90)  # A delayed result cannot raise the new segment's peak.
+        record(0, 4)
+        rows = [c for c in self.all_cycles(payload, {}) if c["window_id"] == key]
+        self.assertEqual([c["start"] - self.now for c in rows], [-1200, -2700, -3600])
+        self.assertEqual([c["used_pct"] for c in rows], [4, 25, 39])
+        self.assertEqual([c["current"] for c in rows], [True, False, False])
+
+    def test_spikes_drift_gaps_and_account_switches_do_not_split_the_week(self):
+        for name, values in [
+                ("temporary", [(-900, 38, "a"), (-600, 0, "a"), (-300, 39, "a")]),
+                ("drift", [(-900, 3, "a"), (-600, 1, "a"), (-300, 1.2, "a")]),
+                ("partial", [(-900, 38, "a"), (-600, 15, "a"), (-300, 16, "a")]),
+                ("offline", [(-3000, 38, "a"), (-600, 0, "a"), (-300, 1, "a")]),
+                ("switch", [(-900, 38, "a"), (-600, 0, "b"), (-300, 1, "b")])]:
+            with self.subTest(name=name):
+                USAGE._save_quota_anchors({})
+                payload = self.payload()
+                quota = payload["antigravity"]
+                window = quota["windows"][0]
+                for offset, value, account in values:
+                    quota.update(updated=self.now + offset, account=account, account_id=account * 64)
+                    window["used_pct"] = value
+                    USAGE._record_local_quota_readings(payload, self.now + offset)
+                only, = [c for c in self.all_cycles(payload, {}) if c["window_id"] == window["id"]]
+                self.assertEqual(only["start"], self.now - 3600)
+                self.assertTrue(only["projection_available"])
+                self.assertNotIn("inferred_refill", only)
+
+    def test_migration_never_joins_other_accounts_or_transient_cached_minute_samples(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="A", account_id="a" * 64, updated=self.now)
+        window = quota["windows"][0]
+        key, reset = window["id"], window["reset"]
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, key, reset, 38, self.now - 3000)
+        USAGE._save_quota_anchors(anchors)
+        samples = []
+        for prefix in ("", "b" * 64 + ":", "a" * 64 + ":"):
+            for offset, value in [(-1800, 62), (-1500, 100), (-1440, 100), (-1260, 100),
+                                  (-1200, 60 if prefix.startswith("a") else 99), (60, 100), (360, 99)]:
+                samples.append({"timestamp": self.now + offset, "antigravityRemaining": {prefix + key: value}})
+        Path(USAGE._QUOTA_HISTORY_FILE).write_text(json.dumps({"version": 1, "points": samples}))
+        only, = [c for c in self.all_cycles(payload, {}) if c["window_id"] == key]
+        self.assertEqual(only["start"], self.now - 3600)
+        self.assertNotIn("inferred_refill", only)
 
     def test_warm_retention_skips_rows_and_repairs_replaced_or_deleted_history(self):
         cache = self.cache([self.event("one")])

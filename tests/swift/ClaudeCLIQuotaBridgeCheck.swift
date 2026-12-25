@@ -14,6 +14,8 @@ struct ClaudeCLIQuotaBridgeCheck {
 
         try testSuccessAndCache(root: root)
         try testResetForcesRefresh(root: root)
+        try testBackgroundRefresh(root: root)
+        try testPrivacyAndExpiredResponse(root: root)
         try testExhaustedQuotaSleepsUntilReset(root: root)
         try testFailureKeepsSnapshotAndBacksOff(root: root)
         try testRateLimitHonorsRetryAfter(root: root)
@@ -100,6 +102,64 @@ struct ClaudeCLIQuotaBridgeCheck {
         )
         try expect(number(refreshed?["q5"]) == 2, "a reached reset must bypass the TTL")
         try expect(requests == 2, "reset should trigger one immediate refresh")
+    }
+
+    private static func testBackgroundRefresh(root: URL) throws {
+        let cache = root.appendingPathComponent("slow.json")
+        let now = 1_800_110_000
+        var old = payload(now: now, q5: 5, q7: 52, qf: nil)
+        old["five_hour"] = payload(now: now, q5: 5, q7: 52, qf: nil, resetOffset: 20)["five_hour"]
+        _ = ClaudeCLIQuotaBridge.fetchQuota(nowEpoch: now, cacheURL: cache,
+            credentialLoader: { validCredential(now: now) }, requester: { _ in .success(old) })
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let extra = DispatchSemaphore(value: 0)
+        let first = ClaudeCLIQuotaBridge.cachedQuota(nowEpoch: now + 21, cacheURL: cache,
+            enabled: { true }, credentialLoader: { validCredential(now: now) }, requester: { _ in
+                started.signal()
+                guard release.wait(timeout: .now() + 5) == .success else { return .failure }
+                return .success(payload(now: now + 21, q5: 8, q7: 53, qf: nil))
+            })
+        try expect(started.wait(timeout: .now() + 2) == .success, "refresh never started")
+        try expect(first?["q5_stale"] as? Bool == true, "expired 5h must be marked stale")
+        try expect(first?["q7_stale"] as? Bool == false, "weekly quota must remain usable")
+        func poll() -> [String: Any]? {
+            ClaudeCLIQuotaBridge.cachedQuota(nowEpoch: now + 22, cacheURL: cache,
+                enabled: { true }, credentialLoader: { extra.signal(); return nil }, requester: { _ in .failure })
+        }
+        for _ in 0..<10 {
+            try expect(number(poll()?["q7"]) == 52, "reads should not wait for a slow response")
+        }
+        release.signal()
+        let deadline = Date().addingTimeInterval(3)
+        while number(poll()?["q5"]) != 8, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        try expect(number(poll()?["q7"]) == 53, "the new snapshot should be visible on the next poll")
+        try expect(extra.wait(timeout: .now()) == .timedOut, "coalesce concurrent refreshes")
+    }
+
+    private static func testPrivacyAndExpiredResponse(root: URL) throws {
+        let cache = root.appendingPathComponent("privacy.json")
+        let now = 1_800_120_000
+        var allowed = true
+        var calls = 0
+        func read(_ offset: Int, revoke: Bool) -> [String: Any]? {
+            ClaudeCLIQuotaBridge.fetchQuota(nowEpoch: now + offset, cacheURL: cache,
+                credentialLoader: { validCredential(now: now) }, requester: { _ in
+                    calls += 1
+                    if revoke { allowed = false }
+                    return .success(payload(now: now, q5: 5, q7: 50, qf: nil, resetOffset: 20))
+                }, enabled: { allowed })
+        }
+        try expect(read(0, revoke: true) == nil && !FileManager.default.fileExists(atPath: cache.path),
+                   "revocation during a request must discard the response")
+        allowed = true
+        _ = read(21, revoke: false)
+        try expect(read(30, revoke: false)?["q5_stale"] as? Bool == true && calls == 2,
+                   "a stale server response must not cause a request on every poll")
+        let disabled = ClaudeCLIQuotaBridge.cachedQuota(nowEpoch: now + 500, cacheURL: cache,
+            enabled: { false }, credentialLoader: { fatalError("disabled credential access") },
+            requester: { _ in fatalError("disabled request") })
+        try expect(disabled == nil, "disabled quota must not return cached data")
     }
 
     private static func testExhaustedQuotaSleepsUntilReset(root: URL) throws {
@@ -279,6 +339,13 @@ struct ClaudeCLIQuotaBridgeCheck {
     }
 
     private static func testRequestHeaders() throws {
+        let config = ClaudeCLIQuotaBridge.quotaSessionConfiguration()
+        try expect(config.timeoutIntervalForRequest >= 12 &&
+                   config.timeoutIntervalForResource >= config.timeoutIntervalForRequest &&
+                   config.timeoutIntervalForResource <= 20, "bound slow network requests")
+        try expect(config.httpCookieStorage == nil && !config.httpShouldSetCookies &&
+                   config.urlCache == nil && config.urlCredentialStorage == nil,
+                   "quota requests must not reuse cookies, credentials, or response storage")
         let request = ClaudeCLIQuotaBridge.makeRequest(
             accessToken: "header-test-token",
             claudeVersion: "2.1.258 (Claude Code)"

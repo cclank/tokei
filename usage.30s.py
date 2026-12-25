@@ -5654,6 +5654,30 @@ def _codex_split_sources(file_cache):
     return main_sources, reserve_sources, main_sessions, reserve_sessions
 
 
+def _codex_recover_pending_day(removed, day, active, main_sources, reserve_sources):
+    """Keep already observed totals when a rollout vanishes during the ledger write delay."""
+    # Never resurrect an archived copy or add deleted pages to a live session.
+    missing = {p: row for p, row in removed.items() if row["session_id"] not in active}
+    if not missing:
+        return
+    main, reserve, _, _ = _codex_split_sources(missing)
+    stored = _load_ledger()["tools"]
+    for tool, pending, target in (
+            ("codex", main, main_sources), ("codex_reserve", reserve, reserve_sources)):
+        kept = stored.get(tool, {}).get(day, {})
+        sources = kept.get("_sources", {})
+        if kept and ("_sources" not in kept or "legacy" in sources):
+            continue  # No evidence the aggregate excludes these sessions.
+        for sid, days in pending.items():
+            previous = sources.get(hashlib.sha256(sid.encode()).hexdigest(), {})
+            if (_ledger_record_version(previous) > _CODEX_ACCOUNTING_VERSION
+                    or _ledger_token_sum(previous, tool) >= _ledger_token_sum(days[day], tool)):
+                continue
+            target[sid] = days
+            # This is the last copy. Persist it even if the ten minutes have not elapsed.
+            _ledger_mark_dirty()
+
+
 def _codex_migrate_mixed_ledger(main_sources, reserve_sources):
     """Replace pre-split Codex source snapshots using the reconstructed v7 split."""
     if not reserve_sources:
@@ -7126,8 +7150,17 @@ def scan_codex(bounds, cache, local_only=False):
                 _save_scan_cache(cache)
                 next_checkpoint = _time.monotonic() + _CODEX_SCAN_CHECKPOINT_INTERVAL
 
+    pending_day = cache.get("_codex_pending_day")
+    removed = {}
     for p in stale:
-        fc.pop(p, None)
+        old = fc.pop(p, None)
+        if (isinstance(pending_day, str) and isinstance(old, dict) and old.get("canonical")
+                and old.get("session_id") and old.get("accounting_version") == _CODEX_ACCOUNTING_VERSION
+                and old.get("parser_version") == _CODEX_PARSER_VERSION):
+            # Only the last completed, deduplicated day. Do not revive quota or session state.
+            day = (old.get("days") or {}).get(pending_day)
+            if day and not (old.get("forked_from_id") and "codex-auto-review" in (day.get("models") or {})):
+                removed[p] = {"session_id": old["session_id"], "days": {pending_day: day}}
         _codex_remove_event_cache(p)
         cache["_dirty"] = True
 
@@ -7243,12 +7276,20 @@ def scan_codex(bounds, cache, local_only=False):
 
     main_sources, reserve_sources, main_sessions, reserve_sessions = _codex_split_sources(canonical_fc)
     _codex_migrate_mixed_ledger(main_sources, reserve_sources)
+    if removed:
+        _codex_recover_pending_day(removed, pending_day, session_groups, main_sources, reserve_sources)
 
     # Preserve scanner day order for floating-point sums. All counters are already in the sources.
     merged_days = ledger_reconcile("codex", dict.fromkeys(main_sessions, {}), main_sources,
                                    normalized_totals=True)
     merged_reserve_days = ledger_reconcile(
         "codex_reserve", dict.fromkeys(reserve_sessions, {}), reserve_sources, normalized_totals=True)
+
+    # Only today's changes can be deferred. The counters already live in the scan cache.
+    if _LEDGER_CACHE["dirty"] and not _LEDGER_CACHE.get("urgent"):
+        cache["_codex_pending_day"] = today_d.isoformat()
+    else:
+        cache.pop("_codex_pending_day", None)
 
     def _assemble_codex_ranges(target, days, sessions):
         for dk, day in days.items():

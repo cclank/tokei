@@ -124,6 +124,93 @@ class CodexLunaReserveTests(unittest.TestCase):
                 USAGE, "_SCAN_CACHE_FILE", str(Path(root) / "scan-cache.json")):
             return list(USAGE._iter_codex_cached_events(str(path.resolve())))
 
+    def test_disappearing_session_retains_unflushed_usage_without_writing_every_scan(self):
+        # Each refresh starts a fresh collector. A live append need not rewrite the
+        # full ledger, but it must survive if the next refresh finds no log.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")), \
+                mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan-cache.json")):
+            ts = _ts(datetime.now().astimezone().replace(microsecond=0))
+            path = Path(tmp) / "sessions" / "rollout-test.jsonl"
+            rows = [_session_meta_line(ts, "test"), _turn_context_line(ts, "gpt-5.4"),
+                    _token_count_line(ts, _usage(100, 80, 15, 5), _usage(100, 80, 15, 5))]
+            _write_rollout(path, rows)
+            ledger = Path(USAGE._LEDGER_FILE)
+
+            def refresh(expected):
+                USAGE._LEDGER_CACHE.update(data=None, dirty=False, urgent=False)
+                result, cache = self._scan(tmp, USAGE._load_scan_cache())
+                USAGE._save_scan_cache(cache)
+                USAGE.ledger_flush()
+                usage = result["ranges"]["all"]
+                self.assertEqual((usage["in"], usage["cached"], usage["out"], usage["reason"]), expected)
+                self.assertEqual(USAGE.build_wrapped("all", refresh=False, _cache=cache)["total_tokens"],
+                                 expected[0] + expected[2])
+                return usage
+
+            refresh((100, 80, 15, 5))
+            saved = ledger.read_bytes()
+            latest = (300, 180, 65, 25)
+            rows.append(_token_count_line(ts, _usage(200, 100, 50, 20), _usage(*latest)))
+            _write_rollout(path, rows)
+            observed = refresh(latest)
+            self.assertEqual(ledger.read_bytes(), saved)
+            archive = Path(tmp) / "archive" / path.name
+            archive.parent.mkdir(exist_ok=True)
+            path.rename(archive)
+            refresh(latest)
+            self.assertEqual(ledger.read_bytes(), saved)
+            archive.unlink()
+            retained = refresh(latest)
+            self.assertEqual(retained["sessions"], set())
+            self.assertEqual(retained["models"], observed["models"])
+            self.assertEqual(retained["cost"], observed["cost"])
+            self.assertNotEqual(ledger.read_bytes(), saved)
+            refresh(latest)
+            _write_rollout(path, rows)
+            refresh(latest)
+
+    def test_pending_main_and_reserve_are_not_merged_or_counted_twice(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
+            ts = _ts(datetime.now().astimezone().replace(microsecond=0))
+            path = Path(tmp) / "sessions" / "rollout-mixed.jsonl"
+            rows = [_session_meta_line(ts, "two-pools"), _turn_context_line(ts, "gpt-5.4"),
+                    _token_count_line(ts, _usage(100, 50, 10), _usage(100, 50, 10), _main_rl()),
+                    _token_count_line(ts, _usage(200, 40, 20), _usage(300, 90, 30), _reserve_rl())]
+            _, cache = self._scan(tmp)
+            USAGE.ledger_flush()
+            _write_rollout(path, rows)
+            for action in ("scan", "delete", "reload", "restore"):
+                if action == "delete":
+                    path.unlink()
+                if action == "restore":
+                    _write_rollout(path, rows)
+                USAGE._LEDGER_CACHE.update(data=None, dirty=False, urgent=False)
+                result, cache = self._scan(tmp, cache)
+                USAGE.ledger_flush()
+                main = result["ranges"]["all"]
+                reserve = result["reserve_ranges"]["all"]
+                self.assertEqual((main["in"], main["out"]), (100, 10))
+                self.assertEqual((reserve["in"], reserve["out"]), (200, 20))
+                self.assertEqual(USAGE.build_wrapped("all", refresh=False, _cache=cache)["total_tokens"], 330)
+
+    def test_pending_snapshot_does_not_override_an_archive_or_a_larger_saved_source(self):
+        dk = datetime.now().date().isoformat()
+        source = hashlib.sha256(b"same").hexdigest()
+        deleted = {"gone": {"session_id": "same", "days": {dk: {"in": 100, "out": 5}}}}
+        for active, kept in (({"same"}, {}), (set(), {"in": 1000}),
+                             (set(), {"_sources": {source: {"in": 200}}}),
+                             (set(), {"_sources": {"legacy": {"in": 500}}})):
+            with self.subTest(active=active, kept=kept):
+                main, reserve = {}, {}
+                ledger = {"tools": {"codex": {dk: kept}}}
+                with mock.patch.object(USAGE, "_load_ledger", return_value=ledger), \
+                        mock.patch.object(USAGE, "_ledger_mark_dirty") as dirty:
+                    USAGE._codex_recover_pending_day(deleted, dk, active, main, reserve)
+                    self.assertEqual((main, reserve), ({}, {}))
+                    dirty.assert_not_called()
+
     def test_reserve_split_from_main_usage(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._make_files(tmp)

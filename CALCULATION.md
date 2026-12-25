@@ -71,6 +71,10 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 压缩上下文调用也计入；压缩后的上下文大小不当作一次调用用量。主卡片、Dashboard、
 回顾及额度历史的 token 总量都不重复加缓存或推理字段。
 
+当日用量变化时，Tokei 通常间隔 10 分钟写一次完整账本。如果 Codex 会话在两次写入之间
+被清理，采集器会用上次已扫描、已去重的会话统计补记遗漏，主额度和 Reserve 分开保留。
+同一会话移到归档后仍以现存记录为准。未扫描过的调用无法从已删除的日志中恢复。
+
 Codex 的子代理和分叉 rollout 可能重放父任务历史。Tokei 使用 `session_meta.id`
 识别当前会话,再从 `forked_from_id` 或
 `source.subagent.thread_spawn.parent_thread_id` 找到父会话,并用

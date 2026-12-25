@@ -4265,6 +4265,62 @@ def _codex_auth_context(auth):
     }
 
 
+def _codex_verified_get(url, auth, maximum):
+    """Only use Codex's official endpoints. Keep credentials off redirects and process arguments."""
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    if url not in (_CODEX_USAGE_URL, _CODEX_RESET_CARDS_URL):
+        raise ValueError("unexpected Codex quota endpoint")
+    token, account = auth["access_token"], auth.get("account_id")
+    if (not re.fullmatch(r"[\x21-\x7e]{1,32768}", token)
+            or account and not re.fullmatch(r"[\x21-\x7e]{1,512}", account)):
+        raise ValueError("invalid Codex quota header")
+    headers = {"Accept": "application/json", "User-Agent": "Tokei", "Authorization": "Bearer " + token}
+    if account:
+        headers["ChatGPT-Account-Id"] = account
+    req = urllib.request.Request(url)
+    for name, value in headers.items():
+        req.add_unredirected_header(name, value)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as response:
+            if response.geturl() != url:
+                raise ValueError("unexpected Codex quota redirect")
+            raw = response.read(maximum + 1)
+    except urllib.error.URLError as error:
+        # #189: only OpenSSL X509_V_ERR_CA_CERT_MISSING_KEY_USAGE on macOS.
+        # Do not change Python's validation flags or retry any other TLS failure.
+        if (sys.platform != "darwin" or not isinstance(error.reason, ssl.SSLCertVerificationError)
+                or getattr(error.reason, "verify_code", None) != 92):
+            raise
+        # Match urllib's HTTPS proxy selection, including macOS system settings.
+        # curlrc, unrelated credentials and curl-specific trust overrides stay out.
+        env = {k: os.environ[k] for k in ("SSL_CERT_FILE", "SSL_CERT_DIR") if k in os.environ}
+        proxy = urllib.request.getproxies().get("https")
+        if proxy and not urllib.request.proxy_bypass("chatgpt.com"):
+            env["https_proxy"] = proxy
+        # The first option disables curlrc. No -L, no retries, no request headers in argv.
+        cap = str(maximum)
+        result = subprocess.run(
+            ["/usr/bin/curl", "-q", "--silent", "--proto", "=https", "--no-location",
+             "--max-time", "3", "--max-filesize", cap, "--limit-rate", cap,
+             "--header", "@-", "--write-out", r"\n%{http_code}", "--url", url],
+            input="".join(f"{k}: {v}\n" for k, v in headers.items()).encode("ascii"),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=4,
+        )
+        raw, sep, status = result.stdout.rpartition(b"\n")
+        if result.returncode or not sep or not re.fullmatch(rb"[1-5]\d\d", status):
+            raise ValueError("Codex system TLS request failed")
+        if status != b"200":
+            error = urllib.error.HTTPError(url, int(status), "Codex quota request failed", {}, None)
+            error.close()
+            raise error
+    if len(raw) > maximum:
+        raise ValueError("Codex quota response is too large")
+    return raw
+
+
 def fetch_codex_live_limits():
     if os.environ.get("TOKEI_CODEX_LIVE_QUOTA") == "0":
         return None
@@ -4310,22 +4366,7 @@ def fetch_codex_live_limits():
             _CODEX_QUOTA_FALLBACK_TTL, allow_active_window=True,
             account_key=account_key)
     try:
-        import urllib.request
-        from urllib.parse import urlparse
-        req = urllib.request.Request(_CODEX_USAGE_URL)
-        req.add_header("Accept", "application/json")
-        req.add_header("User-Agent", "Tokei")
-        req.add_unredirected_header("Authorization", f"Bearer {access_token}")
-        account_id = auth_context.get("account_id")
-        if account_id:
-            req.add_unredirected_header("ChatGPT-Account-Id", account_id)
-        with urllib.request.urlopen(req, timeout=3) as res:
-            final_url = urlparse(res.geturl())
-            if final_url.scheme != "https" or final_url.hostname != "chatgpt.com":
-                raise ValueError("unexpected Codex usage redirect")
-            raw = res.read(_CODEX_USAGE_MAX_RESPONSE_BYTES + 1)
-        if len(raw) > _CODEX_USAGE_MAX_RESPONSE_BYTES:
-            raise ValueError("Codex usage response is too large")
+        raw = _codex_verified_get(_CODEX_USAGE_URL, auth_context, _CODEX_USAGE_MAX_RESPONSE_BYTES)
         data = json.loads(raw)
         limits = _codex_live_to_limits(data)
         if not limits:
@@ -4464,22 +4505,7 @@ def fetch_codex_reset_cards(now_epoch=None):
         return cached
 
     try:
-        import urllib.request
-        from urllib.parse import urlparse
-        request = urllib.request.Request(_CODEX_RESET_CARDS_URL)
-        request.add_header("Accept", "application/json")
-        request.add_header("User-Agent", "Tokei")
-        request.add_unredirected_header("Authorization", f"Bearer {access_token}")
-        account_id = auth_context.get("account_id")
-        if account_id:
-            request.add_unredirected_header("ChatGPT-Account-Id", str(account_id))
-        with urllib.request.urlopen(request, timeout=3) as response:
-            final_url = urlparse(response.geturl())
-            if final_url.scheme != "https" or final_url.hostname != "chatgpt.com":
-                raise ValueError("unexpected Codex reset-card redirect")
-            raw = response.read(_CODEX_RESET_CARDS_MAX_RESPONSE_BYTES + 1)
-        if len(raw) > _CODEX_RESET_CARDS_MAX_RESPONSE_BYTES:
-            raise ValueError("Codex reset-card response is too large")
+        raw = _codex_verified_get(_CODEX_RESET_CARDS_URL, auth_context, _CODEX_RESET_CARDS_MAX_RESPONSE_BYTES)
         cards = _normalize_codex_reset_cards(json.loads(raw), now_epoch)
         if cards is None:
             raise ValueError("invalid Codex reset-card response")

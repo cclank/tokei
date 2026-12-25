@@ -4224,6 +4224,7 @@ struct PanelView: View {
             if museConfigError {
                 Text(L("无法保存 Muse 设置，请检查本机配置文件。")).foregroundStyle(.red)
             }
+            SessionDirectorySettings { store.refresh() }
         }
         .onChange(of: showQoder) { enabled in
             Self.setQoderIdeEnabled(enabled)

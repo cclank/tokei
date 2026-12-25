@@ -116,6 +116,8 @@ token 快照误删。
 - 缓存写 = `usage.cacheWrite`
 - 推理 = `usage.reasoning`(如果存在)
 - 成本 = `usage.cost.total`(优先使用)
+- `pi_session_dirs` 中的额外目录和 Pi / oh-my-pi 默认目录一起扫描。重叠路径只读取一次。会话 ID 相同且文件内容完全相同或一份是另一份的完整前缀时，只统计较长的一份。内容不同的分片保留各自的用量。
+- Qoder CLI 和 Qoder CN 的额外目录分别使用 `qodercli_session_dirs` 和 `qodercli_cn_session_dirs`。各版本和原有目录共用各自的请求索引，重复的请求 ID 只计一次。
 
 **DeepSeek Harness** — 底层字段互斥保存，卡片主口径与 Harness 自身一致:
 - 输入 = `inputTokens + cacheReadTokens + cacheWriteTokens`

@@ -14145,9 +14145,75 @@ def _prepare_qodercli_ledger(tool="qodercli"):
     _ledger_mark_dirty()
 
 
+def _extra_session_dirs(tool):
+    """Only local, explicitly configured session roots. Never expand wildcards or a drive/home."""
+    values = _tokei_config().get(tool + "_session_dirs")
+    if not isinstance(values, list):
+        return []
+    paths = []
+    home = os.path.normcase(os.path.realpath(HOME))
+    for value in values[:8]:
+        if (not isinstance(value, str) or not value or len(value) > 4096 or "\0" in value
+                or value.startswith(("//", "\\\\"))):
+            continue
+        if value.startswith(("~/", "~\\")):
+            value = os.path.join(HOME, value[2:])
+        if not os.path.isabs(value) or (_IS_WINDOWS and not os.path.splitdrive(value)[0]):
+            continue
+        path = os.path.realpath(value)
+        normalized = os.path.normcase(path)
+        if (os.path.dirname(path) == path or home == normalized or home.startswith(normalized + os.sep)
+                or path.startswith(("//", "\\\\")) or not os.path.isdir(path)):
+            continue
+        paths.append(path)
+    return _existing_dirs(paths)
+
+
+def _session_jsonl_paths(roots, *, qoder=False):
+    """Never recurse into linked directories or read a pipe, socket or symlink as a transcript."""
+    import stat
+    is_junction = getattr(os.path, "isjunction", None)
+    seen = set()
+    for root in roots:
+        for directory, dirs, names in os.walk(root, followlinks=False):
+            key = os.path.normcase(directory)
+            if key in seen:
+                dirs.clear()
+                continue
+            seen.add(key)
+            dirs[:] = [d for d in dirs if not d.startswith(".") and
+                       not (is_junction and is_junction(os.path.join(directory, d)))]
+            if qoder:
+                rel = os.path.relpath(directory, root)
+                depth = 0 if rel == "." else len(rel.split(os.sep))
+                if depth == 2:
+                    dirs[:] = [d for d in dirs if d == "subagents"]
+                if depth >= 3:
+                    dirs.clear()
+                if depth not in (1, 3):
+                    continue
+            for name in names:
+                if name.startswith(".") or not name.endswith(".jsonl"):
+                    continue
+                path = os.path.join(directory, name)
+                try:
+                    if stat.S_ISREG(os.lstat(path).st_mode):
+                        yield path
+                except OSError:
+                    continue
+
+
 def _qodercli_dir(tool="qodercli"):
     default, env_name, _label = _QODERCLI_DIRS[tool]
     return os.path.abspath(os.path.expanduser(os.environ.get(env_name, default)))
+
+
+def _qoder_projects_root(directory):
+    child = os.path.join(directory, "projects")
+    if (not os.path.islink(child) and not getattr(os.path, "isjunction", lambda _: False)(child)
+            and os.path.isdir(child)):
+        return child
+    return directory
 
 
 def _empty_qodercli():
@@ -14245,6 +14311,8 @@ def _parse_qodercli_file(path):
                 row = json.loads(line)
             except (json.JSONDecodeError, ValueError):
                 continue
+            if not isinstance(row, dict):
+                continue
             typ = row.get("type")
             if typ == "runtime-config":
                 configured_model = row.get("model")
@@ -14266,6 +14334,8 @@ def _parse_qodercli_file(path):
                     day["active"] += gap
             prev_ts = ts
             message = row.get("message") or {}
+            if not isinstance(message, dict):
+                continue
             content = message.get("content")
             if typ == "assistant":
                 usage = _qodercli_usage(message)
@@ -14399,12 +14469,18 @@ def scan_qodercli(bounds, cache, tool="qodercli"):
         fc["_requests"] = {}
         cache["_dirty"] = True
     request_index = fc.setdefault("_requests", {})
-    root = _qodercli_dir(tool)
-    paths = []
-    if os.path.isdir(root):
-        paths = glob.glob(os.path.join(root, "*", "*.jsonl"))
-        paths += glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl"))
-        paths = sorted(set(paths))
+    roots = [_qodercli_dir(tool)]
+    other_tool = "qodercli_cn" if tool == "qodercli" else "qodercli"
+    extras = _extra_session_dirs(tool)
+    if extras:
+        # An ambiguous extra root cannot be attributed to both editions.
+        excluded = {os.path.normcase(os.path.realpath(_qodercli_dir(other_tool)))}
+        excluded.update(os.path.normcase(_qoder_projects_root(d)) for d in _extra_session_dirs(other_tool))
+        for directory in extras:
+            projects = _qoder_projects_root(directory)
+            if os.path.normcase(projects) not in excluded:
+                roots.append(projects)
+    paths = sorted(set(_session_jsonl_paths(_existing_dirs(roots), qoder=True)))
 
     stale = set(fc)
     for internal_key in ("_model", "_parser", "_requests", "_usage_days"):
@@ -15202,6 +15278,7 @@ def _pi_session_dirs():
         os.path.join(PI_AGENT_DIR, "sessions"),
         os.path.join(HOME, ".pi", "agent", "sessions"),
         OMP_SESSION_DIR,
+        *_extra_session_dirs("pi"),
     ]
     out = []
     for d in dirs:
@@ -15369,6 +15446,47 @@ def _pi_usage_cost(u, model):
 _PI_PARSER_VERSION = 6
 
 
+def _pi_same_prefix(short, long):
+    # Only called for colliding session IDs after a change. A fork or distinct shard must survive.
+    try:
+        with open(short, "rb") as left, open(long, "rb") as right:
+            while True:
+                part = left.read(65536)
+                if not part:
+                    return True
+                if right.read(len(part)) != part:
+                    return False
+    except OSError:
+        return False
+
+
+def _pi_mark_mirrors(files):
+    by_session = {}
+    for path, entry in files.items():
+        entry.pop("mirror", None)
+        if entry.get("days") and entry.get("sid") and entry.get("declared_sid", True):
+            by_session.setdefault(entry["sid"], []).append(path)
+    for paths in by_session.values():
+        if len(paths) < 2:
+            continue
+        # Order longest first, so an archived prefix of a growing log is never billed twice.
+        # Some agents reuse a constant session ID. Group their candidates by first usage.
+        legacy = any("first_record" not in files[p] for p in paths)
+        groups = {}
+        for path in sorted(paths, key=lambda p: -int(files[p]["sig"].rsplit(":", 1)[-1])):
+            key = None if legacy else files[path]["first_record"]
+            kept = groups.setdefault(key, [])
+            if any(_pi_same_prefix(path, other) for other in kept):
+                files[path]["mirror"] = True
+            else:
+                kept.append(path)
+
+
+def _pi_primary_files(files):
+    return {path: entry for path, entry in files.items()
+            if isinstance(entry, dict) and not entry.get("mirror")}
+
+
 def scan_pi(bounds, cache):
     _prepare_unpriced_cost_ledger("pi")
     ledger_touch("pi")
@@ -15376,16 +15494,7 @@ def scan_pi(bounds, cache):
     changed = False
     B = _empty_token_ranges()
 
-    roots = [d for d in _pi_session_dirs() if os.path.isdir(d)]
-    if not roots:
-        if fc:
-            fc.clear()
-            cache["_dirty"] = True
-        return {"ranges": B}
-
-    seen_files = set()
-    for root in roots:
-        seen_files.update(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True))
+    seen_files = set(_session_jsonl_paths(_pi_session_dirs()))
     stale = set(fc.keys())
 
     for f in sorted(seen_files):
@@ -15400,6 +15509,8 @@ def scan_pi(bounds, cache):
             days = {}
             proj = None
             sid = os.path.basename(f)
+            declared_sid = False
+            first_record = None
             try:
                 with open(f, "r", encoding="utf-8", errors="ignore") as fh:
                     for line in fh:
@@ -15409,30 +15520,42 @@ def scan_pi(bounds, cache):
                             o = json.loads(line)
                         except Exception:
                             continue
+                        if not isinstance(o, dict):
+                            continue
                         if o.get("type") == "session":
-                            sid = o.get("id") or sid
-                            proj = o.get("cwd") or proj
+                            if isinstance(o.get("id"), str) and o["id"]:
+                                sid = o["id"]
+                                declared_sid = True
+                            if isinstance(o.get("cwd"), str):
+                                proj = o["cwd"] or proj
                             continue
                         if o.get("type") != "message":
                             continue
                         msg = o.get("message") or {}
-                        if msg.get("role") != "assistant":
+                        if not isinstance(msg, dict) or msg.get("role") != "assistant":
                             continue
                         u = msg.get("usage") or {}
-                        if not u:
+                        if not isinstance(u, dict) or not u:
                             continue
                         dt = parse_ts(o.get("timestamp") or msg.get("timestamp") or "")
                         if dt is None:
                             continue
-                        inp = _pi_usage_int(u, "input")
-                        out = _pi_usage_int(u, "output")
-                        cr = _pi_usage_int(u, "cacheRead", "cache_read")
-                        cw = _pi_usage_int(u, "cacheWrite", "cache_write")
-                        reason = _pi_usage_int(u, "reasoning", "reason", "reasoningTokens")
-                        model = _served_identity(_pi_served_model(msg), _pi_model_id(msg))
-                        cost = _pi_usage_cost(u, model)
+                        try:
+                            inp = _pi_usage_int(u, "input")
+                            out = _pi_usage_int(u, "output")
+                            cr = _pi_usage_int(u, "cacheRead", "cache_read")
+                            cw = _pi_usage_int(u, "cacheWrite", "cache_write")
+                            reason = _pi_usage_int(u, "reasoning", "reason", "reasoningTokens")
+                            model = _served_identity(_pi_served_model(msg), _pi_model_id(msg))
+                            cost = _pi_usage_cost(u, model)
+                        except (ValueError, TypeError, OverflowError, AttributeError):
+                            continue
+                        if min(inp, out, cr, cw, reason) < 0 or not math.isfinite(cost) or cost < 0:
+                            continue
                         if inp + out + cr + cw + reason == 0 and cost <= 0:
                             continue
+                        if not first_record:
+                            first_record = f"{dt.timestamp()}:{inp}:{out}:{cr}:{cw}:{reason}"
                         dk = dt.astimezone().date().isoformat()
                         day = days.setdefault(dk, _empty_token_day())
                         _add_token_usage(day, inp, out, cr, cw, reason, cost, model)
@@ -15445,15 +15568,19 @@ def scan_pi(bounds, cache):
             except OSError:
                 continue
             fc[f] = {"sig": sig, "parser": _PI_PARSER_VERSION,
-                     "days": days, "proj": proj, "sid": sid}
+                     "days": days, "proj": proj, "sid": sid,
+                     "declared_sid": declared_sid, "first_record": first_record}
             changed = True
 
     for p in stale:
         fc.pop(p, None)
         changed = True
 
+    if changed:
+        _pi_mark_mirrors(fc)
+    primary = _pi_primary_files(fc)
     live_days = {}
-    for f, entry in fc.items():
+    for f, entry in primary.items():
         session = entry.get("sid") or f
         for dk, day in entry.get("days", {}).items():
             try:
@@ -15466,7 +15593,7 @@ def scan_pi(bounds, cache):
                 B[k]["sessions"].add(session)
 
     for dk, day in ledger_reconcile("pi", live_days, _ledger_file_sources(
-            fc, "sid", accounting_version=_PI_PARSER_VERSION)).items():
+            primary, "sid", accounting_version=_PI_PARSER_VERSION)).items():
         try:
             d = date.fromisoformat(dk)
         except ValueError:
@@ -22572,24 +22699,21 @@ def _scan_local_models():
             model = event.get("model")
             if model:
                 models.add(model)
-    for root in _pi_session_dirs():
-        if not os.path.isdir(root):
-            continue
-        for f in glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True):
-            try:
-                with open(f, encoding="utf-8", errors="ignore") as fh:
-                    for line in fh:
-                        if '"usage"' not in line:
-                            continue
-                        try:
-                            o = json.loads(line)
-                            msg = o.get("message") or {}
-                            if msg.get("role") == "assistant":
-                                models.add(_served_identity(_pi_served_model(msg), _pi_model_id(msg)))
-                        except Exception:
-                            pass
-            except OSError:
-                pass
+    for f in _session_jsonl_paths(_pi_session_dirs()):
+        try:
+            with open(f, encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if '"usage"' not in line:
+                        continue
+                    try:
+                        o = json.loads(line)
+                        msg = o.get("message") or {}
+                        if msg.get("role") == "assistant":
+                            models.add(_served_identity(_pi_served_model(msg), _pi_model_id(msg)))
+                    except Exception:
+                        pass
+        except OSError:
+            pass
     for root in (WORKBUDDY_DIR, WORKBUDDY_AI_DIR, CODEBUDDY_DIR):
         for f in glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True):
             try:
@@ -23059,7 +23183,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
             for key in TOKEN_FIELDS:
                 model[key] += int(usage.get(key, 0) or 0)
 
-    for fp, entry in cache.get("pi", {}).items():
+    for fp, entry in _pi_primary_files(cache.get("pi", {})).items():
         for dk, day in entry.get("days", {}).items():
             if outside_period(dk, day):
                 continue
@@ -23788,7 +23912,7 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
                 model_tok[model_name] = model_tok.get(model_name, 0) + token_total(mv)
 
     # --- Pi Coding Agent (in + out + cr + cw + reason) ---
-    for f, entry in cache.get("pi", {}).items():
+    for f, entry in _pi_primary_files(cache.get("pi", {})).items():
         if not isinstance(entry, dict):
             continue
         for dk, day in entry.get("days", {}).items():

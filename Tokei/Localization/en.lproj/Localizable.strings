@@ -1065,3 +1065,9 @@
 "%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ may have reset. Switch back to confirm.";
 "模型未提供" = "Model not reported";
 "本次明细 %@ / %@ 条" = "This fetch · %@ of %@ events";
+"自定义日志目录" = "Custom log folders";
+"添加目录" = "Add folder";
+"移除目录" = "Remove folder";
+"额外读取本机的会话日志，计入对应卡片。移除目录会保留历史统计。" = "Read extra local sessions on the matching card. Removing a folder keeps past usage.";
+"请选择未添加过的会话子目录。" = "Choose a session subfolder that has not been added yet.";
+"无法保存日志目录，请检查本机配置文件。" = "Could not save folders. Check your local configuration.";

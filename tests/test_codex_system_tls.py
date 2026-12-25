@@ -91,4 +91,3 @@ class CodexSystemTLSTests(unittest.TestCase):
                         [], code, stdout=body)):
                 with self.assertRaises((ValueError, urllib.error.HTTPError)):
                     USAGE._codex_verified_get(USAGE._CODEX_RESET_CARDS_URL, self.auth, 256)
-

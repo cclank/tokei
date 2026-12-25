@@ -258,6 +258,22 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Devin | Token：`~/.local/share/devin/cli/sessions.db`；额度：`~/Library/Application Support/{Devin,Windsurf}/User/globalStorage/state.vscdb`（桌面端启动时写入的套餐缓存，落款取自 `logs/` 目录名） |
 | MiniMax Code | Token：`~/.minimax/v2/sqlite/runtime-state.sqlite`（`local_runtime_token_usage`）；模型：同级 `observability/logs/runtime-*.log`；额度：macOS Keychain Token Plan Key + 官方 `coding_plan/remains` 接口（填 Key 后才查询） |
 
+### 自定义会话日志目录
+
+macOS 上打开「设置 → 显示卡片 → 自定义日志目录」，选 Pi、Qoder CLI 或 Qoder CN，再点「添加目录」。Pi 选择保存会话 JSONL 的目录，Qoder 选择 `projects` 目录或其父目录。额外目录和默认位置的用量合并到对应工具卡片。移除目录会停止读取，原文件和已经入账的历史统计都会保留。
+
+三端也可以在已有的 `~/.tokei/config.json` 中加入所需字段。每种工具最多添加 8 个目录，请使用本机的绝对路径或以 `~/` 开头的路径。Windows 路径可使用正斜杠。
+
+```json
+{
+  "pi_session_dirs": ["~/agents/research/sessions", "~/agents/writer/sessions"],
+  "qodercli_session_dirs": ["~/work/qoder/projects"],
+  "qodercli_cn_session_dirs": ["~/work/qoder-cn/projects"]
+}
+```
+
+同一个 Qoder 目录请只选一个版本。Pi 只统计兼容 Pi 会话格式的助手用量记录。请选具体会话目录，避免扫描无关文件。目录设置仅存在本机。
+
 ### Gemini 多账户
 
 运行多个已登录的 Antigravity 实例后，Gemini 卡片会显示每个可识别账户的额度和更新时间。同一账户的多个窗口共用一行。暂时离线的账户最多保留一小时的上次成功读数。多个账户同时显示期间，只有账户各自的额度可以直接比较，共用的周期曲线暂停记录。

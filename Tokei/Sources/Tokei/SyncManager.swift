@@ -317,6 +317,23 @@ final class SyncManager {
         return setConfigValue(stored, forKey: key)
     }
 
+    static let sessionTools = ["pi", "qodercli", "qodercli_cn"]
+
+    static func sessionDirectories() -> [String: [String]] {
+        guard let data = try? Data(contentsOf: configPath),
+              let dictionary = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return Dictionary(uniqueKeysWithValues: sessionTools.map {
+            let paths = dictionary[$0 + "_session_dirs"] as? [String] ?? []
+            var seen = Set<String>()
+            return ($0, paths.filter { seen.insert($0).inserted })
+        })
+    }
+
+    static func setSessionDirectories(_ paths: [String], for tool: String) -> Bool {
+        guard sessionTools.contains(tool), paths.count <= 8 else { return false }
+        return setConfigValue(paths.isEmpty ? nil : paths, forKey: tool + "_session_dirs")
+    }
+
     private static func setConfigValue(_ value: Any?, forKey key: String) -> Bool {
         withConfigLock {
             var dictionary: [String: Any] = [:]

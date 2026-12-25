@@ -939,3 +939,9 @@
 "%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ a peut-être été réinitialisé. Vérifiez dans ce compte.";
 "模型未提供" = "Modèle non fourni";
 "本次明细 %@ / %@ 条" = "Relevé · %@ sur %@ évènements";
+"自定义日志目录" = "Dossiers de journaux personnalisés";
+"添加目录" = "Ajouter un dossier";
+"移除目录" = "Retirer le dossier";
+"额外读取本机的会话日志，计入对应卡片。移除目录会保留历史统计。" = "Les sessions locales sont ajoutées à la carte correspondante. Retirer un dossier conserve l’historique.";
+"请选择未添加过的会话子目录。" = "Choisissez un sous-dossier de sessions qui n’a pas encore été ajouté.";
+"无法保存日志目录，请检查本机配置文件。" = "Impossible d’enregistrer les dossiers. Vérifiez la configuration locale.";

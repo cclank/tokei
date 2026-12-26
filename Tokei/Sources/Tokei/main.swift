@@ -595,7 +595,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 metrics = MenuBarTokenSource.metrics(
                     in: u, period: .current, detail: QuotaDetailRepository.shared.payload,
-                    allDevices: store.syncEnabled && store.showAllDevices
+                    allDevices: store.syncEnabled && store.showAllDevices,
+                    mergeAntigravityWeeks: store.syncManager.config?.sync_antigravity_weekly == true
                 )
             } else {
                 // Quota and token modes keep their units when data is unavailable.

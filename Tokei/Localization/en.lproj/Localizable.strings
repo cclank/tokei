@@ -1139,3 +1139,8 @@
 "请选择未添加过的会话子目录。" = "Choose a session subfolder that has not been added yet.";
 "无法保存日志目录，请检查本机配置文件。" = "Could not save folders. Check your local configuration.";
 "本机卡片别名（可选，最多 12 字）" = "Local card name (optional, up to 12 characters)";
+"合并 Antigravity 周用量" = "Combine Antigravity weekly usage";
+"请在同一账号的设备上分别开启。同步时将按周生成的去重标识、每笔 Token、估算费用和额度读数写入私有仓库。仅在「全部」合并。" = "Enable on each device using the same account. Sync saves weekly deduplication IDs, per-event tokens, estimated costs and quota readings to your private repository. Only the All view combines them.";
+"部分设备未匹配或尚未同步，暂不预测。" = "Some devices could not be matched or are out of sync. Forecast unavailable.";
+"已合并同一账号的 %@ 台设备，重复记录只计一次。" = "Combined %@ devices on this account. Duplicates count once.";
+"今日用量包含 Gemini CLI。本周期只统计 Antigravity 周额度池，按所选设备范围显示。" = "Today includes Gemini CLI. The current cycle covers just the Antigravity weekly pools for the selected devices.";

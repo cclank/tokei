@@ -515,7 +515,9 @@ struct PanelView: View {
                 DateRangeUsageView(labels: ledgerLabels(for: usage), updated: store.lastUpdated) { customDates = false }
             } else if mode == .quotaHistory {
                 QuotaHistoryView(history: store.quotaHistory, onLoad: store.loadQuotaDetail,
-                                 measuring: measuring, antigravity: store.usage?.antigravity)
+                                 measuring: measuring, antigravity: store.usage?.antigravity,
+                                 mergeAntigravityWeeks: store.syncEnabled && store.showAllDevices &&
+                                     store.syncManager.config?.sync_antigravity_weekly == true)
             } else if mode == .dashboard {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
             } else if mode == .projects {
@@ -3858,6 +3860,7 @@ struct PanelView: View {
     @AppStorage("deviceName") private var deviceName = ""
     @State private var configuredDeviceID: String?
     @AppStorage("autoSync") private var autoSync = false
+    @State private var syncAntigravityWeeks = false
     @AppStorage("syncInterval") private var syncInterval = SyncManager.defaultSyncInterval
     @AppStorage("sitReminderOn") private var sitReminderOn = false
     @AppStorage("sitReminderInterval") private var sitReminderInterval = 90
@@ -3941,6 +3944,7 @@ struct PanelView: View {
             if UserDefaults.standard.object(forKey: "syncEnabled") == nil { store.syncEnabled = true }
         }
         if let auto = cfg.auto_sync, autoSync != auto { autoSync = auto }
+        syncAntigravityWeeks = cfg.sync_antigravity_weekly == true
         let interval = SyncManager.normalizedSyncInterval(cfg.sync_interval)
         if syncInterval != interval { syncInterval = interval }
         if store.syncEnabled && autoSync { store.startAutoSync(minutes: syncInterval) }
@@ -4099,7 +4103,7 @@ struct PanelView: View {
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 if menuBarTokenAntigravity {
-                    Text(L("Gemini / Antigravity 的今日用量包含 Gemini CLI；本周期为 Antigravity 各周额度池的本机用量合计。"))
+                    Text(L("今日用量包含 Gemini CLI。本周期只统计 Antigravity 周额度池，按所选设备范围显示。"))
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -5019,7 +5023,7 @@ struct PanelView: View {
                         }
                     } else {
                         autoSync = false
-                        if configuredDeviceID != nil { saveSync() }
+                        if configuredDeviceID != nil, saveSync(shareWeeks: false) { syncAntigravityWeeks = false }
                         store.stopAutoSync()
                         store.applyDisplayMode()
                     }
@@ -5099,6 +5103,20 @@ struct PanelView: View {
                         }
                     }
                 }
+
+                settingsToggleRow(L("合并 Antigravity 周用量"), isOn: Binding(
+                    get: { syncAntigravityWeeks },
+                    set: { enabled in
+                        if saveSync(shareWeeks: enabled) {
+                            syncAntigravityWeeks = enabled
+                            store.loadQuotaDetail()
+                        }
+                    }))
+                    .disabled(store.syncing || syncDir.isEmpty)
+                Text(L("请在同一账号的设备上分别开启。同步时将按周生成的去重标识、每笔 Token、估算费用和额度读数写入私有仓库。仅在「全部」合并。"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if !store.syncStatus.isEmpty {
                     HStack(spacing: 4) {
@@ -5502,7 +5520,7 @@ struct PanelView: View {
     }
 
     @discardableResult
-    func saveSync() -> Bool {
+    func saveSync(shareWeeks: Bool? = nil) -> Bool {
         let priorLockedID = configuredDeviceID
         let persistedID = SyncManager.loadConfig().flatMap {
             Self.validSyncDeviceID($0.device_id)
@@ -5523,7 +5541,8 @@ struct PanelView: View {
         let interval = SyncManager.normalizedSyncInterval(syncInterval)
         syncInterval = interval
         let cfg = SyncConfig(device_id: effectiveDeviceID, sync_dir: syncDir,
-                             auto_sync: autoSync, sync_interval: interval)
+                             auto_sync: autoSync, sync_interval: interval,
+                             sync_antigravity_weekly: shareWeeks)
         if store.syncManager.saveConfig(cfg) {
             configuredDeviceID = effectiveDeviceID
             deviceName = effectiveDeviceID

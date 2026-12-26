@@ -115,6 +115,22 @@ struct MenuBarQuotaSourceCheck {
         var agDetail = try JSONDecoder().decode(QuotaDetailPayload.self, from: Data(ag.utf8))
         let agMetric = MenuBarTokenSource.antigravity.metric(in: usage, period: .cycle, detail: agDetail, allDevices: true, at: 1000)
         try expect(agMetric.tokens == 300 && agMetric.approximate, "Antigravity sums weekly pools once, never the 5h window")
+        let scope = String(repeating: "a", count: 64)
+        usage.antigravity.account_id = scope
+        usage.antigravity.account = "fixture@example.invalid"
+        agDetail.updateCycles {
+            $0[0].synced_usage = SyncedAntigravityWeek(
+                account_scope: scope, tokens: 500, cost: 2, devices: ["本机": 100, "B": 400],
+                used_pct: 25, projection_available: true, partial: false)
+        }
+        func agTokens(_ all: Bool, _ optedIn: Bool) -> Int? {
+            MenuBarTokenSource.antigravity.metric(in: usage, period: .cycle, detail: agDetail,
+                allDevices: all, mergeAntigravityWeeks: optedIn, at: 1000).tokens
+        }
+        try expect(agTokens(true, true) == 700 && agTokens(false, true) == 300 && agTokens(true, false) == 300,
+                   "match the history view while retaining local and opted-out totals")
+        usage.antigravity.account_id = String(repeating: "b", count: 64)
+        try expect(agTokens(true, true) == 300, "do not reuse another account's cached merge")
         agDetail.updateCycles { $0.remove(at: 1) }
         try expect(MenuBarTokenSource.antigravity.metric(in: usage, period: .cycle, detail: agDetail, allDevices: false, at: 1000).tokens == nil,
                    "missing Antigravity pool cannot silently undercount the tool")

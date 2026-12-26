@@ -47,6 +47,30 @@ struct QuotaDetailCheck {
         antigravity.usage_scope = "local"
         antigravity.cost = 12.5
         antigravity.projection_available = true
+        var local = antigravity
+        local.tokens = 200_000_000
+        local.synced_usage = SyncedAntigravityWeek(
+            account_scope: "A", tokens: 800_000_000, cost: 50, devices: ["本机": 200_000_000, "B": 600_000_000],
+            used_pct: 20, projection_available: true, partial: false)
+        let decodedLocal = try JSONDecoder().decode(QuotaCycle.self, from: JSONEncoder().encode(local))
+        let shared = decodedLocal.includingPeers(for: "A")
+        expect(shared.projectedTotal == 4_000_000_000 && shared.projectedCost == 250 &&
+               shared.deviceBreakdown.count == 2 && shared.usage_scope == "synced", "matched account estimate")
+        expect(decodedLocal.includingPeers(for: nil).tokens == 200_000_000 &&
+               decodedLocal.includingPeers(for: "B").tokens == 200_000_000, "local and switched accounts")
+        var history = QuotaCycleGroup()
+        history.add(decodedLocal)
+        local.current = false
+        history.add(local)
+        expect(history.includingPeers(for: "A").peakTokens == 800_000_000 &&
+               history.includingPeers(for: nil).peakTokens == 200_000_000, "rescale historical week bars")
+        local.current = true
+        local.synced_usage = SyncedAntigravityWeek(
+            account_scope: "A", tokens: 300, cost: 1, devices: ["本机": 100, "B": 200],
+            used_pct: 20, projection_available: true, partial: true)
+        let partial = local.includingPeers(for: "A")
+        expect(partial.approx && partial.projectedTotal == nil && partial.projectedCost == nil,
+               "partial coverage cannot project an account total")
         expect(antigravity.window == "week" && antigravity.projectedTotal == 400,
                "Antigravity uses the same weekly projection as the other tools")
         expect(antigravity.projectedCost == 50, "Antigravity price projection uses the same quota denominator")

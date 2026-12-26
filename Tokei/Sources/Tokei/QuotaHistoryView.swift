@@ -53,6 +53,7 @@ struct QuotaHistoryView: View {
     let onLoad: () -> Void
     var measuring = false
     var antigravity: ProviderQuotaStat?
+    var mergeAntigravityWeeks = false
     @State private var selectedAccount: String?
 
     private var accountIDs: [String] {
@@ -348,7 +349,8 @@ struct QuotaHistoryView: View {
 
     private var cycleSubtitle: String {
         var text = L("从上次额度回满算到下次回满")
-        if let devices = detail.payload?.devices, devices.count > 1, cycleTool != "antigravity" {
+        // Antigravity matches devices per account and per pool. Its card owns the count.
+        if let devices = detail.payload?.devices, devices.count > 1, !visibleCycleTools.contains("antigravity") {
             text += L(" · %@ 台设备已合并", devices.count)
         }
         // 首屏是上次落盘的缓存,刷新完会自己变,标出来免得误当成实时值。
@@ -362,7 +364,10 @@ struct QuotaHistoryView: View {
     @ViewBuilder
     private func cycleGroup(_ tool: String) -> some View {
         let window = tool == "antigravity" ? selectedAntigravityCycleWindow.rawValue : nil
-        if let group = detail.payload?.cycleIndex.group(for: tool, window: window) {
+        if let original = detail.payload?.cycleIndex.group(for: tool, window: window) {
+            let canMerge = tool == "antigravity" && mergeAntigravityWeeks &&
+                antigravity?.hasMixedUsage == false && antigravity?.stale == false
+            let group = original.includingPeers(for: canMerge ? antigravity?.historyID : nil)
             // The detail cache may predate the latest account switch.
             let current = tool == "antigravity" && antigravity?.hasMixedUsage == true ? nil : group.current
             Card(tint: cycleTint(tool)) {
@@ -472,7 +477,14 @@ struct QuotaHistoryView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
-            if cycle.usage_scope == "local" {
+            if cycle.usage_scope == "synced" || cycle.usage_scope == "partial" {
+                Text(cycle.usage_scope == "partial"
+                     ? L("部分设备未匹配或尚未同步，暂不预测。")
+                     : L("已合并同一账号的 %@ 台设备，重复记录只计一次。", cycle.devices.count))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if cycle.usage_scope == "local" {
                 Text(cycle.inferred_refill == true
                      ? L("额度提前回升，约从 %@ 起算本机用量。额度为账号级读数。", Fmt.reset(cycle.start))
                      : L("Antigravity 的 Token 和成本来自本机会话，额度为账号级读数。"))
@@ -523,7 +535,7 @@ struct QuotaHistoryView: View {
         let visibleCycles = expanded ? listed : Array(listed.prefix(Self.collapsedCycleLimit))
         let hiddenCount = max(0, listed.count - Self.collapsedCycleLimit)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(cycles.first?.usage_scope == "local" ? L("本机过去几个周期") :
+            Text(cycles.allSatisfy { $0.usage_scope == "local" } ? L("本机过去几个周期") :
                  group.current != nil ? L("过去几个周期") : L("%@ 过去几个周期", cycleName(tool)))
                 .font(.system(size: Theme.fontSize(11), weight: .semibold))
                 .foregroundStyle(Theme.tSecondary)
@@ -552,6 +564,13 @@ struct QuotaHistoryView: View {
                             )
                     }
                     .frame(height: 7)
+                    if tool == "antigravity" && mergeAntigravityWeeks {
+                        Image(systemName: cycle.usage_scope == "local" ? "desktopcomputer" : "rectangle.connected.to.line.below")
+                            .font(.system(size: Theme.fontSize(9)))
+                            .foregroundStyle(Theme.tTertiary)
+                            .help(cycle.deviceBreakdown.map { "\(L10n.data($0.name)) \(Fmt.human($0.tokens))" }
+                                .joined(separator: " · "))
+                    }
                     Text((cycle.approx ? "≈" : "") + Fmt.human(cycle.tokens))
                         .font(.system(size: Theme.fontSize(11), weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.tSecondary)

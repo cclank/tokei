@@ -146,7 +146,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - 开启多设备同步后，Grok Bot 的官方 Token、模型、费用和额度汇总会进入同步快照；界面采用时间最新的一份账号数据，不会按设备重复相加
 - Grok Bot 额度按实时状态过期；已采集的 Token、模型和费用按日期长期保留，后续成功查询只更新对应日期，不会因授权或网络暂时失效而清空
 - Antigravity 额度只连接已运行客户端的 `127.0.0.1` language server，不会自动启动客户端；CSRF 凭据取自进程环境或 IDE 的 `daemon/ls_*.json`、`daemon/hub_*.json`，端口已失效的旧凭据会被丢弃；接口提供 Gemini 4 Argon 独立周额度时单独展示，与原有 Gemini 共享额度分开
-- 这 5 个 Provider 的额度与账号标签只保存在本机缓存，不写入多设备 Git 同步快照
+- Provider 账号标签只保存在本机。Antigravity 周用量合并默认关闭。开启后，私有 Git 快照还会包含每周轮换的匹配与去重标识、每笔 Token 和预估费用、周额度读数和读数时间，不包含邮箱、凭据、逐笔时间或会话正文。
 - 其他联网操作包括检查/下载更新，以及手动更新模型价格表
 - CodeBuddy 只读取本地 `~/.codebuddy/projects` 会话 JSONL；不读取 auth、local storage、trace、日志或会话正文，也不会发起账户额度请求
 
@@ -183,6 +183,8 @@ ad-hoc 签名。可用 `TOKEI_CODESIGN_IDENTITY=- bash package.sh` 强制 ad-hoc
 Tokei 支持通过私有 Git 仓库在多台机器间同步用量数据。
 
 **Mac 端：** 打开设置 → 多设备同步 → 开启，选择一个 Git 仓库目录。
+
+如需合并 Antigravity 周用量，在使用同一账号的设备上分别开启「合并 Antigravity 周用量」，同步后切到「全部」。本机视图仍显示本机记录。使用脚本同步的设备可在现有配置中加入 `"sync_antigravity_weekly": true`。请仅使用私有仓库。关闭并再次同步可移除最新快照中的匹配数据，旧提交仍会保留。[合并规则与范围](CALCULATION.md)
 
 **远程 Linux 服务器：**
 

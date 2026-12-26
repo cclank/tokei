@@ -22471,6 +22471,7 @@ def _write_sync_snapshot(sync_dir, device_id, payload):
 
 def _sync_safe_usage_payload(payload):
     snapshot = dict(payload)
+    snapshot.pop(_AG_WEEK_KEY, None)
     # Provider quotas are account-local, are not merged by SyncManager, and may
     # contain an email/login label. Keep them in the local cache only.
     for key in ("cursor", "zed", "sub2api", "zai", "antigravity", "skydive", "muse"):
@@ -22521,6 +22522,10 @@ def _write_configured_sync_snapshot(d):
     snapshot = _sync_safe_usage_payload(d)
     snapshot["_device"] = device_id
     snapshot["_ts"] = int(time.time())
+    if cfg.get("sync_antigravity_weekly") is True and "_quota_anchors" in d:
+        weeks = _antigravity_sync_weeks(d, snapshot["_ts"])
+        if weeks:
+            snapshot[_AG_WEEK_KEY] = weeks
     snapshot["_range_bounds"] = range_boundaries()
     cache = _read_scan_view(day_summaries=True)
     if cache is None:
@@ -25205,7 +25210,129 @@ def _antigravity_week_segments(anchors, key, now, active_reset):
         yield from reversed(previous)
 
 
-def _quota_antigravity_cycles(payload, cache, anchors, now):
+_AG_WEEK_KEY = "_antigravity_weeks_v1"
+_AG_WEEK_EVENT_BUDGET = 50_000
+_AG_WEEK_COST_SCALE = 1_000_000_000
+
+
+def _antigravity_week_share(cycle, state, account, events, now, budget):
+    """Opt-in, account-bound, per-period identifiers. No transcript, model, email,
+    stable user/session ID, per-event timestamp or local refill evidence leaves this device."""
+    import hmac
+    if (not isinstance(account, str) or not re.fullmatch("[0-9a-f]{64}", account)
+            or not isinstance(state, dict)
+            or state.get("scope") != account or state.get("cuts") or state.get("pending")
+            or cycle["approx"] or len(events) > budget):
+        return None
+    at, used = state.get("at"), cycle["used_pct"]
+    if (type(at) is not int or not cycle["start"] <= at <= min(cycle["end"], now)
+            or type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100):
+        return None
+    if cycle["current"] and (not cycle["projection_available"]
+                             or now - at > _PROVIDER_QUOTA_TTL + _QUOTA_ANCHOR_JITTER):
+        return None
+    context = f'tokei-week-v1/{cycle["window_id"]}/{cycle["start"]}/{cycle["end"]}'
+    secret = hmac.digest(bytes.fromhex(account), context.encode(), "sha256")
+    tag = hmac.digest(secret, b"match", "sha256").hex()[:32]
+    records = {}
+    for _stamp, amount, cost, identity in events:
+        if not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity):
+            return None
+        key = hmac.digest(secret, bytes.fromhex(identity), "sha256").hex()[:32]
+        records[key] = [amount, round(cost * _AG_WEEK_COST_SCALE)]
+    return tag, {"at": at, "used": used, "events": records}
+
+
+def _valid_antigravity_share(value, cycle, written, now):
+    if not isinstance(value, dict) or type(written) is not int or written > now + 120:
+        return False
+    at, used, records = value.get("at"), value.get("used"), value.get("events")
+    if (type(at) is not int or not cycle["start"] <= at <= min(cycle["end"], written, now)
+            or type(used) not in (int, float) or not 0 <= used <= 100
+            or not isinstance(records, dict) or len(records) > _AG_WEEK_EVENT_BUDGET):
+        return False
+    if cycle["current"]:
+        if written >= cycle["end"] or written - at > _PROVIDER_QUOTA_TTL + _QUOTA_ANCHOR_JITTER:
+            return False
+    elif written < cycle["end"]:
+        return False  # A still-running week's snapshot is not its final total.
+    return all(isinstance(key, str) and re.fullmatch("[0-9a-f]{32}", key)
+               and isinstance(row, list) and len(row) == 2
+               and type(row[0]) is int and 0 < row[0] <= 3 * _ANTIGRAVITY_MAX_TOKENS
+               and type(row[1]) is int and 0 <= row[1] <= 100_000 * _AG_WEEK_COST_SCALE
+               for key, row in records.items())
+
+
+def _merged_antigravity_week(cycle, share, devices, own, now):
+    """Leave the local row intact. Devices with an ambiguous identity cannot contribute."""
+    if not _sync_snapshot_filename(own) or own == _QUOTA_SELF_DEVICE:
+        return None
+    tag, local = share
+    parts = {own: local}
+    names = {own.casefold(), _QUOTA_SELF_DEVICE.casefold()}
+    partial = False
+    for device, _tools, snapshot, _daily in devices:
+        if snapshot is None:
+            continue
+        if (not _sync_snapshot_filename(device) or device.casefold() in names
+                or snapshot.get("_device") != device):
+            return None
+        names.add(device.casefold())
+        weeks = snapshot.get(_AG_WEEK_KEY)
+        peer = weeks.get(tag) if isinstance(weeks, dict) else None
+        written = snapshot.get("_ts")
+        if not _valid_antigravity_share(peer, cycle, written, now):
+            partial = True
+            continue
+        if cycle["current"] and now - written > 2 * 3600 + _PROVIDER_QUOTA_TTL:
+            partial = True
+            continue
+        parts[device] = peer
+    if len(parts) == 1:
+        return None
+
+    # Tie-break a mirrored response by stable device name on both computers.
+    # Keep a separate local total: the local view includes its own mirrored rows.
+    seen, totals, spend = {}, {}, 0
+    for name in sorted(parts):
+        count = 0
+        for key, value in parts[name]["events"].items():
+            if key in seen:
+                if seen[key] != value:
+                    return None  # Conflicting counters or pricing, never guess.
+                continue
+            seen[key] = value
+            count += value[0]
+            spend += value[1]
+        totals[_QUOTA_SELF_DEVICE if name == own else name] = count
+    latest = max(parts.values(), key=lambda part: (part["at"], part["used"]))
+    if cycle["current"]:
+        # A remote reading ahead of local refill detection must not splice
+        # a new week's percentage onto the previous week's tokens.
+        if any((latest["at"] == p["at"] and p["used"] != latest["used"])
+               or p["used"] - latest["used"] >= 10 for p in parts.values()):
+            return None
+        used = latest["used"]
+    else:
+        used = max(part["used"] for part in parts.values())
+    return {"tokens": sum(totals.values()), "cost": round(spend / _AG_WEEK_COST_SCALE, 4),
+            "devices": totals, "used_pct": used, "partial": partial,
+            "projection_available": cycle["projection_available"] and not partial}
+
+
+def _antigravity_sync_weeks(payload, now):
+    # Called only for an explicit sync, after normal collection has stored the
+    # metadata-only events. Never fetch another credential or re-open a transcript.
+    if (not os.path.isfile(_ANTIGRAVITY_QUOTA_USAGE_FILE)
+            or os.path.islink(_ANTIGRAVITY_QUOTA_USAGE_FILE)):
+        return {}
+    shares = {}
+    _quota_antigravity_cycles(payload, {}, _load_quota_anchors(), now, export=shares)
+    return shares
+
+
+
+def _quota_antigravity_cycles(payload, cache, anchors, now, *, devices=(), export=None):
     # Session events have no account binding. Keep completed pre-switch cycles
     # visible, and never use a mixed window to predict an individual allowance.
     cutoff = None
@@ -25216,7 +25343,16 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
     windows = _antigravity_cycle_windows()
     if not any(anchors.get(key) for key, _title, _window in windows):
         return []
-    rows = _remember_antigravity_quota_usage(cache.get("gemini") or {}, now)
+    cfg = (_load_tokei_config() or {}) if len(devices) > 1 else {}
+    quota = (payload or {}).get("antigravity") or {}
+    account = quota.get("account_id") if quota.get("account") and not cutoff else None
+    share_weeks = bool(account and (export is not None or cfg.get("sync_antigravity_weekly") is True))
+    if export is not None and not share_weeks:
+        return []
+    retention = {}
+    rows = _remember_antigravity_quota_usage(cache.get("gemini") or {}, now, out_meta=retention)
+    if retention.get("failed") or not rows:
+        share_weeks = False
     separate_argon = bool(anchors.get("antigravity-gemini-argon-weekly"))
     pools = {"gemini": [], "3p": [], "argon": []}
     unknown = []
@@ -25233,7 +25369,7 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
         return None
 
     price_for = lru_cache(maxsize=None)(gemini_price)
-    for row in rows.values():
+    for identity, row in rows.items():
         if not isinstance(row, list) or len(row) != 6:
             continue
         stamp, model, inp, out, cached, thoughts = row
@@ -25248,18 +25384,18 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
             unknown.append(stamp)
             continue
         pools[pool].append((stamp, inp + out + thoughts,
-                            _gemini_event_cost(price_for(model), inp, out, cached, thoughts)))
+                            _gemini_event_cost(price_for(model), inp, out, cached, thoughts), identity))
     # Prefix sums keep a year's cycle history linear in the number of events.
     import bisect
     indexes = {}
     for pool, events in pools.items():
         events.sort()
         stamps, totals, costs = [], [0], [0.0]
-        for stamp, amount, cost in events:
+        for stamp, amount, cost, _identity in events:
             stamps.append(stamp); totals.append(totals[-1] + amount); costs.append(costs[-1] + cost)
         indexes[pool] = stamps, totals, costs
     unknown.sort()
-    quota = (payload or {}).get("antigravity") or {}
+    remaining = _AG_WEEK_EVENT_BUDGET
     cached_at = quota.get("updated") if quota.get("stale") else None
     readings = _quota_antigravity_readings(payload, now, allow_cached=True)
     cycles = []
@@ -25299,6 +25435,19 @@ def _quota_antigravity_cycles(payload, cache, anchors, now):
                 cycle["inferred_refill"] = True
             if matched and cached_at is not None:
                 cycle["cached_reading_at"] = cached_at
+            if share_weeks and not inferred and hi - lo <= remaining:
+                state = next((r.get("_refill") or {} for r in anchors.get(key, ())
+                              if r["reset"] == start + _QUOTA_WEEK_HOURS * 3600), {})
+                share = _antigravity_week_share(cycle, state, account, pools[pool][lo:hi], now, remaining)
+                if share:
+                    remaining -= hi - lo
+                    if export is not None:
+                        export[share[0]] = share[1]
+                    else:
+                        merged = _merged_antigravity_week(cycle, share, devices, cfg.get("device_id"), now)
+                        if merged:
+                            # Local detail cache only. Reject a cached merge after a switch.
+                            cycle["synced_usage"] = dict(merged, account_scope=account)
             cycles.append(cycle)
     return cycles
 
@@ -25332,9 +25481,12 @@ def _quota_device_ledgers():
         if not name.endswith(".json") or name.casefold() == own.casefold():
             continue
         try:
-            with open(os.path.join(sync_dir, name), encoding="utf-8") as f:
+            path = os.path.join(sync_dir, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as f:
                 snapshot = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(snapshot, dict):
             continue
@@ -25342,7 +25494,10 @@ def _quota_device_ledgers():
         incoming = snapshot.get("_quota_anchors")
         if isinstance(incoming, dict):
             peer_anchors.append(incoming)
-        tools = (snapshot.get("_ledger") or {}).get("tools")
+        ledger = snapshot.get("_ledger")
+        if not isinstance(ledger, dict):
+            continue
+        tools = ledger.get("tools")
         if isinstance(tools, dict) and tools:
             devices.append((snapshot.get("_device") or name[:-5], tools, snapshot,
                             _quota_daily_from_tools(tools)))
@@ -26170,7 +26325,7 @@ def build_quota_detail():
             "projection_available": current and used is not None,
         })
 
-    cycles.extend(_quota_antigravity_cycles(payload, cache, anchors, now))
+    cycles.extend(_quota_antigravity_cycles(payload, cache, anchors, now, devices=devices))
 
     merged = {}
     for _name, _tools, _snapshot, daily in devices:

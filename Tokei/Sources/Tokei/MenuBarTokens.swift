@@ -111,7 +111,8 @@ enum MenuBarTokenSource: String, CaseIterable, Identifiable {
     }
 
     func metric(in usage: Usage, period: MenuBarTokenPeriod, detail: QuotaDetailPayload?,
-                allDevices: Bool, at now: Int = Int(Date().timeIntervalSince1970)) -> MenuBarMetric {
+                allDevices: Bool, mergeAntigravityWeeks: Bool = false,
+                at now: Int = Int(Date().timeIntervalSince1970)) -> MenuBarMetric {
         let count: Int?
         var approximate = false
         if period == .today {
@@ -119,7 +120,9 @@ enum MenuBarTokenSource: String, CaseIterable, Identifiable {
         } else if let cycles = cycles(in: usage, detail: detail, at: now) {
             // 周期缓存合并所有设备；本机模式只取本机那份，不能把合计冒充本机。
             let selfDevice = "本机" // l10n-ignore: collector's stable device identifier
-            let counts: [Int?] = cycles.map { cycle in
+            let merge = allDevices && mergeAntigravityWeeks && !usage.antigravity.stale
+            let scoped = merge ? cycles.map { $0.includingPeers(for: usage.antigravity.historyID) } : cycles
+            let counts: [Int?] = scoped.map { cycle in
                 if allDevices || cycle.usage_scope == "local" { return cycle.tokens }
                 if let local = cycle.devices[selfDevice] { return local }
                 if detail?.devices.contains(selfDevice) == true,
@@ -127,7 +130,7 @@ enum MenuBarTokenSource: String, CaseIterable, Identifiable {
                 return nil
             }
             count = counts.allSatisfy { $0 != nil } ? Self.sum(counts.compactMap { $0 }) : nil
-            approximate = cycles.contains { $0.approx }
+            approximate = scoped.contains { $0.approx }
         } else {
             count = nil
         }
@@ -137,9 +140,10 @@ enum MenuBarTokenSource: String, CaseIterable, Identifiable {
     }
 
     static func metrics(in usage: Usage, period: MenuBarTokenPeriod, detail: QuotaDetailPayload?,
-                        allDevices: Bool) -> [MenuBarMetric] {
+                        allDevices: Bool, mergeAntigravityWeeks: Bool = false) -> [MenuBarMetric] {
         allCases.filter(\.isEnabled).map {
-            $0.metric(in: usage, period: period, detail: detail, allDevices: allDevices)
+            $0.metric(in: usage, period: period, detail: detail, allDevices: allDevices,
+                      mergeAntigravityWeeks: mergeAntigravityWeeks)
         }
     }
 }

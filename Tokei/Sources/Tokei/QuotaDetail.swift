@@ -1,7 +1,18 @@
 import Combine
 import Foundation
 
-/// 一个额度周期 = 两次「余量 100%」之间。token 已合并所有设备。
+/// A matched week in the local detail cache. The sync export has no account_scope.
+struct SyncedAntigravityWeek: Codable {
+    let account_scope: String
+    let tokens: Int
+    let cost: Double
+    let devices: [String: Int]
+    let used_pct: Double
+    let projection_available: Bool
+    let partial: Bool
+}
+
+/// 一个额度周期 = 两次「余量 100%」之间。
 struct QuotaCycle: Codable, Identifiable {
     var tool: String
     var window: String?
@@ -20,6 +31,29 @@ struct QuotaCycle: Codable, Identifiable {
     var projection_available: Bool?
     var cached_reading_at: Int?
     var inferred_refill: Bool?
+    var synced_usage: SyncedAntigravityWeek?
+
+    func includingPeers(for account: String?) -> QuotaCycle {
+        guard tool == "antigravity", usage_scope == "local", let account, !account.isEmpty,
+              let shared = synced_usage, shared.account_scope == account,
+              shared.tokens >= 0, shared.cost >= 0, shared.cost.isFinite,
+              (0...100).contains(shared.used_pct), shared.devices.count > 1 else { return self }
+        var remaining = shared.tokens
+        for count in shared.devices.values {
+            guard count >= 0, count <= remaining else { return self }
+            remaining -= count
+        }
+        guard remaining == 0 else { return self }
+        var result = self
+        result.tokens = shared.tokens
+        result.cost = shared.cost
+        result.used_pct = shared.used_pct
+        result.devices = shared.devices
+        result.usage_scope = shared.partial ? "partial" : "synced"
+        result.approx = approx || shared.partial
+        result.projection_available = projection_available == true && shared.projection_available && !shared.partial
+        return result
+    }
 
     var id: String { "\(tool)-\(window_id ?? "")-\(start)" }
     var isMonthly: Bool { window == "month" }
@@ -72,6 +106,14 @@ struct QuotaCycleGroup {
     var completed: [QuotaCycle] = []
     var peakTokens = 1
     var hasShortWeek = false
+
+    func includingPeers(for account: String?) -> QuotaCycleGroup {
+        guard let account else { return self }
+        var result = QuotaCycleGroup()
+        if let current { result.add(current.includingPeers(for: account)) }
+        for item in completed { result.add(item.includingPeers(for: account)) }
+        return result
+    }
 
     mutating func add(_ cycle: QuotaCycle) {
         if cycle.current {

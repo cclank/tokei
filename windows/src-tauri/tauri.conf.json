@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Tokei",
-  "version": "1.0.66",
+  "version": "1.0.67",
   "identifier": "com.tokei.windows",
   "build": {
     "beforeDevCommand": "pnpm dev",

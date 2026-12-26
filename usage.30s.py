@@ -10302,6 +10302,24 @@ def _cursor_plan_name(raw):
     return names.get(value.lower(), value) or None
 
 
+def _cursor_usage_time(event):
+    timestamp = _provider_number(event.get("timestamp")) if isinstance(event, dict) else None
+    if timestamp is None or timestamp <= 0:
+        return None
+    try:
+        seconds = timestamp / 1000.0 if timestamp > 100_000_000_000 else timestamp
+        return datetime.fromtimestamp(seconds, timezone.utc).astimezone()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _grok_bot_model_name(value):
+    name = value.strip() if isinstance(value, str) else ""
+    if not name or len(name) > 200 or not name.isprintable() or name in ("-", "—", "–"):
+        return "unknown"
+    return name
+
+
 def _normalize_cursor_usage_events(events, *, bounds=None, grok_bot=False):
     days = {}
     seen_ids = set()
@@ -10313,14 +10331,9 @@ def _normalize_cursor_usage_events(events, *, bounds=None, grok_bot=False):
         client = str(event.get("clientType") or "").strip().lower()
         if client and (client == "sand") != grok_bot:
             continue
-        timestamp = _provider_number(event.get("timestamp"))
+        dt = _cursor_usage_time(event)
         usage = event.get("tokenUsage")
-        if timestamp is None or timestamp <= 0 or not isinstance(usage, dict):
-            continue
-        timestamp_seconds = timestamp / 1000.0 if timestamp > 100_000_000_000 else timestamp
-        try:
-            dt = datetime.fromtimestamp(timestamp_seconds, timezone.utc).astimezone()
-        except (OverflowError, OSError, ValueError):
+        if dt is None or not isinstance(usage, dict):
             continue
         components = {
             "in": _provider_usage_int(usage.get("inputTokens")),
@@ -10341,6 +10354,8 @@ def _normalize_cursor_usage_events(events, *, bounds=None, grok_bot=False):
         cost = cents / 100.0 if cents is not None and cents >= 0 else 0.0
         model_name = event.get("model")
         model_name = model_name.strip() if isinstance(model_name, str) and model_name.strip() else "unknown"
+        if grok_bot:
+            model_name = _grok_bot_model_name(model_name)
         day_key = dt.date().isoformat()
         day = days.setdefault(
             day_key,
@@ -10650,9 +10665,7 @@ def _grok_bot_export_days(path, from_day):
             tokens = sum(counters.values())
             if not tokens:
                 continue
-            model = row["Model"] or ""
-            if not 0 < len(model) <= 200 or not model.isprintable():
-                model = "unknown"
+            model = _grok_bot_model_name(row["Model"])
             target = days.setdefault(day.isoformat(), dict.fromkeys(TOKEN_FIELDS, 0))
             target.setdefault("cost", 0.0)
             target.setdefault("models", {})
@@ -10965,7 +10978,8 @@ def _grok_bot_merge_events(payload, *, expected_identity=None):
         directory = _grok_bot_event_dir(identity)
     else:
         directory = _grok_bot_event_dir()
-    year = date.today().year
+    today = date.today()
+    year = today.year
     events = payload.get("usageEventsDisplay")
     if "usageFetched" in payload:
         fetch = {"status": "unavailable"}
@@ -10975,21 +10989,17 @@ def _grok_bot_merge_events(payload, *, expected_identity=None):
         fetch.update(status="partial", received_events=len(events))
         if reported is not None and reported >= 0:
             fetch["reported_events"] = reported
-        try:
-            start = datetime.fromtimestamp(int(payload.get("usageStartDate")) / 1000)
-        except (TypeError, ValueError, OSError, OverflowError):
-            start = None
-        if start is not None:
+        start = _cursor_usage_time({"timestamp": payload.get("usageStartDate")})
+        if start is not None and start.year == year and start.date() <= today:
             first_full_day = start.date() if start.time() == datetime.min.time() \
                 else start.date() + timedelta(days=1)
             by_day = {}
             seen = set()
             for event in events:
-                try:
-                    moment = datetime.fromtimestamp(int(event.get("timestamp")) / 1000)
-                except (AttributeError, TypeError, ValueError, OSError, OverflowError):
+                moment = _cursor_usage_time(event)
+                if moment is None or moment.year != year or moment < start or moment.date() > today:
                     continue
-                if moment.year != year or moment < start:
+                if str(event.get("clientType") or "").strip().casefold() not in ("", "sand"):
                     continue
                 counters = event.get("tokenUsage")
                 if (not isinstance(counters, dict) or not any(_provider_usage_int(counters.get(k)) for k in
@@ -11069,6 +11079,9 @@ def _grok_bot_merge_events(payload, *, expected_identity=None):
 
 
 def _grok_bot_event_key(event):
+    event_id = event.get("usageEventId")
+    if isinstance(event_id, str) and event_id.strip():
+        return "usage-id:" + event_id
     key = event.get("eventKey")
     return key if isinstance(key, str) and key else json.dumps(event, sort_keys=True, separators=(",", ":"))
 

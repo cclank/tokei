@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=58
+# TOKEI_COLLECTOR_REVISION=59
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -10382,7 +10382,8 @@ def _latest_cached_provider_quota(provider, max_age=None, now_epoch=None, stale=
     return out
 
 
-def _save_provider_quota_cache(provider, marker, quota, fetched_at=None, *, cache_unavailable=False):
+def _save_provider_quota_cache(provider, marker, quota, fetched_at=None, *, cache_unavailable=False,
+                               preserve_fetched_at=False):
     usage = quota.get("usage") if isinstance(quota, dict) else None
     usage_ranges = usage.get("ranges") if isinstance(usage, dict) else None
     has_usage = isinstance(usage_ranges, dict) and any(
@@ -10401,6 +10402,13 @@ def _save_provider_quota_cache(provider, marker, quota, fetched_at=None, *, cach
         providers = root.get("providers")
         if not isinstance(providers, dict):
             providers = {}
+        if preserve_fetched_at:
+            previous = providers.get(provider)
+            if not isinstance(previous, dict) or previous.get("marker") != marker:
+                return
+            fetched_at = _provider_number(previous.get("fetched_at"))
+            if fetched_at is None:
+                return
         providers[provider] = {
             "marker": marker,
             "fetched_at": int(fetched_at if fetched_at is not None else datetime.now().timestamp()),
@@ -11222,6 +11230,7 @@ def _grok_bot_helper_take_result(marker):
     state = _load_json(state_path, {})
     try:
         with open(result_path, "rb") as handle:
+            completed = int(os.fstat(handle.fileno()).st_mtime)
             raw = handle.read(_GROK_BOT_HELPER_MAX_BYTES + 1)
     except OSError:
         return None
@@ -11229,7 +11238,11 @@ def _grok_bot_helper_take_result(marker):
         os.remove(result_path)
     except OSError:
         pass
-    if not isinstance(state, dict) or state.get("marker") != marker:
+    if not marker or not isinstance(state, dict) or state.get("marker") != marker:
+        return None
+    if state.get("mode") == "quota" and (len(raw) > _PROVIDER_QUOTA_MAX_RESPONSE_BYTES
+                                         or not -5 <= _time.time() - completed <= _PROVIDER_QUOTA_TTL):
+        _atomic_write_json(state_path, dict(state, done=True))
         return None
     if len(raw) > _GROK_BOT_HELPER_MAX_BYTES:
         # A smaller request can still deliver recent usage when the initial backfill is too large.
@@ -11243,7 +11256,18 @@ def _grok_bot_helper_take_result(marker):
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
-    return payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    if state.get("mode") == "quota":
+        # The old quota command returns the raw meter without an envelope.
+        # Use completion time, not the time the next collector happens to run.
+        if payload.get("hasNonZeroIncludedLimit") is not False \
+                and _provider_percent(payload.get("usagePercent")) is None:
+            return None
+        return {"quotaFetched": True, "sandUsage": payload, "updated": completed,
+                "_quotaOnly": True}
+    payload.pop("_quotaOnly", None)
+    return payload
 
 
 # 用量事件按天存在额度缓存旁边：今年已有上万条，每次从年初全量拉既慢又会撞上
@@ -11408,19 +11432,23 @@ def _grok_bot_event_key(event):
     return key if isinstance(key, str) and key else json.dumps(event, sort_keys=True, separators=(",", ":"))
 
 
-def _grok_bot_helper_start(marker):
+def _grok_bot_helper_start(marker, *, quota_only=False):
     """后台没在跑就启动一次辅助程序。返回 (是否有一次在跑, 是不是这次启动的)。"""
+    if quota_only and (_IS_WINDOWS or sys.platform != "darwin" or not _provider_quota_enabled("grok_bot")
+                       or marker != _grok_bot_native_marker()):
+        return False, False
     bridge = _windows_native_bridge() if _IS_WINDOWS else None
     helper = bridge.__file__ if bridge else _grok_bot_helper_path()
     if not helper or not marker:
         return False, False
     result_path, state_path = _grok_bot_helper_files()
     state = _load_json(state_path, {})
-    if isinstance(state, dict) and state.get("marker") == marker and not state.get("done") \
-            and _grok_bot_helper_running(state):
+    # The result file is shared. Never let an older account's running helper
+    # publish into a newer account's state.
+    if isinstance(state, dict) and not state.get("done") and _grok_bot_helper_running(state):
         return True, False
     temporary = f"{result_path}.{os.getpid()}.tmp"
-    since = _grok_bot_events_since()
+    since = None if quota_only else _grok_bot_events_since()
     minimum_start = state.get("minimum_start") if isinstance(state, dict) and state.get("marker") == marker else None
     today = date.today()
     year_start = int(datetime(today.year, 1, 1).timestamp() * 1000)
@@ -11428,7 +11456,9 @@ def _grok_bot_helper_start(marker):
         since = max(since or 0, minimum_start)
     else:
         minimum_start = None
-    since_args = '--since "$3"' if since is not None else ""
+    command = "--grok-bot-quota-json" if quota_only else "--grok-bot-data-json"
+    if not quota_only and since is not None:
+        command += ' --since "$3"'
     authorization_snapshot = None
     try:
         os.makedirs(os.path.dirname(result_path) or ".", mode=0o700, exist_ok=True)
@@ -11455,7 +11485,7 @@ def _grok_bot_helper_start(marker):
             process = subprocess.Popen(
                 ["/bin/sh", "-c",
                  'umask 077; trap \'rm -f "$1" "$4"\' EXIT; '
-                 f'"$0" --grok-bot-data-json {since_args} > "$1" && mv -f "$1" "$2"',
+                 f'"$0" {command} > "$1" && mv -f "$1" "$2"',
                  helper, temporary, result_path, str(since or ""), authorization_snapshot or ""],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True, close_fds=True, env=environment)
@@ -11467,11 +11497,12 @@ def _grok_bot_helper_start(marker):
                 pass
         return False, False
     _atomic_write_json(state_path, {"pid": process.pid, "started": int(_time.time()),
+                                   "mode": "quota" if quota_only else "data",
                                    "marker": marker, "minimum_start": minimum_start})
     return True, True
 
 
-def _grok_bot_helper_sand_usage():
+def _grok_bot_helper_sand_usage(*, wait=True):
     """跑完的结果、None（拿不到）或 _GROK_BOT_HELPER_PENDING（后台还在跑，下一轮再取）。"""
     marker = _grok_bot_native_marker()
     payload = _grok_bot_helper_take_result(marker)
@@ -11479,7 +11510,16 @@ def _grok_bot_helper_sand_usage():
         return payload
     result_path, state_path = _grok_bot_helper_files()
     state = _load_json(state_path, {})
-    if isinstance(state, dict) and state.get("marker") == marker and not state.get("done") \
+    if isinstance(state, dict) and state.get("marker") == marker and state.get("mode") == "quota":
+        # One quota-only follow-up per data refresh, including across restarts.
+        # A finished retry was already consumed above. Do not repeat the event
+        # pagination on every scan when only the meter is slow.
+        started = _provider_number(state.get("started"))
+        if not state.get("done") and not _grok_bot_helper_running(state):
+            _atomic_write_json(state_path, dict(state, done=True))
+        if started is not None and 0 <= _time.time() - started < _PROVIDER_QUOTA_TTL // 2:
+            return _GROK_BOT_HELPER_PENDING
+    elif isinstance(state, dict) and state.get("marker") == marker and not state.get("done") \
             and state.get("pid") and not _grok_bot_helper_running(state):
         # 上一次后台跑完了却没留下结果：算一次失败，交给调用方退避
         _atomic_write_json(state_path, dict(state, done=True))
@@ -11487,7 +11527,7 @@ def _grok_bot_helper_sand_usage():
     running, started_now = _grok_bot_helper_start(marker)
     if not running:
         return None
-    if started_now:
+    if started_now and wait:
         deadline = _time.time() + _GROK_BOT_HELPER_WAIT
         while _time.time() < deadline:
             _time.sleep(0.2)
@@ -11673,9 +11713,9 @@ def scan_cursor_quota():
     return fetch_cursor_quota() if _provider_quota_enabled("cursor") else {}
 
 
-def _grok_bot_usage_only_fallback():
-    cached = _latest_cached_provider_quota(
-        "grok_bot", max_age=None, stale=True)
+def _grok_bot_usage_only_fallback(marker=None):
+    cached = _cached_provider_quota("grok_bot", marker, None, stale=True) if marker else \
+        _latest_cached_provider_quota("grok_bot", max_age=None, stale=True)
     usage = cached.get("usage") if isinstance(cached, dict) else None
     ranges = usage.get("ranges") if isinstance(usage, dict) else None
     if not isinstance(ranges, dict) or not any(
@@ -11696,23 +11736,96 @@ def _grok_bot_usage_only_fallback():
 
 
 def _grok_bot_native_result(payload, marker, expected_identity):
+    if not _IS_WINDOWS and payload.get("_quotaOnly") is True:
+        # No event request took place. Keep the current account's usage and its
+        # actual completeness, without rewriting or pruning the event archive.
+        previous = _cached_provider_quota("grok_bot", marker, None) or {}
+        quota = _normalize_grok_bot_quota(payload.get("sandUsage"), updated=payload["updated"],
+                                          source="grok-bot-api")
+        if not quota:
+            if (payload.get("sandUsage") or {}).get("hasNonZeroIncludedLimit") is not False:
+                return {}
+            quota = {"available": False, "windows": [], "details": [], "plan": None,
+                     "account": None, "source": "grok-bot-api", "updated": payload["updated"],
+                     "stale": False}
+        for key in ("usage", "usage_fetch"):
+            if key in previous:
+                quota[key] = previous[key]
+        _save_provider_quota_cache("grok_bot", marker, quota, fetched_at=payload["updated"],
+                                   cache_unavailable=True)
+        return quota
     quota = _grok_bot_provider_data(
         _grok_bot_merge_events(payload, expected_identity=expected_identity),
         updated=payload.get("updated"))
-    if not quota:
-        return {}
     if not quota.get("available") and payload.get("quotaFetched") is False:
         previous = _cached_provider_quota(
             "grok_bot", marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
         if previous and previous.get("available"):
             # The events are retained independently. Keep the quota sample's
             # timestamp and cache expiry when only the event request succeeded.
-            previous["usage"] = quota["usage"]
+            if "usage" in quota:
+                previous["usage"] = quota["usage"]
             if "usage_fetch" in quota:
                 previous["usage_fetch"] = quota["usage_fetch"]
             return previous
+    if not quota:
+        return {}
     _save_provider_quota_cache("grok_bot", marker, quota)
     return quota
+
+
+def _fetch_grok_bot_native_quota(marker, windows_identity):
+    # Always consume a completed job, including when there is still a recent
+    # usage-only cache entry or a retry cooldown.
+    payload = _grok_bot_helper_take_result(marker)
+    if payload is None:
+        cached = _cached_provider_quota("grok_bot", marker, _PROVIDER_QUOTA_TTL // 2)
+        if cached:
+            return cached
+        recent = _provider_quota_recent_attempt_result("grok_bot", marker, _PROVIDER_QUOTA_TTL)
+        if recent == "empty":
+            return {}
+        fallback = _cached_provider_quota(
+            "grok_bot", marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
+        if not fallback and not _IS_WINDOWS:
+            fallback = _grok_bot_usage_only_fallback(marker)
+        if recent:
+            return fallback
+        # Refresh halfway through the TTL. A cached reading, even a stale
+        # one, should never hold the rest of the collector for the helper.
+        payload = _grok_bot_helper_sand_usage(wait=False) if fallback else _grok_bot_helper_sand_usage()
+        if payload is _GROK_BOT_HELPER_PENDING:
+            return _cached_provider_quota("grok_bot", marker, _PROVIDER_QUOTA_TTL) or fallback
+        if payload is None:
+            _save_provider_quota_attempt("grok_bot", marker)
+            return fallback
+    # A grant may have changed while the helper was in flight. In that case
+    # neither the payload nor the previous account's cache is a valid result.
+    if _IS_WINDOWS:
+        if windows_identity is None or windows_identity != _grok_bot_authorized_identity():
+            return {}
+    elif sys.platform == "darwin" and marker != _grok_bot_native_marker():
+        return {}
+    quota = _grok_bot_native_result(payload, marker, windows_identity)
+    if (not _IS_WINDOWS and sys.platform == "darwin"
+            and payload.get("quotaFetched") is False and payload.get("usageFetched") is True
+            and isinstance(payload.get("usageEventsDisplay"), list)):
+        # A successful event request proves this helper could read its own
+        # credential. Older helpers have a fixed 4s meter timeout. Retry only
+        # that request, without replacing the helper or pulling events again.
+        if quota.get("available") and quota.get("stale"):
+            _save_provider_quota_cache("grok_bot", marker, quota, preserve_fetched_at=True)
+        running, _ = _grok_bot_helper_start(marker, quota_only=True)
+        if not running:
+            _save_provider_quota_attempt("grok_bot", marker)
+        return quota
+    if quota:
+        return quota
+    if payload.get("quotaFetched") is True or "quotaFetched" not in payload:
+        _save_provider_quota_attempt("grok_bot", marker, result="empty")
+        return {}
+    _save_provider_quota_attempt("grok_bot", marker)
+    return _cached_provider_quota("grok_bot", marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
 
 
 def fetch_grok_bot_quota(session=None):
@@ -11724,55 +11837,27 @@ def fetch_grok_bot_quota(session=None):
         windows_identity = _grok_bot_authorized_identity()
         if windows_identity is None:
             return None
-    native_fallback = None if _IS_WINDOWS else _latest_cached_provider_quota(
-        "grok_bot", _PROVIDER_QUOTA_FALLBACK_TTL, stale=True) \
-        or _grok_bot_usage_only_fallback()
+    native_fallback = None
     if not _IS_WINDOWS and os.environ.get("TOKEI_GROK_BOT_HELPER_BLOCKED") == "1":
-        return native_fallback
+        return _latest_cached_provider_quota("grok_bot", _PROVIDER_QUOTA_FALLBACK_TTL, stale=True) \
+            or _grok_bot_usage_only_fallback()
     if session is None:
         account_id = _grok_bot_active_account_id()
         authorization_generation = _grok_bot_authorization_generation()
         if sys.platform == "darwin" and (not account_id or authorization_generation is None):
             # 授权标记缺失时仅展示历史缓存；由用户在设置中主动授权，后台不试探钥匙串。
-            return native_fallback
+            return _latest_cached_provider_quota("grok_bot", _PROVIDER_QUOTA_FALLBACK_TTL, stale=True) \
+                or _grok_bot_usage_only_fallback()
         if account_id and authorization_generation is not None:
             native_marker = _provider_credential_marker(
                 "grok-bot-account-v1", account_id, authorization_generation)
-            cached = _cached_provider_quota(
-                "grok_bot", native_marker, _PROVIDER_QUOTA_TTL)
-            if cached:
-                finished = _grok_bot_helper_take_result(native_marker)
-                fresh = _grok_bot_native_result(finished, native_marker, windows_identity) \
-                    if finished is not None else None
-                if fresh:
-                    return fresh
-                # 过了一半有效期就在后台先续上，过期那一刻已经有新结果，不留空档
-                if _cached_provider_quota("grok_bot", native_marker, _PROVIDER_QUOTA_TTL // 2) is None:
-                    _grok_bot_helper_start(native_marker)
-                return cached
-            native_fallback = _cached_provider_quota(
-                "grok_bot", native_marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True) \
-                or native_fallback
-            recent_attempt = _provider_quota_recent_attempt_result(
-                "grok_bot", native_marker, _PROVIDER_QUOTA_TTL)
-            if recent_attempt == "empty":
-                return {}
-            if recent_attempt is None:
-                payload = _grok_bot_helper_sand_usage()
-                if payload is _GROK_BOT_HELPER_PENDING:
-                    return native_fallback   # 后台还在拉，先用上一次的结果
-                if payload is not None:
-                    quota = _grok_bot_native_result(payload, native_marker, windows_identity)
-                    if quota:
-                        return quota
-                    if payload.get("quotaFetched") is True or "quotaFetched" not in payload:
-                        _save_provider_quota_attempt(
-                            "grok_bot", native_marker, result="empty")
-                        return {}
-                _save_provider_quota_attempt("grok_bot", native_marker)
+            native_fallback = _fetch_grok_bot_native_quota(native_marker, windows_identity)
+            if _IS_WINDOWS or sys.platform == "darwin" or native_fallback:
+                return native_fallback
 
-        if sys.platform == "darwin":
-            return native_fallback  # 自身助手失效时不转而访问其他应用的钥匙串。
+    if not _IS_WINDOWS:
+        native_fallback = _latest_cached_provider_quota(
+            "grok_bot", _PROVIDER_QUOTA_FALLBACK_TTL, stale=True) or _grok_bot_usage_only_fallback()
 
     if _IS_WINDOWS:
         # 查询 Grok Bot 自身账号；没有授权时不借用其他应用的账号。

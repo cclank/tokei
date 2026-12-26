@@ -27,6 +27,9 @@ public enum GrokBotQuotaBridge {
     private static let usageURL = URL(
         string: "https://api2.cursor.sh/aiserver.v1.DashboardService/GetFilteredUsageEvents"
     )!
+    // Both requests may need a new HTTPS connection. Four seconds was often
+    // shorter than connection setup alone, before the quota POST was sent.
+    static let requestTimeout: TimeInterval = 10
     private static let maxResponseBytes = 2 * 1024 * 1024
     private static let maxUsageResponseBytes = 16 * 1024 * 1024
     private static let usagePageSize = 1_000
@@ -178,7 +181,7 @@ public enum GrokBotQuotaBridge {
             url: quotaURL,
             body: [:],
             credential: credential,
-            timeout: 4,
+            timeout: requestTimeout,
             maxBytes: maxResponseBytes
         )
     }
@@ -220,7 +223,7 @@ public enum GrokBotQuotaBridge {
                     "clientType": "sand",
                 ],
                 credential: credential,
-                timeout: 10,
+                timeout: requestTimeout,
                 maxBytes: maxUsageResponseBytes
             ), let rawEvents = response["usageEventsDisplay"] as? [[String: Any]] else {
                 return nil

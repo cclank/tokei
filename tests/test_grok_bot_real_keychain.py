@@ -93,7 +93,7 @@ class GrokBotRealKeychainTests(unittest.TestCase):
         env = dict(os.environ, HOME=str(root), TOKEI_AUTO_PRICING="0",
                    TOKEI_TEST_KEYCHAIN=str(keychain), TOKEI_TEST_SERVICE=service,
                    TOKEI_TEST_READ_STATUS=str(status_path), TOKEI_GROK_BOT_AUTH_MARKER=str(marker),
-                   TOKEI_GROK_BOT_SECRETS=str(secrets),
+                   TOKEI_GROK_BOT_SECRETS=str(secrets), TOKEI_GROK_BOT_QUOTA="1",
                    TOKEI_GROK_BOT_PERSISTENT_HELPER=str(helpers["v1.0.47"]),
                    TOKEI_GROK_BOT_BUNDLED_HELPER=str(helpers["current"]),
                    TOKEI_GROK_BOT_HELPER=str(helpers["v1.0.47"]), TOKEI_GROK_BOT_HELPER_BLOCKED="0")
@@ -118,7 +118,7 @@ class GrokBotRealKeychainTests(unittest.TestCase):
                 usage.PROVIDER_QUOTA_CACHE = str(root / "quota.json")
                 # Every read goes through the shipping collector's subprocess
                 # wrapper, including its protection of the original grant.
-                def read(name, expected_success=True, helper=None):
+                def read(name, expected_success=True, helper=None, *, quota_only=False):
                     status_path.unlink(missing_ok=True)
                     Path(usage._grok_bot_helper_files()[0]).unlink(missing_ok=True)
                     processes = []
@@ -131,7 +131,9 @@ class GrokBotRealKeychainTests(unittest.TestCase):
 
                     with mock.patch.dict(os.environ, {"TOKEI_GROK_BOT_HELPER": str(helper or helpers["v1.0.47"])}), \
                             mock.patch.object(usage.subprocess, "Popen", side_effect=spawn):
-                        self.assertEqual(usage._grok_bot_helper_start(name), (True, True))
+                        scope = usage._grok_bot_native_marker()
+                        self.assertIsNotNone(scope)
+                        self.assertEqual(usage._grok_bot_helper_start(scope, quota_only=quota_only), (True, True))
                     began = time.monotonic()
                     try:
                         self.assertEqual(processes[0].wait(timeout=8), 0 if expected_success else 2)
@@ -139,6 +141,10 @@ class GrokBotRealKeychainTests(unittest.TestCase):
                         if processes[0].poll() is None:
                             os.killpg(processes[0].pid, signal.SIGKILL)
                             processes[0].wait(timeout=5)
+                    if quota_only and expected_success:
+                        meter = usage._grok_bot_helper_take_result(scope)
+                        self.assertTrue(meter["_quotaOnly"])
+                        self.assertEqual(meter["sandUsage"]["usagePercent"], 25)
                     status = int(status_path.read_text())
                     self.assertEqual(status == 0, expected_success)
                     if not expected_success:
@@ -156,8 +162,10 @@ class GrokBotRealKeychainTests(unittest.TestCase):
 
                 self.assertEqual(resolve(helpers["v1.0.47"])["helper"], str(helpers["v1.0.47"]))
                 read("authorized-before-upgrade")
+                read("legacy-quota-retry", quota_only=True)
                 self.command([admin, "lock", keychain, service])
                 read("locked-keychain", expected_success=False)
+                read("locked-quota-retry", expected_success=False, quota_only=True)
                 self.command([admin, "unlock", keychain, service])
                 read("unlock-reuses-existing-grant")
                 for attempt in range(3):
@@ -173,6 +181,7 @@ class GrokBotRealKeychainTests(unittest.TestCase):
                 current_acl = self.command([admin, "acl", current_keychain, service])
                 with mock.patch.dict(os.environ, {"TOKEI_TEST_KEYCHAIN": str(current_keychain)}):
                     read("current-helper-authorized", helper=helpers["current"])
+                    read("current-quota-retry", helper=helpers["current"], quota_only=True)
                     self.command([admin, "lock", current_keychain, service])
                     read("current-helper-locked", expected_success=False, helper=helpers["current"])
                     self.command([admin, "unlock", current_keychain, service])
@@ -238,9 +247,10 @@ class GrokBotRealKeychainTests(unittest.TestCase):
             return base64.b64encode(b"v10" + cipher.update(padded) + cipher.finalize()).decode()
 
         claims = base64.urlsafe_b64encode(json.dumps({"sub": "fixture-user", "exp": int(time.time()) + 7200}).encode()).decode().rstrip('=')
+        account = "a" * 64  # Same account-ID format as the desktop index.
         path.write_text(json.dumps({"cursor-machine-id": encrypted("fixture-machine"),
-                                   "cursor-accounts": json.dumps({"active": "fixture-account", "accounts": {
-                                       "fixture-account": {"cursor-access-token": encrypted("e30." + claims + ".fixture")}}})}))
+                                   "cursor-accounts": json.dumps({"active": account, "accounts": {
+                                       account: {"cursor-access-token": encrypted("e30." + claims + ".fixture")}}})}))
 
 
 if __name__ == "__main__":

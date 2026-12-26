@@ -23,14 +23,16 @@ func integrationKeychainRead(_ original: CFDictionary, _ output: UnsafeMutablePo
 #if TOKEI_GROK_BOT_KEYCHAIN_TEST
         GrokBotQuotaBridge.copyKeychainItem = integrationKeychainRead
 #endif
-        if CommandLine.arguments.contains("--grok-bot-data-json") {
+        let quotaOnly = CommandLine.arguments.contains("--grok-bot-quota-json")
+        if quotaOnly || CommandLine.arguments.contains("--grok-bot-data-json") {
             // Exercise the real credential path, replacing only the HTTP request
             // with a synthetic response so no credentials leave this test host.
             guard GrokBotQuotaBridge.integrationCredentialRead() else { exit(2) }
-            let result: [String: Any] = [
+            let meter: [String: Any] = ["hasNonZeroIncludedLimit": true, "usagePercent": 25]
+            let result: [String: Any] = quotaOnly ? meter : [
                 "quotaFetched": true, "usageFetched": false,
                 "updated": Int(Date().timeIntervalSince1970),
-                "sandUsage": ["hasNonZeroIncludedLimit": true, "usagePercent": 25],
+                "sandUsage": meter,
             ]
             FileHandle.standardOutput.write(try! JSONSerialization.data(withJSONObject: result))
             return

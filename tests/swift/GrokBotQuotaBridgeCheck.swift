@@ -7,6 +7,7 @@ import LocalAuthentication
 struct GrokBotQuotaBridgeCheck {
     static func main() {
         if GrokBotQuotaBridge.runIfRequested() { return }
+        precondition(GrokBotQuotaBridge.requestTimeout == 10)
         checkKeychainInteractionPolicy()
         checkFailedReadsPreserveAuthorization()
         let encoded = "djEwWQZAlsI15AYVuYhxWuDnjtvLtdxVhAFCrSG6HezmEw0="

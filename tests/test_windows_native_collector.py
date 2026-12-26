@@ -110,6 +110,18 @@ class WindowsCollectorTests(unittest.TestCase):
             self.assertEqual(quotas["grok_bot"], {})
             self.assertEqual(cache, original)
 
+    def test_late_partial_response_does_not_return_previous_windows_account_quota(self):
+        response = {"quotaFetched": False, "usageFetched": True, "usageEventsDisplay": []}
+        for identity in (None, ("account-b", "profile")):
+            with self.subTest(identity=identity), mock.patch.object(U, "_IS_WINDOWS", True), \
+                    mock.patch.object(U, "_grok_bot_helper_take_result", return_value=response), \
+                    mock.patch.object(U, "_grok_bot_authorized_identity", return_value=identity), \
+                    mock.patch.object(U, "_cached_provider_quota") as cache, \
+                    mock.patch.object(U, "_grok_bot_helper_start") as launch:
+                self.assertEqual(U._fetch_grok_bot_native_quota("old", ("account-a", "profile")), {})
+                cache.assert_not_called()
+                launch.assert_not_called()
+
     def test_disabled_grok_history_never_loads_credentials_or_authorization(self):
         with mock.patch.object(U, "_IS_WINDOWS", True), \
                 mock.patch.object(U, "_provider_quota_enabled", return_value=False), \

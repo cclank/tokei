@@ -127,6 +127,37 @@ class ClaudeSideUsageTests(unittest.TestCase):
         self.assertEqual(list(usage["models"]), [logged])
         self.assertEqual((usage["in"], usage["out"], usage["cr"]), (360, 30, 3000))
 
+    def test_upgrade_rebuilds_idle_alias_totals_and_quota_without_rereading_logs(self):
+        # #185: five responses followed by a cumulative provider-prefixed snapshot.
+        logged = "deepseek-v4-1-flash-1214"
+        route = "volcengine/DeepSeek-V4.1-Flash-1214"
+        path = self.write("project/s.jsonl", [
+            *(assistant(f"req-{i}", self.now, model=logged, inp=70_900, out=300, cr=282_800)
+              for i in range(5)),
+            cost_state("s", {route: {"in": 354_500, "out": 1_500, "cr": 1_414_000}}),
+        ])
+        with mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(self.root / "cache.json")), \
+             mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            self.cache["_pricing_fingerprint"] = USAGE._PRICING_FINGERPRINT
+            # Previously the unchanged summary could even promote the inflated
+            # counters to a newer ledger version.
+            with mock.patch.object(USAGE, "_model_merge_key", side_effect=lambda name: name), \
+                 mock.patch.object(USAGE, "_CLAUDE_ACCOUNTING_VERSION", 3):
+                self.assertEqual(USAGE.token_total(self.scan()), 3_540_000)
+                USAGE._save_scan_cache(self.cache)
+            with mock.patch.object(USAGE, "_claude_read_entry", side_effect=AssertionError):
+                for _ in range(2):
+                    self.cache = USAGE._load_scan_cache(scan_summary=True)
+                    result = self.scan("today")
+                    self.assertEqual(USAGE.token_total(result), 1_770_000)
+                    self.assertEqual(list(result["models"]), [logged])
+                    rows = USAGE._quota_claude_events(self.cache)
+                    self.assertEqual((len(rows), sum(r[2] for r in rows)), (5, 1_770_000))
+                    USAGE._save_scan_cache(self.cache)
+            path.unlink()
+            self.cache = USAGE._load_scan_cache(scan_summary=True)
+            self.assertEqual(USAGE.token_total(self.scan()), 1_770_000)
+
     def test_cost_state_keeps_different_model_versions_apart(self):
         self.write("project/versions.jsonl", [
             assistant("m1", self.now, model="deepseek-v4.1-flash-1017", inp=100),

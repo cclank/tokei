@@ -1442,7 +1442,10 @@ _CLAUDE_QUOTA_VIEW = "quota-claude-v2"
 
 
 def _claude_view_zone():
-    return [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone]
+    # Day totals and quota runs depend on both the local day and the accounting
+    # rules. Rebuild them together from canonical events on a version change.
+    return [_local_timezone_name(), list(_time.tzname), _time.timezone, _time.altzone,
+            _CLAUDE_ACCOUNTING_VERSION]
 
 
 _SCAN_PART_NAME = re.compile(r"[A-Za-z0-9_.-]+\.[0-9a-f]{16}\.json")
@@ -3127,7 +3130,8 @@ def _dedupe_claude_events(file_events):
 
 
 _CLAUDE_SIDE_FIELDS = ("in", "out", "cr", "cw", "cw5", "cw1", "ws")
-_CLAUDE_ACCOUNTING_VERSION = 3
+# v3 could keep a pre-alias summary in an unchanged shard and mark it as current.
+_CLAUDE_ACCOUNTING_VERSION = 4
 
 
 def _claude_normalize_cost_usage(usage, spelling=None):

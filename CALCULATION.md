@@ -550,6 +550,16 @@ cost = non_cached_input/1M × price_in
 
 Pi 优先使用会话 JSONL 中的 `usage.cost.total`；OpenCode 优先读取 SQLite `message.data` 中的 `cost` 字段，旧版 JSON 文件同口径。若 Pi 成本字段缺失，或 OpenCode 成本为 0 且模型能匹配价格表，则按统一价格表用 input/output/cache_read/cache_write 回退估算。
 
+Pi 经 Magpie 请求 `group/…` 时，Tokei 只在本机按路由组、响应 ID 摘要和会话 ID 核对
+`~/.config/magpie/usage.jsonl` 中 `agent` 为 `pi` 的记录。会话头 `id` 对应网关的
+`session` / `native_session`；同一响应优先采用同会话记录，没有会话标识时仅在唯一匹配时采纳，
+冲突不会按最后一行覆盖。网关的 `served` 优先于 `model`，裸模型名按网关 `provider` 补前缀后
+与既有模型写法归并；只有能落到价目表的模型才会被采纳，并按该实际模型的单价估算费用，
+不使用 Pi 原本按路由组名记下的成本。首次查找最多读取最近 16 MiB，日志追加时只读增量和
+少量重叠记录。缺响应 ID、缺记录、会话不匹配、冲突或模型未识别时仍保留 Token，显示
+「路由模型未识别」，该部分不计入估算费用。日志轮转不会清除已经确认的历史归属。
+Pi parser 7 会在旧缓存出现 `group/…` 时重新核对网关记录。
+
 ### Grok Build 成本
 
 新版会话优先使用 `costUsdTicks`，每美元为 100 亿 ticks。缺失该字段时按已识别模型的 API

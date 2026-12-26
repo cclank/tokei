@@ -54,6 +54,16 @@ class AntigravityWeekSyncTests(unittest.TestCase):
              mock.patch.object(U, "_load_tokei_config", return_value=cfg):
             return U._quota_antigravity_cycles(payload, {}, anchors, when or self.now, devices=devices)
 
+    def test_invalid_rows_never_inflate_usage_or_export_a_partial_week(self):
+        for index, value in ((2, True), (3, 0.25), (4, 100_000_001), (5, -1)):
+            with self.subTest(index=index):
+                a = self.fixture(0, 2)
+                a[2][f"{1:032x}"][index] = value
+                local, = self.cycles(a)
+                self.assertEqual(local["tokens"], 100_000_000)
+                self.assertTrue(local["approx"])
+                self.assertFalse(self.snapshot("A", a)[U._AG_WEEK_KEY])
+
     def test_both_views_keep_local_and_project_one_account_reading(self):
         a = self.fixture(0, 2, used=19, lag=150)
         b = self.fixture(2, 6)

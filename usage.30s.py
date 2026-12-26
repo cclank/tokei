@@ -25803,11 +25803,21 @@ def _quota_antigravity_cycles(payload, cache, anchors, now, *, devices=(), expor
     price_for = lru_cache(maxsize=None)(gemini_price)
     for identity, row in rows.items():
         if not isinstance(row, list) or len(row) != 6:
+            share_weeks = False
             continue
         stamp, model, inp, out, cached, thoughts = row
+        # This runs for every retained request, even when device sync is off.
+        # Avoid allocating an iterator and tuple per event. JSON booleans are
+        # not valid counters and a cache read is a subset of the input.
         if (type(stamp) is not int or not isinstance(model, str)
-                or any(type(n) is not int or not 0 <= n <= _ANTIGRAVITY_MAX_TOKENS
-                       for n in (inp, out, cached, thoughts)) or cached > inp):
+                or type(inp) is not int or not 0 <= inp <= _ANTIGRAVITY_MAX_TOKENS
+                or type(out) is not int or not 0 <= out <= _ANTIGRAVITY_MAX_TOKENS
+                or type(cached) is not int or not 0 <= cached <= inp
+                or type(thoughts) is not int or not 0 <= thoughts <= _ANTIGRAVITY_MAX_TOKENS):
+            if type(stamp) is int:
+                unknown.append(stamp)
+            else:
+                share_weeks = False
             continue
         if inp + out + thoughts == 0:
             continue
@@ -25816,7 +25826,8 @@ def _quota_antigravity_cycles(payload, cache, anchors, now, *, devices=(), expor
             unknown.append(stamp)
             continue
         pools[pool].append((stamp, inp + out + thoughts,
-                            _gemini_event_cost(price_for(model), inp, out, cached, thoughts), identity))
+                            _gemini_event_cost(price_for(model), inp, out, cached, thoughts),
+                            identity if share_weeks else None))
     # Prefix sums keep a year's cycle history linear in the number of events.
     import bisect
     indexes = {}

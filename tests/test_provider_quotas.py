@@ -440,6 +440,35 @@ class ProviderQuotaTests(unittest.TestCase):
             headers={"Authorization": "Bearer secret"}, include_http_status=True), (302, {}))
         self.assertEqual(leaked, [])
 
+    def test_cursor_protected_login_returns_status_only_without_auth_or_stale_data(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(USAGE, "_cursor_app_auth_paths", return_value=[str(Path(tmp, "state.vscdb"))]), \
+             mock.patch.object(USAGE, "_provider_config_string", return_value=None), \
+             mock.patch.object(USAGE, "_decode_jwt_claims") as decode, \
+             mock.patch.object(USAGE, "_provider_json_request") as request, \
+             mock.patch.object(USAGE, "_cached_cursor_quota") as read_cache, \
+             mock.patch.object(USAGE, "_provider_credential_marker") as marker, \
+             mock.patch.object(USAGE, "_provider_quota_enabled", return_value=True):
+            db = Path(tmp, "state.vscdb")
+            with closing(sqlite3.connect(db)) as connection:
+                connection.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+                self.assertEqual(USAGE.scan_cursor_quota(), {})
+                for token in ("cursor-safe-storage:v1:private.fixture.never-display",
+                              b"cursor-safe-storage:v1:private"):
+                    connection.execute("INSERT OR REPLACE INTO ItemTable VALUES (?, ?)",
+                                       ("cursorAuth/accessToken", token))
+                    connection.commit()
+                    self.assertIsNone(USAGE._cursor_app_session(str(db)))
+                    self.assertEqual(USAGE.scan_cursor_quota(), {"available": False, "status": "protected_login"})
+            for action in (decode, request, read_cache, marker):
+                action.assert_not_called()
+
+    def test_cursor_quota_disabled_does_not_check_login_format(self):
+        with mock.patch.object(USAGE, "_provider_quota_enabled", return_value=False), \
+             mock.patch.object(USAGE, "_cursor_app_session") as session:
+            self.assertEqual(USAGE.scan_cursor_quota(), {})
+        session.assert_not_called()
+
     def test_cursor_reads_app_auth_and_maps_usage_summary(self):
         token = _jwt({
             "sub": "auth0|cursor-user",

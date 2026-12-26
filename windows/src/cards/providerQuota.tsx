@@ -254,6 +254,7 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
       const quota = quotaOf(ctx, config.key);
       const r = usageOf(ctx);
       if (isBuild) return totalTokens(r) > 0 || (r.requests ?? 0) > 0 ||
+        quota.status === "protected_login" ||
         Boolean(quota.available && (quota.windows?.length || quota.details?.length));
       return Boolean(quota.available) || totalTokens(r) > 0;
     },
@@ -286,7 +287,9 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
               <ProviderQuotaContent quota={quota} tint={config.tint} expiresAtReset={isBuild} />
             </>
           ) : (
-            !hasUsage && <SetupHint text={config.setupHint()} />
+            !hasUsage && <SetupHint text={isBuild && quota.status === "protected_login"
+              ? L("桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。")
+              : config.setupHint()} />
           )}
         </VStack>
       );

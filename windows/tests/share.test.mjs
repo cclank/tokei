@@ -65,6 +65,17 @@ test("provider account lines stay shareable without inflating local overview tot
   assert.equal(share.shareTotals(lines.filter(line => line.id !== "claude")).tokens, 0);
 });
 
+test("protected desktop login shows an explanation without offering a misleading retry or share", () => {
+  const view = ctx({ cursor: { available: false, status: "protected_login" } });
+  assert.equal(cursorCard.active(view), true);
+  assert.equal(cursorCard.copyable(view), false);
+  assert.equal(cursorCard.presentation(view), "compact");
+  const html = renderToStaticMarkup(cursorCard.render(view));
+  assert.match(html, /无需重新登录/);
+  assert.doesNotMatch(html, /请先登录|0%|NaN/);
+  assert.equal(cursorCard.active(ctx({ cursor: {} })), false);
+});
+
 test("Build quota survives an empty day, expires at reset and is separate from CLI usage", () => {
   const window = { id: "cursor-weekly", title: "共享周剩余", used_pct: 30.6, reset: Date.now() / 1000 + 600 };
   const quota = { available: true, windows: [window], plan: "Premium" };

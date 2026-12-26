@@ -10532,16 +10532,22 @@ def _cursor_app_auth_paths():
         os.path.join(APPDATA, "Cursor", "User", "globalStorage", "state.vscdb"))
 
 
-def _cursor_app_session(path=None, now_epoch=None):
+def _cursor_app_session(path=None, now_epoch=None, *, unavailable=None):
     db_path = path or _first_existing_file(_cursor_app_auth_paths())
     if not db_path or not os.path.isfile(db_path):
         return None
     try:
         connection = _sqlite_open_readonly(db_path, timeout=0.25)
-        row = connection.execute(
-            "SELECT value FROM ItemTable WHERE key = ? LIMIT 1",
-            ("cursorAuth/accessToken",)).fetchone()
-        connection.close()
+        try:
+            # Only return the format marker for a protected desktop login.
+            # No encrypted material is needed to show the compatibility notice.
+            prefix = "cursor-safe-storage:v1:"
+            row = connection.execute(
+                "SELECT CASE WHEN instr(trim(CAST(value AS TEXT)), ?) = 1 "
+                "THEN ? ELSE value END FROM ItemTable WHERE key = ? LIMIT 1",
+                (prefix, prefix, "cursorAuth/accessToken")).fetchone()
+        finally:
+            connection.close()
     except sqlite3.Error:
         return None
     if not row:
@@ -10552,6 +10558,10 @@ def _cursor_app_session(path=None, now_epoch=None):
     if not isinstance(token, str) or not token.strip():
         return None
     token = token.strip()
+    if token.startswith(prefix):
+        if unavailable is not None:
+            unavailable.update(available=False, status="protected_login")
+        return None
     claims = _decode_jwt_claims(token) or {}
     subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
     user_id = subject.rsplit("|", 1)[-1] if subject else None
@@ -10596,9 +10606,9 @@ def _cursor_cookie_session(cookie):
     }
 
 
-def _cursor_session():
+def _cursor_session(*, unavailable=None):
     manual = _provider_config_string("TOKEI_CURSOR_COOKIE", "cursor_cookie")
-    return _cursor_cookie_session(manual) if manual else _cursor_app_session()
+    return _cursor_cookie_session(manual) if manual else _cursor_app_session(unavailable=unavailable)
 
 
 def _cursor_plan_name(raw):
@@ -11598,9 +11608,10 @@ def _cached_cursor_quota(marker, max_age, *, stale=False):
 
 
 def fetch_cursor_quota(session=None, force=False):
-    session = session or _cursor_session()
+    unavailable = {}
+    session = session or _cursor_session(unavailable=unavailable)
     if not session:
-        return {}
+        return unavailable
     # Older cached account totals may contain Bot events.
     marker = _provider_credential_marker("cursor-usage-v2", session["marker"])
     if not force:

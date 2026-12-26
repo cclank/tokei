@@ -1148,3 +1148,4 @@
 "%@ 总量 · 多设备会话" = "%@ · Synced sessions";
 "按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。" = "Sessions and retained history on your devices for the selected dates may differ from your Codex account total.";
 "Claude Desktop 仅统计本机留有日期和 Token 计数的回复。" = "Claude Desktop totals cover only locally saved replies with dates and token counts.";
+"桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。" = "The desktop app encrypts your sign-in details. Account quota and usage are unavailable. You don’t need to sign in again.";

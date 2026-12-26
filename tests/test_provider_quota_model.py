@@ -72,6 +72,8 @@ class ProviderQuotaModelTests(unittest.TestCase):
 
         self.assertIn("active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0", cursor_card)
         self.assertIn("u.cursor.available && (!u.cursor.windows.isEmpty || !u.cursor.details.isEmpty)", cursor_card)
+        self.assertIn('u.cursor.status == "protected_login"', cursor_card)
+        self.assertIn("无需重新登录", cursor_card)
         self.assertIn('L("Grok Build 账号")', cursor_card)
         self.assertIn('expiresAtReset: isBuild', source)
 

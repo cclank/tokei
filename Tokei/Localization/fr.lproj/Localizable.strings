@@ -1023,3 +1023,4 @@
 "%@ 总量 · 多设备会话" = "%@ · Sessions synchronisées";
 "按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。" = "Le total des sessions et de l’historique conservé sur vos appareils pour ces dates peut différer du cumul du compte Codex.";
 "Claude Desktop 仅统计本机留有日期和 Token 计数的回复。" = "Claude Desktop ne compte que les réponses locales datées avec des compteurs de tokens.";
+"桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。" = "L’application chiffre vos données de connexion. Le quota et la consommation du compte sont indisponibles. Inutile de vous reconnecter.";

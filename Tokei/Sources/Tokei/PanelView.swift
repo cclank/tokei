@@ -810,6 +810,7 @@ struct PanelView: View {
                          content: AnyView(geminiBlock(geminiRange, profiles: u.gemini.profiles ?? [], quota: u.antigravity))),
             ToolCardItem(id: "cursor", name: L("Grok Build 账号"), visible: showCursor,
                          active: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0 ||
+                             u.cursor.status == "protected_login" ||
                              (u.cursor.available && (!u.cursor.windows.isEmpty || !u.cursor.details.isEmpty)),
                          tint: Theme.cursor,
                          presentation: cursorUsage.totalTokens > 0 || cursorUsage.requests > 0 ? .standard : .compactStatus,
@@ -817,7 +818,9 @@ struct PanelView: View {
                             L("Grok Build 账号"), quota: u.cursor, usage: cursorUsage,
                             modelsOpen: $cursorModelsOpen, tint: Theme.cursor,
                             toolID: "cursor",
-                            setupHint: L("请先登录 Grok Build 桌面端（原 Cursor）。")))),
+                            setupHint: u.cursor.status == "protected_login"
+                                ? L("桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。")
+                                : L("请先登录 Grok Build 桌面端（原 Cursor）。")))),
             ToolCardItem(id: "zed", name: "Zed", visible: showZed, active: showZed,
                          tint: Theme.zed, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(

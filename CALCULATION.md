@@ -75,6 +75,33 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 被清理，采集器会用上次已扫描、已去重的会话统计补记遗漏，主额度和 Reserve 分开保留。
 同一会话移到归档后仍以现存记录为准。未扫描过的调用无法从已删除的日志中恢复。
 
+#### Codex 账号对账
+
+用量卡片的「本机会话」统计所选日期内本机采到的会话和保留历史。「多设备会话」
+表示有同步设备为这段时间贡献了 Token。5 小时、周和月的百分比来自额度读数，
+不能用来反推 Token 数。Codex 个人资料中的累计值按当前账号统计，范围可能不同。
+
+在仓库根目录可按需运行独立的只读脚本。第一条仅读取本机账本和上次卡片快照。
+第二条需 macOS、Python 3.11+ 和已登录的 ChatGPT 内置 Codex。第三条适合已有
+[Codex 官方账号用量响应](https://learn.chatgpt.com/docs/app-server#7-token-usage-chatgpt)的用户，
+支持完整的 JSON 响应或其中的 `result` 对象，文件名也可用 `-` 从标准输入读取。
+
+```sh
+python3 scripts/codex_usage_audit.py
+python3 scripts/codex_usage_audit.py --account
+python3 scripts/codex_usage_audit.py --account-json usage.json --json
+```
+
+只有手动指定 `--account` 才会校验并启动 ChatGPT 内置的签名 CLI，通过标准输入输出
+请求一次 `account/usage/read`。脚本不读取登录令牌、不创建会话、不在后台轮询，
+也不会把账号读数写入 Tokei 账本或同步仓库。使用自定义服务、钥匙串凭据配置等环境时
+请用离线方式。逐日数字会反映个人使用习惯，请勿公开完整输出或原始账号响应。
+
+对账按本机普通用量加 Reserve 计算，不含同步设备。若本机卡片与账本的历史部分相符，
+采用较新的当日用量。加 `--json` 可查看每日差额（账号减本机），单边缺失为 `null`。
+账号日统计的边界可能与本机时区不同。首个有差异的共同日期仅供查找线索，
+无法据此确定首次漏计时间。缺失的历史不会自动分摊或补写到某一天。
+
 Codex 的子代理和分叉 rollout 可能重放父任务历史。Tokei 使用 `session_meta.id`
 识别当前会话,再从 `forked_from_id` 或
 `source.subagent.thread_spawn.parent_thread_id` 找到父会话,并用

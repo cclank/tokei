@@ -23,6 +23,17 @@ test("enterprise monthly-only allowance is visible without usage or a weekly pre
   assert.doesNotMatch(html, /5h 剩余|周剩余|本周期已花|暂未获取到额度数据/);
 });
 
+test("Codex identifies local session totals separately from the account allowance", () => {
+  const html = render({ p5: 9, ranges: { today: {
+    in: 25, cached: 100, out: 10, reason: 5, cost: 0, hit: 80, sessions: 1,
+  } } });
+  assert.match(html, /今日 总量 · 本机会话/);
+  assert.match(html, /已保存历史/);
+  assert.match(html, />135<\/span>/);
+  assert.match(html, /91%/);
+  assert.doesNotMatch(render({ monthly_quota: monthly }), /本机会话/);
+});
+
 test("month is independent of the short and weekly slots, including reset and below-one readings", () => {
   const html = render({ p5: 9, pw: 46, monthly_quota: monthly });
   for (const label of ["月剩余", "5h 剩余", "周剩余", "91%", "54%", "87%"]) {

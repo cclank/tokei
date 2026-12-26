@@ -133,6 +133,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - 核心 Token、成本和项目统计均在本机完成，不向 Tokei 服务上传这些用量数据。Grok Build 账号与 z.ai 还可读取对应 Provider 返回的账号级 Token/模型摘要
 - 应用活跃统计默认开启，可在「设置 → 隐私与额度 → 应用活跃统计」关闭；升级保留已明确关闭的选择，重新开启于下次启动生效。启用期间，每次应用启动仅尝试上报一次随机安装 ID、Tokei 版本、系统名称和主次版本；服务端记录首次/最近活跃时间及最近一次来源 IP。关闭后停止发送，已发送的数据不会自动删除。安装 ID 独立保存在本机，不进入多设备同步。详情见 [应用活跃统计说明](docs/activity-statistics.md)
 - Codex 重置卡以官方返回的可用张数为准。有卡时检测到额度重置时间明显后移就提前复查，相邻变化会合并。平时有卡每 1 小时、无卡每 6 小时复查
+- Codex 用量来自设备会话与已保存历史，账号累计可另行[按日期对账](CALCULATION.md#codex-账号对账)。默认离线，不会自动查询账号累计
 - Kimi 桌面端只提供本机的会话用量。额度查询使用 Kimi Code CLI 已有的登录态，只读有效的 `access_token`，不代为刷新，也不读取桌面端密钥。可用 `TOKEI_KIMI_LIVE_QUOTA=0` 关闭
 - Grok 实时额度默认关闭，可选择只读本地日志
 - Grok Bot 本地活动直接读取会话快照，快照不含 Token、模型和成本，Tokei 不按文本量估算。官方用量查询默认关闭；用户明确授权后，Tokei 临时解密 Grok Bot 当前登录态，只查询 `sand` 客户端的官方 Token、模型、成本和额度。登录 Token 只在内存中使用
@@ -230,7 +231,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 | 工具 | 日志路径 |
 |------|----------|
 | Claude Code | `~/.claude/projects/<proj>/<session>.jsonl` |
-| Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` |
+| Codex CLI | `~/.codex/sessions/`、`~/.codex/archived_sessions/` 中的 `rollout-*.jsonl` 与 `.jsonl.zst` |
 | Skydive | `~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3`。按会话时间戳合并重叠时段，历史统计保存在 `~/.tokei/skydive_history.json`，不参与设备同步。独立消耗为估算值。 |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` |
 | Grok Build 账号（原 Cursor） | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 登录态和官方用量、额度接口（卡片默认关闭） |

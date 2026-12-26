@@ -148,7 +148,9 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
       <CardHead title="Codex" tint={Theme.codex} sessions={sessions} />
       {hasUsage ? (
         <>
-          <CostHeadline value={Fmt.human(r.in + r.cached + r.out)} caption={L("%@ 总量", ctx.rangeLabel)} />
+          <div title={L("按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。")}>
+            <CostHeadline value={Fmt.human(r.in + r.cached + r.out)} caption={L("%@ 总量 · 本机会话", ctx.rangeLabel)} />
+          </div>
           <MetricGrid top={[metric("dollarsign.circle", L("≈成本"), Fmt.dollars(r.cost))]} hit={r.hit} extra={extra} tint={Theme.codex} />
           {(r.models?.length ?? 0) > 0 && (
             <ModelDisclosure

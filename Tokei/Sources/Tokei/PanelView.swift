@@ -1055,7 +1055,12 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Codex", tint: Theme.codex, sessions: r.sessions, toolID: "codex")
             if r.hasUsage {
-                CostHeadline(value: Fmt.human(r.in + r.cached + r.out), caption: L("%@ 总量", sel.label), tint: Theme.codex)
+                let combined = store.syncEnabled && store.showAllDevices
+                    && r.tokens > (store.localUsage?.codex.ranges.get(sel).tokens ?? r.tokens)
+                CostHeadline(value: Fmt.human(r.tokens),
+                             caption: combined ? L("%@ 总量 · 多设备会话", sel.label) : L("%@ 总量 · 本机会话", sel.label),
+                             tint: Theme.codex)
+                    .help(L("按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。"))
                 metricGrid([.init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost))],
                     hit: r.hit, extra: {
                     var items: [Metric] = [

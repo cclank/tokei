@@ -75,6 +75,7 @@ export interface TokenUsageOptions {
   showsCost?: boolean;
   recordedCostOnly?: boolean;
   showsCredits?: boolean;
+  showsRequests?: boolean;
   reasonIncludedInOutput?: boolean;
   outputOnly?: boolean;
 }
@@ -88,11 +89,13 @@ export function TokenUsageBody({
   showsCost = true,
   recordedCostOnly = false,
   showsCredits = false,
+  showsRequests = false,
   reasonIncludedInOutput = false,
   outputOnly = false,
 }: { r: TokenUsageRange; tint: RGB; ctx: CardContext } & TokenUsageOptions) {
   const r = tokenRange(raw);
   const total = outputOnly ? r.out + r.reason : r.in + r.out + r.cr + r.cw + (reasonIncludedInOutput ? 0 : r.reason);
+  const requests = showsRequests && r.requests > 0 ? [metric("waveform", L("调用"), Fmt.human(r.requests))] : [];
   const credit = showsCredits && r.credits > 0 ? [metric("circle.hexagongrid.fill", outputOnly ? "Premium Requests" : "Credits", Fmt.credits(r.credits))] : [];
   return (
     <>
@@ -102,7 +105,7 @@ export function TokenUsageBody({
           ? metric("dollarsign.circle", L("已记录费用"), hasRecordedCost(r) ? Fmt.nativeMoney(r.cost, r.cost_cny) : "—")
           : metric("dollarsign.circle", L("≈成本"), estimatedCostLabel(raw))] : []}
         hit={outputOnly ? 0 : r.hit}
-        extra={[...credit, ...(outputOnly ? [metric("arrow.up", L("输出"), Fmt.human(r.out)), metric("brain", L("推理"), Fmt.human(r.reason))] : tokenUsageMetrics(raw, inclusiveIO)), ...perfMetrics(r.perf)]}
+        extra={[...credit, ...requests, ...(outputOnly ? [metric("arrow.up", L("输出"), Fmt.human(r.out)), metric("brain", L("推理"), Fmt.human(r.reason))] : tokenUsageMetrics(raw, inclusiveIO)), ...perfMetrics(r.perf)]}
         tint={tint}
       />
       {showsCost && !recordedCostOnly && !outputOnly && <UnpricedModelsNote models={r.models} />}
@@ -120,10 +123,11 @@ export function TokenUsageBody({
 
 export function TokenUsageCard({ title, r, tint, ctx, ...options }: { title: string; r: TokenUsageRange; tint: RGB; ctx: CardContext } & TokenUsageOptions) {
   const sessions = r.sessions ?? 0;
+  const hasRequests = options.showsRequests && (r.requests ?? 0) > 0;
   return (
     <VStack>
       <CardHead title={title} tint={tint} sessions={sessions} />
-      {sessions > 0 || (options.showsCredits && (r.credits ?? 0) > 0) ? <TokenUsageBody r={r} tint={tint} ctx={ctx} {...options} /> : <EmptyHint />}
+      {sessions > 0 || hasRequests || (options.showsCredits && (r.credits ?? 0) > 0) ? <TokenUsageBody r={r} tint={tint} ctx={ctx} {...options} /> : <EmptyHint />}
     </VStack>
   );
 }
@@ -155,7 +159,7 @@ function tokenCard(config: TokenUsageCardConfig): CardSpec {
     active: (ctx) => {
       const r = tokenRange(rangeOf(ctx, config.key));
       if (config.activeWhenTokensOrCredits) return r.sessions > 0 || r.in + r.out + r.cr + r.cw + r.reason > 0 || r.credits > 0;
-      return r.sessions > 0;
+      return r.sessions > 0 || (!!config.showsRequests && r.requests > 0);
     },
     render: (ctx) => (
       <TokenUsageCard
@@ -167,6 +171,7 @@ function tokenCard(config: TokenUsageCardConfig): CardSpec {
         showsCost={config.showsCost}
         recordedCostOnly={config.recordedCostOnly}
         showsCredits={config.showsCredits}
+        showsRequests={config.showsRequests}
         reasonIncludedInOutput={config.reasonIncludedInOutput}
         outputOnly={config.outputOnly}
       />
@@ -263,6 +268,24 @@ export const cmdcodeCard = tokenCard({
   title: "Command Code",
   visibleKey: "showCmdCode",
   tint: Theme.cmdcode,
+});
+
+export const reasonixCard = tokenCard({
+  id: "reasonix",
+  key: "reasonix",
+  name: "Reasonix",
+  title: "Reasonix",
+  visibleKey: "showReasonix",
+  showsRequests: true,
+  tint: Theme.reasonix,
+});
+export const traeCLICard = tokenCard({
+  id: "trae_cli",
+  key: "trae_cli",
+  name: "TRAE Code CLI",
+  title: "TRAE Code CLI",
+  visibleKey: "showTraeCLI",
+  tint: Theme.traeCLI,
 });
 
 export const copilotCard = tokenCard({

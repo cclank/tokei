@@ -188,6 +188,8 @@ struct PanelView: View {
     @State private var kimiCodeModelsOpen = false
     @State private var museCodeModelsOpen = false
     @State private var cmdCodeModelsOpen = false
+    @State private var reasonixModelsOpen = false
+    @State private var traeCLIModelsOpen = false
     @State private var devinModelsOpen = false
     @State private var miniMaxModelsOpen = false
     @State private var openClawModelsOpen = false
@@ -283,6 +285,8 @@ struct PanelView: View {
     @State private var museConfigError = false
     @AppStorage("showMuseCode") private var showMuseCode = true
     @AppStorage("showCmdCode") private var showCmdCode = true
+    @AppStorage("showReasonix") private var showReasonix = true
+    @AppStorage("showTraeCLI") private var showTraeCLI = true
     @AppStorage("showCopilot") private var showCopilot = true
     @AppStorage("showDevin") private var showDevin = true
     @AppStorage("showMiniMax") private var showMiniMax = true
@@ -332,7 +336,8 @@ struct PanelView: View {
             codebuddy: showCodeBuddy,
             deepseekHarness: showDeepSeekHarness,
             opencode: showOpenCode, qwencode: showQwenCode, kimicode: showKimiCode,
-            muse: showMuse, musecode: showMuseCode, cmdcode: showCmdCode, copilot: showCopilot,
+            muse: showMuse, musecode: showMuseCode, cmdcode: showCmdCode,
+            reasonix: showReasonix, traeCLI: showTraeCLI, copilot: showCopilot,
             devin: showDevin, minimax: showMiniMax
         )
     }
@@ -345,7 +350,8 @@ struct PanelView: View {
          showOpenClaw, showPi, showWorkBuddy, showWorkBuddyAI, showDeepSeekHarness,
          showCodeBuddy,
          showOpenCode, showQwenCode,
-         showQwenWork, showKimiCode, showMuse, showMuseCode, showCmdCode, showCopilot, showPrimeAgent, showDevin,
+         showQwenWork, showKimiCode, showMuse, showMuseCode, showCmdCode, showReasonix, showTraeCLI,
+         showCopilot, showPrimeAgent, showDevin,
          showMiniMax].filter { $0 }.count
     }
     private var hasMultipleDevices: Bool { store.syncEnabled && !store.peers.isEmpty }
@@ -781,6 +787,7 @@ struct PanelView: View {
         let zaiUsage = u.zai.usage?.ranges.get(sel) ?? TokenUsageRange()
         let qcr = u.qwencode.ranges.get(sel), kcr = u.kimicode.ranges.get(sel)
         let mcr = u.musecode.ranges.get(sel), ccr = u.cmdcode.ranges.get(sel)
+        let rx = u.reasonix.ranges.get(sel), trae = u.trae_cli.ranges.get(sel)
         let cpr = u.copilot.ranges.get(sel)
         let dvr = u.devin.ranges.get(sel), mmr = u.minimax.ranges.get(sel)
         return [
@@ -940,6 +947,14 @@ struct PanelView: View {
                          tint: Theme.musecode, content: AnyView(tokenUsageBlock(title: "Muse Code", mcr, tint: Theme.musecode, modelsOpen: $museCodeModelsOpen, reasonIncludedInOutput: true, toolID: "musecode"))),
             ToolCardItem(id: "cmdcode", name: "Command Code", visible: showCmdCode, active: ccr.sessions > 0,
                          tint: Theme.cmdcode, content: AnyView(tokenUsageBlock(title: "Command Code", ccr, tint: Theme.cmdcode, modelsOpen: $cmdCodeModelsOpen, toolID: "cmdcode"))),
+            ToolCardItem(id: "reasonix", name: "Reasonix", visible: showReasonix, active: rx.hasComponents,
+                         tint: Theme.reasonix, content: AnyView(tokenUsageBlock(
+                            title: "Reasonix", rx, tint: Theme.reasonix, modelsOpen: $reasonixModelsOpen,
+                            showsRequests: true, toolID: "reasonix"))),
+            ToolCardItem(id: "trae_cli", name: "TRAE Code CLI", visible: showTraeCLI, active: trae.hasComponents,
+                         tint: Theme.traeCLI, content: AnyView(tokenUsageBlock(
+                            title: "TRAE Code CLI", trae, tint: Theme.traeCLI, modelsOpen: $traeCLIModelsOpen,
+                            toolID: "trae_cli"))),
             ToolCardItem(id: "copilot", name: "GitHub Copilot", visible: showCopilot,
                          active: cpr.sessions > 0 || cpr.credits > 0,
                          tint: Theme.copilot,
@@ -2994,23 +3009,25 @@ struct PanelView: View {
 
     func tokenUsageBlock(title: String, _ r: TokenUsageRange, tint: Color,
                          modelsOpen: Binding<Bool>, inclusiveIO: Bool = false,
-                         showsCost: Bool = true, showsCredits: Bool = false,
+                         showsCost: Bool = true, showsCredits: Bool = false, showsRequests: Bool = false,
                          reasonIncludedInOutput: Bool = false,
                          toolID: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead(title, tint: tint, sessions: r.sessions, toolID: toolID)
-            if r.sessions > 0 {
+            if r.sessions > 0 || (showsRequests && r.hasComponents) {
                 let total = r.in + r.out + r.cr + r.cw + (reasonIncludedInOutput ? 0 : r.reason)
                 CostHeadline(value: Fmt.human(total), caption: L("%@ 总量", sel.label), tint: tint)
                 let creditMetrics: [Metric] = showsCredits && r.credits > 0
                     ? [.init("circle.hexagongrid.fill", "Credits", Fmt.credits(r.credits))]
                     : []
+                let requestMetrics: [Metric] = showsRequests && r.requests > 0
+                    ? [.init("waveform", L("调用"), Fmt.human(r.requests))] : []
                 let recordedOnly = toolID == "deveco"
                 let costMetrics: [Metric] = !showsCost ? [] : [recordedOnly
                     ? .init("dollarsign.circle", L("已记录费用"), r.hasRecordedCost ? nativeMoney(r.cost, r.cost_cny) : "—")
                     : .init("dollarsign.circle", L("≈成本"), estimatedCostLabel(r))]
                 metricGrid(costMetrics,
-                    hit: r.hit, extra: creditMetrics + tokenUsageMetrics(r, inclusiveIO: inclusiveIO)
+                    hit: r.hit, extra: creditMetrics + requestMetrics + tokenUsageMetrics(r, inclusiveIO: inclusiveIO)
                         + perfMetrics(r.perf), tint: tint)
                 if showsCost && !recordedOnly { unpricedModelsNote(r.models) }
                 if !r.models.isEmpty {
@@ -4306,6 +4323,8 @@ struct PanelView: View {
                 settingsRow("Kimi Code", tint: Theme.kimicode, isOn: $showKimiCode)
                 settingsRow("Muse Code", tint: Theme.musecode, isOn: $showMuseCode)
                 settingsRow("Command Code", tint: Theme.cmdcode, isOn: $showCmdCode)
+                settingsRow("Reasonix", tint: Theme.reasonix, isOn: $showReasonix)
+                settingsRow("TRAE Code CLI", tint: Theme.traeCLI, isOn: $showTraeCLI)
                 settingsRow("GitHub Copilot", tint: Theme.copilot, isOn: $showCopilot)
                 settingsRow("Devin", tint: Theme.devin, isOn: $showDevin)
                 settingsRow("MiniMax Code", tint: Theme.minimax, isOn: $showMiniMax)
@@ -5652,7 +5671,7 @@ struct PanelView: View {
                          "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
                          "codebuddy",
                          "deepseek_harness",
-                         "opencode", "qwencode", "qwenwork", "kimicode", "muse", "musecode", "cmdcode", "copilot", "prime_agent",
+                         "opencode", "qwencode", "qwenwork", "kimicode", "muse", "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "prime_agent",
                          "devin", "minimax"]
                 .filter { json[$0] != nil }
                 .joined(separator: ",")

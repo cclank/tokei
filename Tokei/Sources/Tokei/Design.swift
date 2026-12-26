@@ -87,6 +87,8 @@ enum Theme {
         colors: [museBlues[2].opacity(0.20), museBlues[1].opacity(0.11), museBlues[0].opacity(0.05)],
         startPoint: .topLeading, endPoint: .bottomTrailing)
     static let musecode = Color(red: 0.10, green: 0.42, blue: 0.92) // Meta 蓝
+    static let reasonix = Color(red: 0.47, green: 0.54, blue: 0.98)
+    static let traeCLI = Color(red: 0.15, green: 0.78, blue: 0.55)
     static let cmdcode = Color(red: 0.22, green: 0.68, blue: 0.32) // 终端绿
     static let copilot = Color(red: 0.54, green: 0.34, blue: 0.90) // GitHub Copilot 紫（#8957E5 系）
     static let devin = Color(red: 0.42, green: 0.47, blue: 0.98)    // 深蓝紫

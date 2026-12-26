@@ -63,6 +63,8 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Muse 桌面版**（macOS，默认关闭） | 主聊天的输入、输出、平均输出速度、首字延迟和本机历史统计 |
 | **Muse Code** | Token（输入/输出/缓存/推理）、成本、模型、项目 |
 | **Command Code** | Token（输入/输出/缓存）、成本、模型、项目 |
+| **Reasonix** | 有明确输入与输出的本地用量、缓存、推理、调用次数、模型和 API 估价 |
+| **TRAE Code CLI** | CLI 2.0 会话中记录的 Token、缓存、推理、会话、模型和 API 估价 |
 | **GitHub Copilot** | 已核实输出（含推理，Output only）、Premium Requests、会话、模型、项目（本地日志） |
 | **Devin** | Token（输入/输出/缓存）、成本、模型、会话；日/周/消息额度、套餐与账号、超额余额 |
 | **MiniMax Code** | Token（输入/输出/缓存）、成本、模型、会话、项目；可选 Token Plan 5 小时 / 周额度（填入 Key 后联网查询） |
@@ -258,6 +260,8 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Muse 桌面版 | 在「设置 → 显示卡片」打开 Muse。首次使用在 Muse 主聊天发送一次 `/usage on`，已开启可跳过。Tokei 从本机缓存自动统计 Token 和速度，历史保存在 `~/.tokei/muse_history.sqlite3`。无需辅助功能权限，关闭卡片即停止采集。 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` |
+| Reasonix | macOS 和 Linux 默认 `~/.reasonix/stats/YYYY-MM-DD.jsonl`，Windows 默认 `%APPDATA%/reasonix/stats/` |
+| TRAE Code CLI | `~/.trae/cli/{sessions,archived_sessions}/` 中的 `rollout-*.jsonl`，不含 TRAE IDE 和 SOLO |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` |
 | Qoder CLI | `~/.qoder/projects/**/*.jsonl` |
@@ -487,7 +491,7 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 
 **Features:** Real-time monitoring (30s refresh, seven menu bar styles, three density modes) · Cost estimation (317 models, OpenRouter pricing) · Dashboard (daily chart, weekly heatmap) · Time ranges (today/week/month/year) · Project-level tracking · Multi-device sync (Git-based, Mac + Linux) · Annual Wrapped · Keep awake · Sit reminder · Privacy-first (local usage logs, explicit quota controls) · [Compare with CodexBar](https://tokei.lanshuagent.com#compare)
 
-**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, QwenWork, Devin, MiniMax Code
+**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, Reasonix, TRAE Code CLI 2.0, QwenWork, Devin, MiniMax Code
 
 Meet [the contributors behind Tokei](https://tokei.lanshuagent.com/contributors/?lang=en).
 

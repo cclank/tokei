@@ -34,6 +34,8 @@ struct UsageToolVisibility: Equatable {
     var muse = false
     var musecode = true
     var cmdcode = true
+    var reasonix = true
+    var traeCLI = true
     var copilot = true
     var devin = true
     var minimax = true
@@ -433,6 +435,14 @@ enum UsageSummaryBuilder {
             appendTokenTool(&lines, id: "musecode", name: "Muse Code",
                             range: usage.musecode.ranges.get(range), reasonIncludedInOutput: true)
         }
+        if visibility.reasonix {
+            appendTokenTool(&lines, id: "reasonix", name: "Reasonix",
+                            range: usage.reasonix.ranges.get(range))
+        }
+        if visibility.traeCLI {
+            appendTokenTool(&lines, id: "trae_cli", name: "TRAE Code CLI",
+                            range: usage.trae_cli.ranges.get(range))
+        }
         if visibility.cmdcode {
             appendTokenTool(&lines, id: "cmdcode", name: "Command Code",
                             range: usage.cmdcode.ranges.get(range))
@@ -488,7 +498,8 @@ enum UsageSummaryBuilder {
         let line = Line(
             id: id, name: name, cost_cny: includesCost ? r.cost_cny : nil,
             cost: includesCost ? r.cost : nil,
-            tokens: total, sessions: r.sessions, calls: id == "kimicode" && r.requests > 0 ? r.requests : nil,
+            tokens: total, sessions: r.sessions,
+            calls: (id == "kimicode" || id == "reasonix") && r.requests > 0 ? r.requests : nil,
             input: outputOnly ? nil : r.in, output: r.out, cacheRead: outputOnly ? nil : r.cr, cacheWrite: outputOnly ? nil : r.cw,
             reason: r.reason > 0 ? r.reason : nil,
             hit: !outputOnly && r.hit > 0 ? r.hit : nil, extra: extra

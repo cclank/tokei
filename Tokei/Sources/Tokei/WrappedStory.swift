@@ -1015,7 +1015,7 @@ struct WrappedStoryData {
 
     /// Tool labels the collector appends to model names, as in "GPT-5 (Codex)".
     private static let modelSuffixes: Set<String> = [
-        "Codex", "Codex Reserve", "Command Code", "Gemini", "Grok Build", "Hermes", "Kimi Code", "Muse Code",
+        "Codex", "Codex Reserve", "Command Code", "Reasonix", "TRAE Code CLI", "Gemini", "Grok Build", "Hermes", "Kimi Code", "Muse Code",
         "OpenClaw", "OpenCode", "Pi", "Prime Agent", "Qoder", "QoderWork", "Qwen Code", "Qoder CLI", "Qoder CN",
         "ZCode", "MiMoCode", "DevEco Code", "Devin", "MiniMax Code", "WorkBuddy", "WorkBuddy Intl.", "CodeBuddy",
         "DeepSeek Harness", "GitHub Copilot", "Cursor", "Grok Build CLI",
@@ -1052,6 +1052,8 @@ struct WrappedStoryData {
         case "kimicode": return "Kimi Code"
         case "musecode": return "Muse Code"
         case "cmdcode": return "Command Code"
+        case "reasonix": return "Reasonix"
+        case "trae_cli": return "TRAE Code CLI"
         case "copilot": return "GitHub Copilot"
         case "pi": return "Pi"
         case "prime_agent": return "Prime Agent"

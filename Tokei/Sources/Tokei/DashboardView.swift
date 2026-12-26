@@ -427,6 +427,8 @@ struct DashboardView: View {
         case "kimicode": return Theme.kimicode
         case "musecode": return Theme.musecode
         case "cmdcode": return Theme.cmdcode
+        case "reasonix": return Theme.reasonix
+        case "trae_cli": return Theme.traeCLI
         case "copilot": return Theme.copilot
         case "devin": return Theme.devin
         case "minimax": return Theme.minimax
@@ -888,6 +890,8 @@ struct DashboardView: View {
         appendTokenModels(usage.musecode.ranges.get(key).models, tool: "musecode", suffix: "Muse Code",
                           reasonIncludedInOutput: true, to: &out)
         appendTokenModels(usage.cmdcode.ranges.get(key).models, tool: "cmdcode", suffix: "Command Code", to: &out)
+        appendTokenModels(usage.reasonix.ranges.get(key).models, tool: "reasonix", suffix: "Reasonix", to: &out)
+        appendTokenModels(usage.trae_cli.ranges.get(key).models, tool: "trae_cli", suffix: "TRAE Code CLI", to: &out)
         appendTokenModels(usage.copilot.ranges.get(key).models, tool: "copilot", suffix: "GitHub Copilot", to: &out)
         appendTokenModels(usage.devin.ranges.get(key).models, tool: "devin", suffix: "Devin", to: &out)
         appendTokenModels(usage.minimax.ranges.get(key).models, tool: "minimax",
@@ -960,6 +964,8 @@ struct DashboardView: View {
             + usage.kimicode.ranges.get(key).cost
             + usage.musecode.ranges.get(key).cost
             + usage.cmdcode.ranges.get(key).cost
+            + usage.reasonix.ranges.get(key).cost
+            + usage.trae_cli.ranges.get(key).cost
             + usage.copilot.ranges.get(key).cost
             + usage.devin.ranges.get(key).cost
             + usage.minimax.ranges.get(key).cost

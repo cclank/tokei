@@ -1774,6 +1774,8 @@ struct Usage: Codable {
     @Boxed var muse: MuseStat
     @Boxed var musecode: TokenUsageStat
     @Boxed var cmdcode: TokenUsageStat
+    @Boxed var reasonix: TokenUsageStat
+    @Boxed var trae_cli: TokenUsageStat
     @Boxed var copilot: TokenUsageStat
     @Boxed var devin: DevinStat
     @Boxed var minimax: MiniMaxStat
@@ -1791,7 +1793,7 @@ struct Usage: Codable {
         case openclaw, pi, workbuddy, workbuddyAI = "workbuddy_ai"
         case codebuddy
         case deepseekHarness = "deepseek_harness", opencode, qwencode
-        case qwenwork, kimicode, musecode, cmdcode, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, sub2api, zai
+        case qwenwork, kimicode, musecode, cmdcode, reasonix, trae_cli, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, sub2api, zai
     }
 
     init(from decoder: Decoder) throws {
@@ -1830,6 +1832,8 @@ struct Usage: Codable {
         kimicode = try c.decodeIfPresent(KimiCodeStat.self, forKey: .kimicode) ?? KimiCodeStat(ranges: .empty)
         musecode = try c.decodeIfPresent(TokenUsageStat.self, forKey: .musecode) ?? TokenUsageStat(ranges: .empty)
         cmdcode = try c.decodeIfPresent(TokenUsageStat.self, forKey: .cmdcode) ?? TokenUsageStat(ranges: .empty)
+        reasonix = try c.decodeIfPresent(TokenUsageStat.self, forKey: .reasonix) ?? TokenUsageStat(ranges: .empty)
+        trae_cli = try c.decodeIfPresent(TokenUsageStat.self, forKey: .trae_cli) ?? TokenUsageStat(ranges: .empty)
         copilot = try c.decodeIfPresent(TokenUsageStat.self, forKey: .copilot) ?? TokenUsageStat(ranges: .empty)
         devin = (try? c.decodeIfPresent(DevinStat.self, forKey: .devin)) ?? .empty
         minimax = (try? c.decodeIfPresent(MiniMaxStat.self, forKey: .minimax)) ?? .empty

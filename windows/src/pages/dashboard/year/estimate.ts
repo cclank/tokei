@@ -34,7 +34,7 @@ export function annualEstimate(usd: number, partial = false, forSharing = false)
 const deviceTools = [
   "claude", "codex", "gemini", "hermes", "zcode", "mimocode", "deveco", "openclaw", "pi", "prime_agent",
   "workbuddy", "workbuddy_ai", "codebuddy", "deepseek_harness", "opencode", "qwencode", "kimicode",
-  "musecode", "cmdcode", "copilot", "devin", "minimax",
+  "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "devin", "minimax",
 ];
 
 export function reminderEstimate(usage: Usage | null, updatedAt: number | null, year: number) {

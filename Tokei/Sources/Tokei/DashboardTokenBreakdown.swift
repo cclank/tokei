@@ -70,6 +70,8 @@ extension Usage {
         token("kimicode", kimicode.ranges.get(key))
         token("musecode", musecode.ranges.get(key), reasonIncluded: true)
         token("cmdcode", cmdcode.ranges.get(key))
+        token("reasonix", reasonix.ranges.get(key))
+        token("trae_cli", trae_cli.ranges.get(key))
         token("copilot", copilot.ranges.get(key))
         token("devin", devin.ranges.get(key))
         token("minimax", minimax.ranges.get(key))

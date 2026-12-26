@@ -13,6 +13,8 @@ import { qwenworkCard } from "./qwenwork";
 import type { CardSpec } from "./spec";
 import {
   cmdcodeCard,
+  reasonixCard,
+  traeCLICard,
   copilotCard,
   codebuddyCard,
   deepseekHarnessCard,
@@ -62,5 +64,7 @@ export const CARDS: CardSpec[] = [
   kimicodeCard,
   musecodeCard,
   cmdcodeCard,
+  reasonixCard,
+  traeCLICard,
   copilotCard,
 ];

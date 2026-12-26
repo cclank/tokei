@@ -56,6 +56,8 @@ const VISIBILITY_KEYS = {
   kimicode: "showKimiCode",
   musecode: "showMuseCode",
   cmdcode: "showCmdCode",
+  reasonix: "showReasonix",
+  trae_cli: "showTraeCLI",
   copilot: "showCopilot",
   devin: "showDevin",
   minimax: "showMiniMax",
@@ -266,7 +268,7 @@ function tokenToolLine(
     cost: includesCost ? n(r.cost) : null,
     tokens: total,
     sessions: n(r.sessions),
-    calls: id === "kimicode" ? positive(r.requests) : null,
+    calls: id === "kimicode" || id === "reasonix" ? positive(r.requests) : null,
     input: outputOnly ? null : n(r.in),
     output: n(r.out),
     cacheRead: outputOnly ? null : n(r.cr),
@@ -544,6 +546,8 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
   tokenTool("kimicode", "kimicode", "kimicode", "Kimi Code", { includesCost: false });
   tokenTool("musecode", "musecode", "musecode", "Muse Code", { reasonIncludedInOutput: true });
   tokenTool("cmdcode", "cmdcode", "cmdcode", "Command Code");
+  tokenTool("reasonix", "reasonix", "reasonix", "Reasonix");
+  tokenTool("trae_cli", "trae_cli", "trae_cli", "TRAE Code CLI");
   tokenTool("copilot", "copilot", "copilot", "GitHub Copilot", { includesCredits: true });
   tokenTool("devin", "devin", "devin", "Devin");
   tokenTool("minimax", "minimax", "minimax", "MiniMax Code");
@@ -587,6 +591,8 @@ const TINTS: Record<string, RGB> = {
   "Kimi Code": Theme.kimicode,
   "Muse Code": Theme.musecode,
   "Command Code": Theme.cmdcode,
+  "Reasonix": Theme.reasonix,
+  "TRAE Code CLI": Theme.traeCLI,
   "GitHub Copilot": Theme.copilot,
   "Prime Agent": Theme.primeAgent,
   "DeepSeek Harness": Theme.deepseekHarness,

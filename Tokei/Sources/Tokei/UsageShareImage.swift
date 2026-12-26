@@ -151,6 +151,8 @@ enum UsageShareImage {
         case "Muse": return Theme.muse
         case "Muse Code": return Theme.musecode
         case "Command Code": return Theme.cmdcode
+        case "Reasonix": return Theme.reasonix
+        case "TRAE Code CLI": return Theme.traeCLI
         case "GitHub Copilot": return Theme.copilot
         case "Prime Agent": return Theme.primeAgent
         case "DeepSeek Harness": return Theme.deepseekHarness

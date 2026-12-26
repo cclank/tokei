@@ -23,6 +23,8 @@ const toolLabels = new Map(
     kimicode: "Kimi Code",
     musecode: "Muse Code",
     cmdcode: "Command Code",
+    reasonix: "Reasonix",
+    trae_cli: "TRAE Code CLI",
     copilot: "GitHub Copilot",
     pi: "Pi",
     prime_agent: "Prime Agent",

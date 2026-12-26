@@ -41,7 +41,7 @@ const SETTINGS_CARD_ORDER = [
   "claude", "codex", "gemini", "zed", "cursor", "grok", "sub2api", "zai", "grok-bot", "doubaowork",
   "qoder", "qoderwork", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "deveco", "openclaw",
   "pi", "prime_agent", "workbuddy", "workbuddy-ai", "codebuddy", "deepseek_harness", "opencode",
-  "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "copilot", "devin", "minimax",
+  "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "devin", "minimax",
 ];
 
 /** 设置页上的名字与卡片「未检测到本地数据」里的名字不同的几张。 */

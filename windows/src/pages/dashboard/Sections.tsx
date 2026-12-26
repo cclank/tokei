@@ -136,6 +136,10 @@ export function modelTint(tool: string): RGB {
       return Theme.kimicode;
     case "musecode":
       return Theme.musecode;
+    case "reasonix":
+      return Theme.reasonix;
+    case "trae_cli":
+      return Theme.traeCLI;
     case "cmdcode":
       return Theme.cmdcode;
     case "copilot":

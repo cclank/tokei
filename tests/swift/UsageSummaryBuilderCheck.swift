@@ -110,6 +110,20 @@ struct UsageSummaryBuilderCheck {
         try expect(miniMaxLine?.sessions == 5, "minimax line sessions")
         try expect(usage.minimax.quota.available, "minimax quota decodes alongside ranges")
 
+        var localUsage = usage
+        localUsage.reasonix.ranges.today = TokenUsageRange(in: 30, out: 15, cr: 60, cw: 10, reason: 5, requests: 2)
+        localUsage.trae_cli.ranges.today = TokenUsageRange(in: 681, out: 112, cr: 59648, reason: 9, sessions: 1)
+        let rx = UsageSummaryBuilder.line(forToolID: "reasonix", usage: localUsage, range: .today, visibility: allVisible)
+        let trae = UsageSummaryBuilder.line(forToolID: "trae_cli", usage: localUsage, range: .today, visibility: allVisible)
+        try expect(rx?.tokens == 120 && rx?.calls == 2 && rx?.sessions == 0,
+                   "Reasonix preserves recorded requests without inventing sessions")
+        try expect(trae?.tokens == 60450 && trae?.sessions == 1, "TRAE counters must not include reasoning twice")
+        var localHidden = allVisible
+        localHidden.reasonix = false
+        localHidden.traeCLI = false
+        try expect(!UsageSummaryBuilder.toolLines(usage: localUsage, range: .today, visibility: localHidden)
+            .contains { $0.id == "reasonix" || $0.id == "trae_cli" }, "hidden tools stay out of shares")
+
         var devEcoUsage = usage
         devEcoUsage.deveco.ranges.today = TokenUsageRange(in: 100, sessions: 1)
         let missingCost = UsageSummaryBuilder.line(forToolID: "deveco", usage: devEcoUsage, range: .today, visibility: allVisible)
@@ -351,7 +365,8 @@ struct UsageSummaryBuilderCheck {
 
         // 分享图按展示名取主题色；漏登记的工具会掉进默认灰（Muse/Kimi/Prime/DeepSeek 曾全灰）。
         let gray = NSColor(Theme.tTertiary)
-        for name in ["Prime Agent", "DeepSeek Harness", "Kimi Code", "Muse Code", "GitHub Copilot", "Cursor", "Grok Build 账号", "Grok Build CLI", "Grok Bot", "z.ai"] {
+        for name in ["Prime Agent", "DeepSeek Harness", "Kimi Code", "Muse Code", "Reasonix", "TRAE Code CLI",
+                     "GitHub Copilot", "Cursor", "Grok Build 账号", "Grok Build CLI", "Grok Bot", "z.ai"] {
             let tint = NSColor(UsageShareImage.tint(for: name))
             try expect(!tint.isEqual(gray), "\(name) share tint must not be gray")
         }

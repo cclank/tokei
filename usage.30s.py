@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=57
+# TOKEI_COLLECTOR_REVISION=58
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -2961,10 +2961,10 @@ def _merge_token_day(bucket, day, session=None):
                          request_tokens=mv.get("request_tokens", 0))
 
 
-def _database_token_ranges(tool, bounds, live_days):
-    """Build the same ranges whether or not the source database still exists."""
+def _database_token_ranges(tool, bounds, live_days, source_days=None):
+    """Build the same ranges even after the underlying database or logs disappear."""
     ranges = _empty_token_ranges()
-    for day_key, day in ledger_reconcile(tool, live_days).items():
+    for day_key, day in ledger_reconcile(tool, live_days, source_days).items():
         try:
             day_date = date.fromisoformat(day_key)
         except (TypeError, ValueError):
@@ -18676,6 +18676,238 @@ def scan_opencode(bounds, cache):
     return _database_token_ranges("opencode", bounds, live_days)
 
 
+def _token_event_cost(model, inp, out, cr, cw):
+    price_id = _pricing_id(model)
+    if not price_id:
+        return 0.0
+    price = _raw_price(price_id)
+    return (inp / 1e6 * price["in"] + out / 1e6 * price["out"]
+            + cr / 1e6 * price["cache_read"] + cw / 1e6 * price["cache_write"])
+
+
+# Reasonix writes per-call accounting to stats/, separately from conversations.
+# TRAE Code CLI 2 writes a token_count event with last and cumulative figures.
+# Both expose input/output inclusive of cache/reasoning. Keep the disjoint parts
+# used throughout Tokei, and never make the cumulative fields a second charge.
+def _inclusive_log_counters(row, names):
+    if not isinstance(row, dict):
+        return None
+    prompt, completion, read, write, reasoning, total = (row.get(k, 0) for k in names)
+    if not all(type(n) is int and 0 <= n <= 1_000_000_000
+               for n in (prompt, completion, read, write, reasoning, total)):
+        return None
+    if (prompt + completion == 0 or read + write > prompt or reasoning > completion
+            or (total and total != prompt + completion)):
+        return None
+    return prompt - read - write, completion - reasoning, read, write, reasoning
+
+
+def _usage_log_model(raw):
+    # Strip user-configured route names. Keep labels, never arbitrary URLs,
+    # paths, addresses or multi-line message content in model history/sync.
+    if isinstance(raw, str) and len(raw) <= 256 and "://" not in raw:
+        label = raw.rsplit("/", 1)[-1].strip()
+        if (re.fullmatch(r"[\w .:+()\-]{1,100}", label)
+                and not label.lower().startswith(("sk-", "bearer ", "eyj"))):
+            return label
+    return "unknown"
+
+
+def _reasonix_usage(row):
+    if row.get("turn") or row.get("estimated", False) is not False:
+        return None
+    values = _inclusive_log_counters(row, (
+        "prompt", "completion", "cache_hit", "cache_write", "reasoning", "total"))
+    if not values:
+        return None
+    # cache_miss includes cache_write. cache_write_billed is a price multiplier.
+    requests = row.get("requests", 1)
+    if type(requests) is not int or not 0 < requests <= 1_000_000:
+        return None
+    return row.get("ts"), _usage_log_model(row.get("model")), values, requests, None
+
+
+def _trae_cli_usage(row):
+    body = row.get("payload")
+    if (row.get("type") != "event_msg" or not isinstance(body, dict)
+            or body.get("type") != "token_count"):
+        return None
+    info = body.get("info")
+    if not isinstance(info, dict):
+        return None
+    values = _inclusive_log_counters(info.get("last_token_usage"), (
+        "input_tokens", "output_tokens", "cached_input_tokens",
+        "cache_creation_input_tokens", "reasoning_output_tokens", "total_tokens"))
+    if not values:
+        return None
+    accumulated = info.get("total_token_usage")
+    total = accumulated.get("total_tokens") if isinstance(accumulated, dict) else None
+    ts = row.get("timestamp")
+    if not isinstance(ts, str) or len(ts) > 64:
+        return None
+    # Replayed progress snapshots have a new timestamp but the same watermark.
+    # Never use the size of an initial snapshot as usage accrued at that time.
+    context = body.get("context")
+    model = _usage_log_model(context.get("model") if isinstance(context, dict) else None)
+    key = total if type(total) is int and total >= sum(values) else (ts, values, model)
+    # A token_count update does not say how many provider requests it represents.
+    return ts, model, values, 0, key
+
+
+def _usage_log_directories(tool):
+    if tool == "reasonix":
+        root = os.environ.get("REASONIX_STATE_HOME") or os.environ.get("REASONIX_HOME")
+        if not root:
+            roaming = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+            root = os.path.join(roaming, "reasonix") if os.name == "nt" else os.path.join(HOME, ".reasonix")
+        if os.path.isabs(root) and not root.startswith(("//", "\\\\")):
+            yield os.path.join(root, "stats")
+    else:
+        for name in ("sessions", "archived_sessions"):
+            yield os.path.join(HOME, ".trae", "cli", name)
+
+
+def _usage_log_files(tool):
+    import stat
+
+    # Restrict enumeration to the dated folders used by the CLI. Skip links,
+    # junctions, named pipes and arbitrary project/workspace files.
+    def linked(path):
+        return os.path.islink(path) or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+
+    def visit(root, depth):
+        try:
+            if linked(root):
+                return
+            with os.scandir(root) as entries:
+                for item in entries:
+                    name = item.name
+                    if (tool == "trae_cli" and depth < 3
+                            and re.fullmatch(r"\d{4}" if depth == 0 else r"\d{2}", name)
+                            and item.is_dir(follow_symlinks=False)):
+                        yield from visit(item.path, depth + 1)
+                    elif re.fullmatch(pattern, name):
+                        try:
+                            st = os.lstat(item.path)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            yield item.path, st
+        except OSError:
+            return
+
+    pattern = (r"\d{4}-\d{2}-\d{2}\.jsonl" if tool == "reasonix"
+               else r"rollout-[A-Za-z0-9_.+-]{1,220}\.jsonl")
+    files = {}
+    for root in _usage_log_directories(tool):
+        parent = os.path.dirname(root)
+        if linked(parent) or (tool == "trae_cli" and linked(os.path.dirname(parent))):
+            continue
+        for path, st in visit(root, 0):
+            # An archive move must not mint a second ledger contribution.
+            name = os.path.basename(path)
+            suffix = re.search(r"([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\.jsonl$", name)
+            identity = suffix[1].lower() if suffix else name
+            key = hashlib.sha256(identity.encode()).hexdigest()[:32]
+            signature = [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size]
+            previous = files.get(key)
+            if previous is None or (st.st_size, st.st_mtime_ns) > (previous[1][3], previous[1][2]):
+                files[key] = path, signature
+    return files
+
+
+def _read_usage_log(tool, path, signature, key):
+    import stat
+    read_usage = _reasonix_usage if tool == "reasonix" else _trae_cli_usage
+    days, seen = {}, set()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as log:
+        info = os.fstat(log.fileno())
+        if (not stat.S_ISREG(info.st_mode) or [info.st_dev, info.st_ino] != signature[:2]):
+            raise OSError("Usage file changed during scan")
+        limit = 256 * 1024
+        while line := log.readline(limit):
+            if len(line) == limit:
+                while line and not line.endswith(b"\n"):
+                    line = log.readline(limit)
+                continue
+            if tool == "trae_cli" and b'"token_count"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            usage = read_usage(row) if isinstance(row, dict) else None
+            if not usage:
+                continue
+            ts, model, (inp, out, cr, cw, reason), requests, event_id = usage
+            dt = parse_ts(ts) if isinstance(ts, str) and len(ts) <= 64 else None
+            if dt is None or dt.tzinfo is None or not 2024 <= dt.year <= 9998:
+                continue
+            if event_id is not None:
+                if event_id in seen:
+                    continue
+                seen.add(event_id)
+            dt = dt.astimezone()
+            dk = dt.date().isoformat()
+            if dk not in days:
+                days[dk] = _empty_token_day()
+                if tool == "trae_cli":
+                    days[dk]["sessions"] = [key]
+            day = days[dk]
+            cost = _token_event_cost(model, inp, out + reason, cr, cw)
+            _add_token_usage(day, inp, out, cr, cw, reason, cost, model, requests=requests)
+            day["hours"][dt.hour] += inp + out + cr + cw + reason
+    return days
+
+
+def _scan_usage_logs(tool, bounds, cache):
+    files = _usage_log_files(tool)
+    if not files and not cache.get(tool) and not _load_ledger().get("tools", {}).get(tool):
+        return {"ranges": _empty_token_ranges()}
+    ledger_touch(tool)
+    fc = cache.setdefault(tool, {})
+    for key in fc.keys() - files.keys():
+        del fc[key]
+        cache["_dirty"] = True
+    for key, (path, signature) in files.items():
+        entry = fc.get(key)
+        if isinstance(entry, dict) and entry.get("sig") == signature:
+            continue
+        try:
+            days = _read_usage_log(tool, path, signature, key)
+        except OSError:
+            continue
+        fc[key] = {"sig": signature, "days": days}
+        cache["_dirty"] = True
+    return _database_token_ranges(tool, bounds, _usage_log_days(fc), _ledger_file_sources(fc))
+
+
+def _usage_log_days(fc):
+    live = {}
+    for dk, day in _iter_cached_token_days(fc):
+        if dk not in live:
+            live[dk] = _empty_token_day()
+        _merge_live_token_day(live[dk], day)
+        if day.get("sessions"):
+            live[dk].setdefault("sessions", []).extend(day["sessions"])
+    return live
+
+
+def _dashboard_token_days(cache, tool):
+    files = cache.get(tool, {})
+    if tool not in ("reasonix", "trae_cli"):
+        yield from _iter_cached_token_days(files)
+        return
+    # Use one copy of every day for the model ranking and the hourly chart,
+    # including days whose files were removed after collection.
+    live = _usage_log_days(files)
+    for dk, day in _load_ledger().get("tools", {}).get(tool, {}).items():
+        if isinstance(day, dict) and token_total(day) >= token_total(live.get(dk, {})):
+            live[dk] = day
+    yield from live.items()
+
+
 # ---------- ZCode ----------
 # SQLite: ~/.zcode/cli/db/db.sqlite, model_usage rows use epoch milliseconds.
 def _scan_zcode_database(path):
@@ -21018,15 +21250,6 @@ def _muse_token_total(usage):
     return sum(usage.get(key, 0) for key in ("in", "out", "cr", "cw"))
 
 
-def _muse_event_cost(model, inp, out, cr, cw):
-    price_id = _pricing_id(model)
-    if not price_id:
-        return 0.0
-    price = _raw_price(price_id)
-    return (inp / 1e6 * price["in"] + out / 1e6 * price["out"]
-            + cr / 1e6 * price["cache_read"] + cw / 1e6 * price["cache_write"])
-
-
 def _scan_muse_session(path):
     """→ (days, sid, proj)。只认 model_completed 用量事件,按 source_run_record_id 去重。"""
     days = {}
@@ -21103,7 +21326,7 @@ def _scan_muse_session(path):
                 if not model:
                     model = None
                 display_model = _known_id_or_raw(model) if model else None
-                cost = _muse_event_cost(model or "unknown", inp, out, cached, cw)
+                cost = _token_event_cost(model or "unknown", inp, out, cached, cw)
                 dt = _muse_datetime(record.get("recorded_at"))
                 if dt is None:
                     continue
@@ -22334,6 +22557,9 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     qcli_cn = _safe_scan("qodercli_cn", lambda: scan_qodercli(bounds, cache, tool="qodercli_cn"),
                          _empty_qodercli, errors)
     hm = _safe_scan("hermes", lambda: scan_hermes(bounds, cache), _empty_hermes, errors)
+    local_logs = {tool: _safe_scan(tool, lambda tool=tool: _scan_usage_logs(tool, bounds, cache),
+                                   lambda: {"ranges": _empty_token_ranges()}, errors)
+                  for tool in ("reasonix", "trae_cli")}
     zc = _safe_scan("zcode", lambda: scan_zcode(bounds, cache), _empty_zcode, errors)
     dv = _safe_scan("devin", lambda: scan_devin(bounds, cache), _empty_devin, errors)
     mm = _safe_scan("minimax", lambda: scan_minimax(bounds, cache), _empty_minimax, errors)
@@ -22510,6 +22736,17 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
                 "credits": b.get("credits", 0.0), "sessions": len(b["sessions"]),
                 "models": model_formatter(b["models"]), "perf": _perf_summary(b.get("perf"))}
 
+    def log_range(tool, b):
+        row = token_usage_range(b)
+        if tool == "reasonix":
+            row["requests"] = sum(m.get("requests", 0) for m in b["models"].values())
+        else:
+            # A retained snapshot of a CLI event is no more authoritative
+            # about the number of requests than the current rollout.
+            for model in row["models"]:
+                model.pop("requests", None)
+        return row
+
     piranges = {k: token_usage_range(pi["ranges"][k]) for k in RANGE_KEYS}
     paranges = {k: token_usage_range(prime["ranges"][k]) for k in RANGE_KEYS}
     zcranges = {k: token_usage_range(zc["ranges"][k]) for k in RANGE_KEYS}
@@ -22673,6 +22910,8 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
         "hermes": {
             "ranges": hranges,
         },
+        **{tool: {"ranges": {k: log_range(tool, stats["ranges"][k]) for k in RANGE_KEYS}}
+           for tool, stats in local_logs.items() if token_total(stats["ranges"]["all"])},
         "zcode": {
             "ranges": zcranges,
         },
@@ -22741,7 +22980,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
 
 # Grok and DeepSeek have per-request pricing that cannot be recovered from an annual aggregate.
 _ANNUAL_MODEL_TOOLS = ("gemini", "hermes", "zcode", "mimocode", "workbuddy", "workbuddy_ai",
-                       "codebuddy", "qwencode", "devin", "minimax")
+                       "codebuddy", "qwencode", "devin", "minimax", "reasonix", "trae_cli")
 
 
 def _recalc_costs(result, *, round_totals=True):
@@ -22808,7 +23047,7 @@ def _recalc_costs(result, *, round_totals=True):
                     cost = authoritative_cost or (
                         ti / 1e6 * p["in"] + (to + reason) / 1e6 * p["out"]
                         + cr / 1e6 * p["cache_read"] + cw / 1e6 * p["cache_write"])
-                elif tool_key in ("hermes", "zcode", "mimocode", "devin", "minimax"):
+                elif tool_key in ("hermes", "zcode", "mimocode", "devin", "minimax", "reasonix", "trae_cli"):
                     cr = m.get("cr", 0)
                     cw = m.get("cw", 0)
                     reason = m.get("reason", 0)
@@ -22994,7 +23233,7 @@ def _pricing_metadata():
 # Account feeds (Grok Bot and the separate Build account) are never additive.
 _LEDGER_COST_COLUMNS = frozenset((
     "claude", "codex", "codex_reserve", "gemini", "grok", "hermes", "openclaw", "zcode",
-    "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
+    "reasonix", "trae_cli", "mimocode", "deveco", "devin", "minimax", "pi", "workbuddy", "workbuddy_ai", "codebuddy",
     "deepseek_harness",
     "opencode", "qwencode", "musecode", "cmdcode", "copilot", "prime_agent"))
 
@@ -23340,6 +23579,12 @@ def main():
             print(f"今日 思考   {human(mt['reason']):>6} {F}")
         print(f"今日 ≈成本  ${mt['cost']:.2f} {F}")
         print("---")
+    for tool, title in (("reasonix", "Reasonix"), ("trae_cli", "TRAE Code CLI")):
+        row = d.get(tool, {}).get("ranges", {}).get("today", {})
+        if token_total(row):
+            print(f"{title} {HEAD}")
+            print(f"今日 Token {human(token_total(row))} {F}")
+            print("---")
     # Command Code 块（assistant message 自带 usage + 真实 costUsd）
     cct = d["cmdcode"]["ranges"]["today"]
     if cct["sessions"] > 0:
@@ -24107,6 +24352,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
 
     _empty = lambda: {"claude": 0.0, "codex": 0.0, "codex_reserve": 0.0,
                        "gemini": 0.0, "grok": 0.0, "cursor": 0.0,
+                       "reasonix": 0.0, "trae_cli": 0.0,
                        "zcode": 0.0, "mimocode": 0.0, "deveco": 0.0, "devin": 0.0, "minimax": 0.0,
                        "pi": 0.0,
                        "workbuddy": 0.0, "workbuddy_ai": 0.0, "codebuddy": 0.0,
@@ -24275,10 +24521,11 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
             for key in TOKEN_FIELDS:
                 m[key] += mv.get(key, 0)
 
-    for tool_key, suffix in (("zcode", "ZCode"), ("mimocode", "MiMoCode"),
+    for tool_key, suffix in (("reasonix", "Reasonix"), ("trae_cli", "TRAE Code CLI"),
+                             ("zcode", "ZCode"), ("mimocode", "MiMoCode"),
                              ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
-        for dk, day_data in _iter_cached_token_days(cache.get(tool_key, {})):
+        for dk, day_data in _dashboard_token_days(cache, tool_key):
             if outside_period(dk, day_data):
                 continue
             d = days.setdefault(dk, _empty())
@@ -24571,6 +24818,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
               "gemini": round(v["gemini"], 2), "grok": round(v["grok"], 2),
               "hermes": round(v["hermes"], 2),
               "openclaw": round(v["openclaw"], 2),
+              "reasonix": round(v["reasonix"], 2), "trae_cli": round(v["trae_cli"], 2),
               "zcode": round(v["zcode"], 2), "mimocode": round(v["mimocode"], 2),
               "deveco": round(v["deveco"], 2),
               "devin": round(v["devin"], 2), "minimax": round(v["minimax"], 2),
@@ -24915,10 +25163,11 @@ def build_wrapped(period="all", refresh=True, _cache=None, _codex_days=None, _pr
             model_tok[name] = model_tok.get(name, 0) + token_total(usage)
 
     # --- ZCode / MiMoCode / DevEco Code / Devin / MiniMax Code ---
-    for tool_key, suffix in (("zcode", "ZCode"), ("mimocode", "MiMoCode"),
+    for tool_key, suffix in (("reasonix", "Reasonix"), ("trae_cli", "TRAE Code CLI"),
+                             ("zcode", "ZCode"), ("mimocode", "MiMoCode"),
                              ("deveco", "DevEco Code"),
                              ("devin", "Devin"), ("minimax", "MiniMax Code")):
-        for dk, day in _iter_cached_token_days(cache.get(tool_key, {})):
+        for dk, day in _dashboard_token_days(cache, tool_key):
             if cutoff and dk < cutoff:
                 continue
             for hour, amount in enumerate(day.get("hours", [])):

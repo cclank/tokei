@@ -54,6 +54,8 @@ export function cardTokens(id: string, usage: Usage, range: RangeKey): number {
     case "opencode":
     case "qwencode":
     case "kimicode":
+    case "reasonix":
+    case "trae_cli":
     case "cmdcode": return components(r);
     default: return 0;
   }

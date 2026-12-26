@@ -64,6 +64,8 @@ enum UsageCardOrdering {
         case "qwencode": r = u.qwencode.ranges.get(range)
         case "kimicode": r = u.kimicode.ranges.get(range)
         case "cmdcode": r = u.cmdcode.ranges.get(range)
+        case "reasonix": r = u.reasonix.ranges.get(range)
+        case "trae_cli": r = u.trae_cli.ranges.get(range)
         default: return 0
         }
         return r.in + r.out + r.cr + r.cw + r.reason

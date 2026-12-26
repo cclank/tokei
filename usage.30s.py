@@ -4304,7 +4304,7 @@ def _cached_codex_live_limits(max_age, allow_active_window=False, account_key=No
     cached = _load_json(CODEX_QUOTA_CACHE, {})
     fetched_at = cached.get("fetched_at")
     limits = cached.get("limits")
-    if not fetched_at or not limits:
+    if not fetched_at or not isinstance(limits, dict) or not limits:
         return None
     cached_account_key = cached.get("account_key")
     if account_key and cached_account_key and cached_account_key != account_key:
@@ -4318,6 +4318,17 @@ def _cached_codex_live_limits(max_age, allow_active_window=False, account_key=No
     except (TypeError, ValueError, OverflowError):
         return None
     age = now - fetched_at
+    if not math.isfinite(age) or age < -120:
+        return None
+    # A cache hit inside the normal five-minute TTL can still span a reset.
+    # Expire it once, without spinning if the next response itself is late.
+    for key in ("primary", "secondary", "monthly_quota"):
+        slot = limits.get(key)
+        if not isinstance(slot, dict):
+            continue
+        reset = _provider_number(slot.get("resets_at", slot.get("reset")))
+        if reset is not None and fetched_at < reset <= now:
+            return None
     if _codex_limits_exhausted_reset_at(limits, now_epoch=now) is not None:
         max_age = max(max_age, _QUOTA_EXHAUSTED_RECHECK_TTL)
     if age > max_age and not (
@@ -4971,7 +4982,7 @@ def _codex_read_rows(handle, start, limit):
         yield event
 
 
-def _codex_week_slot(limits):
+def _codex_duration_slot(limits, duration, legacy_name):
     if not isinstance(limits, dict):
         return None, None
     for name in ("primary", "secondary"):
@@ -4979,12 +4990,20 @@ def _codex_week_slot(limits):
         if not isinstance(slot, dict):
             continue
         minutes = slot.get("window_minutes")
-        if minutes == 10080 or (minutes is None and name == "secondary"):
+        if minutes == duration or (minutes is None and name == legacy_name):
             used, reset = slot.get("used_percent"), slot.get("resets_at")
             if (type(used) in (int, float) and 0 <= used <= 100
                     and type(reset) in (int, float) and math.isfinite(reset) and reset > 0):
                 return name, slot
     return None, None
+
+
+def _codex_week_slot(limits):
+    return _codex_duration_slot(limits, 10080, "secondary")
+
+
+def _codex_five_slot(limits):
+    return _codex_duration_slot(limits, 300, "primary")
 
 
 def _codex_peak_history(entry):
@@ -6725,6 +6744,56 @@ def _codex_same_week_reading(left, right):
             and a["used_percent"] == b["used_percent"] and abs(a["resets_at"] - b["resets_at"]) <= 2)
 
 
+def _codex_same_five_reading(left, right):
+    if not right or left.get("plan_type") != right.get("plan_type"):
+        return False
+    _, a = _codex_five_slot(left)
+    _, b = _codex_five_slot(right)
+    if not a or not b or a != b:
+        return False
+    _, w1 = _codex_week_slot(left)
+    _, w2 = _codex_week_slot(right)
+    return bool(w1 and w2 and abs(w1["resets_at"] - w2["resets_at"]) <= 2)
+
+
+def _codex_five_replay(entry, entries, live, at):
+    """A resumed session can replay 95% after the server has reported exhaustion.
+
+    Require an actual repeat, a matching weekly window and a newer independent
+    observation. Never infer exhaustion from token counts or a different window.
+    """
+    limits = entry["limits"]
+    name, five = _codex_five_slot(limits)
+    # Only correct small backwards steps near exhaustion. Larger changes can be
+    # a fresh grant or another account, even with the same plan.
+    if not five or not 95 <= five["used_percent"] < 100 or not at or five["resets_at"] <= at:
+        return None
+    since = _iso_to_epoch(entry.get("five_since"))
+    _, week = _codex_week_slot(limits)
+    if not since or since >= at or not week or week["resets_at"] <= at or not entry.get("plan"):
+        return None
+    best, observed = None, since
+    local = ((e.get("limits"), _iso_to_epoch(e["limits_ts"]))
+             for e in entries if e is not entry and e.get("limits_ts")
+             and e["limits_ts"] > entry["five_since"])
+    for other, stamp in chain([(live[0], live[2])] if live else (), local):
+        if (not stamp or not observed < stamp < at or at - stamp > _CODEX_QUOTA_TTL
+                or not isinstance(other, dict) or other.get("plan_type") != entry["plan"]):
+            continue
+        _, other_week = _codex_week_slot(other)
+        _, prior = _codex_five_slot(other)
+        if (not other_week or not prior or prior["resets_at"] <= at
+                or abs(other_week["resets_at"] - week["resets_at"]) > 2
+                or abs(prior["resets_at"] - five["resets_at"]) > 120):
+            continue
+        # A later non-exhausted reading supersedes earlier exhaustion too.
+        best, observed = (prior if 0 <= other_week["used_percent"] - week["used_percent"] <= 3
+                          else None), stamp
+    if best and best["used_percent"] == 100:
+        return name, best, observed
+    return None
+
+
 def _codex_resolve_week(entry, entries, live, at):
     """会话恢复可能给旧周额度贴上新时间。仅替换有独立证据的周窗口，保留最新 5h。"""
     limits = entry["limits"]
@@ -6852,6 +6921,7 @@ def scan_codex(bounds, cache, local_only=False):
                 events = []
                 file_limits = None; file_limits_ts = None; file_plan = None
                 week_since = None
+                five_since = None
                 file_g_limits = None; file_g_ts = None; file_g_plan = None
                 file_r_limits = None; file_r_ts = None
                 file_last_total = None
@@ -6873,6 +6943,7 @@ def scan_codex(bounds, cache, local_only=False):
                 history_base = entry.get("history_base", _CODEX_UNKNOWN)
                 file_limits = entry.get("limits"); file_limits_ts = entry.get("limits_ts")
                 week_since = entry.get("week_since") or file_limits_ts
+                five_since = entry.get("five_since") or file_limits_ts
                 file_plan = entry.get("plan")
                 file_g_limits = entry.get("g_limits"); file_g_ts = entry.get("g_ts")
                 file_g_plan = entry.get("g_plan")
@@ -7020,6 +7091,8 @@ def scan_codex(bounds, cache, local_only=False):
                             file_g_limits = rl
                             file_g_plan = rl.get("plan_type")
                         if rl.get("limit_id") == "codex" and (file_limits_ts is None or ts_iso > file_limits_ts):
+                            if not five_since or not _codex_same_five_reading(rl, file_limits):
+                                five_since = ts_iso
                             if not week_since or not _codex_same_week_reading(rl, file_limits):
                                 week_since = ts_iso
                             file_limits_ts = ts_iso
@@ -7112,6 +7185,7 @@ def scan_codex(bounds, cache, local_only=False):
                 "week_peak_history": week_peaks,
                 "limits": file_limits, "limits_ts": file_limits_ts, "plan": file_plan,
                 "week_since": week_since,
+                "five_since": five_since,
                 "g_limits": file_g_limits, "g_ts": file_g_ts, "g_plan": file_g_plan,
                 "reserve_limits": file_r_limits, "reserve_limits_ts": file_r_ts,
                 "last_total": file_last_total, "prev_total_key": prev_total_key,
@@ -7367,7 +7441,14 @@ def scan_codex(bounds, cache, local_only=False):
         plan_type = live_plan or (latest_limits or {}).get("plan_type")
         limits_updated = int(live_updated)
     elif latest_entry and latest_limits is latest_entry.get("limits"):
+        logged_at = limits_updated
         latest_limits, limits_updated = _codex_resolve_week(latest_entry, fc.values(), live, limits_updated)
+        replay = (_codex_five_replay(latest_entry, fc.values(), live, logged_at)
+                  if _codex_same_five_reading(latest_limits, latest_entry["limits"]) else None)
+        if replay:
+            name, five, observed = replay
+            latest_limits = {**latest_limits, name: five}
+            limits_updated = min(limits_updated, int(observed))
 
     # 窗口翻篇后本机又消耗了多少 —— 用来区分「确实回满了」和「读数已经失真」。
     # now_epoch=0 让映射函数只做槽位归类,不触发过期处理。
@@ -7475,7 +7556,7 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
         values["monthly_quota"] = monthly
     for pct_key, reset_key in (("p5", "r5"), ("pw", "rw")):
         reset = values[reset_key]
-        if not reset or now_epoch <= reset:
+        if not reset or now_epoch < reset:
             # A live request can fail while a cached reset is still days away.
             # Keep the last actual reading visible, but never record it as a new observation.
             if (values[pct_key] is not None and updated is not None

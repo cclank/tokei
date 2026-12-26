@@ -427,6 +427,18 @@ class CodexQuotaValuesTests(unittest.TestCase):
             USAGE._codex_limits_exhausted_reset_at(limits, now_epoch=now),
             int(now + 86400))
 
+    def test_recent_cache_expires_at_the_first_reset_even_with_a_live_week(self):
+        now = 1_800_000_000
+        cached = {"fetched_at": now - 20, "limits": {
+            "primary": {"used_percent": 95, "window_minutes": 300, "resets_at": now},
+            "secondary": {"used_percent": 15, "window_minutes": 10080, "resets_at": now + 86400}}}
+        with mock.patch.object(USAGE, "_load_json", return_value=cached):
+            self.assertIsNotNone(USAGE._cached_codex_live_limits(300, now_epoch=now - 1))
+            self.assertIsNone(USAGE._cached_codex_live_limits(300, now_epoch=now))
+            self.assertIsNone(USAGE._cached_codex_live_limits(300, now_epoch=now + 2))
+            cached["fetched_at"] = now + 900
+            self.assertIsNone(USAGE._cached_codex_live_limits(300, now_epoch=now - 1))
+
     def test_exhausted_limits_refreshes_once_reset_reached(self):
         """重置时间一到，缓存视为过期，立即发起联网请求更新额度。"""
         now = USAGE.datetime.now().timestamp()
@@ -715,6 +727,40 @@ class CodexScanFreshnessTests(unittest.TestCase):
                 self.assertEqual(result["limits"]["primary"]["used_percent"], expected)
                 if expected == current:
                     self.assertEqual(result["limits_updated"], first["limits_updated"])
+
+    def test_resuming_replayed_five_hour_slot_cannot_hide_exhaustion(self):
+        def row(minute, used, remaining_offset=0, week=15, plan="pro", week_offset=0):
+            limits = {"limit_id": "codex", "plan_type": plan,
+                      "primary": {"window_minutes": 300, "used_percent": used,
+                                  "resets_at": self.RESET + remaining_offset},
+                      "secondary": {"window_minutes": 10080, "used_percent": week,
+                                    "resets_at": self.RESET + 86400 + week_offset}}
+            return self.token_count(1, minute, (10, 0, 1, 0), (10, 0, 1, 0), limits)
+
+        for latest, offset, plan, minute, initial, observed_week, expected in [
+                (95, -60, "pro", 7, {}, 16, 100), (95, 0, "pro", 7, {}, 16, 100),
+                (95, 0, "free", 7, {}, 16, 95), (95, 0, "pro", 15, {}, 16, 95),
+                (95, -1200, "pro", 7, {}, 16, 95), (0, 0, "pro", 7, {}, 16, 0),
+                (96, 0, "pro", 7, {}, 16, 96), (95, 0, "pro", 7, {"plan": "free"}, 16, 95),
+                (95, 0, "pro", 7, {"week_offset": 86400}, 16, 95),
+                (95, 0, "pro", 7, {}, 27, 95), (95, 0, "pro", 7, {}, 1, 95)]:
+            with self.subTest(latest=latest, offset=offset, plan=plan, minute=minute), \
+                    tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+                resumed = Path(tmp, "rollout-old.jsonl")
+                resumed.write_text(row(1, 95, **initial) + "\n")
+                Path(tmp, "rollout-active.jsonl").write_text(row(6, 100, offset, observed_week, plan) + "\n")
+                cache = {"v": USAGE._SCAN_CACHE_VERSION}
+                USAGE.scan_codex(self.bounds(), cache, local_only=True)
+                with resumed.open("a") as handle:
+                    handle.write(row(minute, latest) + "\n")
+                for source in (cache, {}):
+                    result = USAGE.scan_codex(self.bounds(), source, local_only=True)
+                    values = USAGE._codex_quota_values(result["limits"], now_epoch=0)
+                    self.assertEqual(values["p5"], expected)
+                    if expected == 100:
+                        self.assertEqual((values["pw"], values["r5"]), (16, self.RESET + offset))
+                        self.assertEqual(result["limits_updated"], _epoch(2024, 1, 8, 1, 6))
 
     def test_scan_reports_reading_time_and_usage_since_reset(self):
         with tempfile.TemporaryDirectory() as tmp:

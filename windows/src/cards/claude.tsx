@@ -26,6 +26,10 @@ import { CycleSpendRow } from "./CycleSpendRow";
 
 export const EMPTY_CLAUDE_RANGE: ClaudeRange = { hit: 0, in: 0, out: 0, cr: 0, cw: 0, cost: 0, models: [], sessions: 0 };
 
+function hasUsage(r: ClaudeRange): boolean {
+  return (r.sessions ?? 0) > 0 || r.in > 0 || r.out > 0 || r.cr > 0 || r.cw > 0;
+}
+
 function ClaudeQuotaStatus({ stat }: { stat: ClaudeStat }) {
   // 读数是一起刷新的：只要还有一个窗口是新的，其余过期的只是窗口翻篇（行上写「已重置」）
   const fresh =
@@ -83,7 +87,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
   return (
     <VStack>
       <CardHead title="Claude Code" tint={Theme.claude} sessions={sessions} />
-      {sessions > 0 ? (
+      {hasUsage(r) ? (
         <>
           <CostHeadline value={Fmt.human(r.in + r.out + r.cr + r.cw)} caption={L("%@ 总量", ctx.rangeLabel)} />
           <MetricGrid
@@ -112,6 +116,11 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
           />
         )
       )}
+      {c.desktop_recorded_only && (
+        <span style={{ fontSize: fs(9.5), color: T.tertiary }}>
+          {L("Claude Desktop 仅统计本机留有日期和 Token 计数的回复。")}
+        </span>
+      )}
       {state !== "unavailable" ? (
         <>
           <ThinDivider />
@@ -128,7 +137,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
           <ClaudeQuotaStatus stat={c} />
         </>
       ) : (
-        sessions > 0 && (
+        hasUsage(r) && (
           <>
             <ThinDivider />
             {ctx.previewing ? <QuotaLoading /> : (
@@ -156,7 +165,7 @@ export const claudeCard: CardSpec = {
   tint: Theme.claude,
   active: ({ usage, range }) => {
     const c = usage.claude;
-    return (getRange(c.ranges, range, EMPTY_CLAUDE_RANGE).sessions ?? 0) > 0 || c.q5 != null || c.q7 != null || c.qf != null;
+    return hasUsage(getRange(c.ranges, range, EMPTY_CLAUDE_RANGE)) || c.q5 != null || c.q7 != null || c.qf != null;
   },
   render: (ctx) => <ClaudeCard ctx={ctx} />,
 };

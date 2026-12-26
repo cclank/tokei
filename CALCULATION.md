@@ -8,7 +8,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 
 | 工具 | 日志路径 | 格式 |
 |------|---------|------|
-| Claude Code | `~/.claude/*/*.jsonl` | JSONL, `type=assistant` 行含 `message.usage` |
+| Claude Code | `~/.claude/projects/**/*.jsonl`，以及 [Claude Desktop](#claude-desktop) | 有日期和用量计数的助手回复 |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` | SQLite (`gen_metadata` 与 `steps.metadata` protobuf) / JSON (`messages[].tokens`) |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`、`sessions/*/*/{summary,signals,usage}.json`、`agent-host*/sessions/*/usage.json` | 逐调用事件、会话指标和逐轮用量 |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | JSON 快照；会话、消息、响应、工具调用、时间 |
@@ -58,6 +58,23 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 - 输出 = `output_tokens`
 - 缓存读 = `cache_read_input_tokens`
 - 缓存写 = `cache_creation_input_tokens`
+
+#### Claude Desktop
+
+桌面端与 Claude Code 共用一张卡片。macOS 使用 `~/Library/Application Support/Claude`，
+Windows 使用 Roaming 或 Local 下的 Claude 目录，Linux 使用 XDG 配置目录下的 Claude。
+只读以下来源，使用已记录的 Token 计数，不启动 Claude，不请求网络或登录凭据。
+
+- `local-agent-mode-sessions` 和 `claude-code-sessions` 中 `.claude/projects` 与
+  `.claude/transcripts` 下的 JSONL 会话和子代理记录。跳过 `audit.jsonl`。
+- `IndexedDB/https_claude.ai_0.indexeddb.leveldb` 中 `claude-conversation-store`
+  的 `trees`。只解析当前有效的数据文件，按序列号处理覆盖和删除，缓存中不保存正文、
+  会话标题、账号或组织字段。
+
+仅合并有日期、稳定标识、模型和用量字段的助手回复。重复的流式片段取完整计数，
+不叠加 `result.modelUsage` 累计快照。没有计数的聊天、没有日期的记录和无法解析的缓存
+不进入统计。不会根据文本长度、文件修改时间或额度百分比推算历史。桌面端数据可能不完整。
+已进入本机账本的历史仍会保留，清空本机源文件不会把这部分用量清零。
 
 **Codex** — `input_tokens` 已包含缓存,`output_tokens` 已包含推理:
 - 输入 = `input_tokens - cached_input_tokens`

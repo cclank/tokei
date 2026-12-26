@@ -785,7 +785,7 @@ struct PanelView: View {
         let dvr = u.devin.ranges.get(sel), mmr = u.minimax.ranges.get(sel)
         return [
             ToolCardItem(id: "claude", name: "Claude", visible: showClaude,
-                         active: cr.sessions > 0 || u.claude.q5 != nil ||
+                         active: cr.hasUsage || u.claude.q5 != nil ||
                              u.claude.q7 != nil || u.claude.qf != nil,
                          tint: Theme.claude,
                          content: AnyView(claudeBlock(u.claude, cr))),
@@ -988,7 +988,7 @@ struct PanelView: View {
         ])
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Claude Code", tint: Theme.claude, sessions: r.sessions, toolID: "claude")
-            if r.sessions > 0 {
+            if r.hasUsage {
                 CostHeadline(value: Fmt.human(r.in + r.out + r.cr + r.cw), caption: L("%@ 总量", sel.label), tint: Theme.claude)
                 metricGrid([
                     .init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost)),
@@ -1017,6 +1017,12 @@ struct PanelView: View {
                 })
             }
 
+            if c.desktop_recorded_only == true {
+                Text(L("Claude Desktop 仅统计本机留有日期和 Token 计数的回复。"))
+                    .font(.system(size: Theme.fontSize(9.5)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if quotaState != .unavailable {
                 thinDivider
                 if let q5 = c.q5 {
@@ -1033,7 +1039,7 @@ struct PanelView: View {
                              tint: .orange, stale: c.qf_stale == true, dimWhenStale: false)
                 }
                 claudeQuotaStatus(c)
-            } else if r.sessions > 0 {
+            } else if r.hasUsage {
                 thinDivider
                 quotaStateNotice(
                     title: L("暂未获取到额度数据"),

@@ -179,6 +179,7 @@ struct ClaudeRange: Codable {
     var perf: PerfStat? = nil
 
     var tokens: Int { `in` + out + cr + cw }
+    var hasUsage: Bool { sessions > 0 || tokens > 0 }
 }
 
 struct ClaudeRanges: Codable {
@@ -221,6 +222,7 @@ struct ClaudeStat: Codable {
     var q5_stale: Bool?
     var q7_stale: Bool?
     var qf_stale: Bool?
+    var desktop_recorded_only: Bool?
 }
 
 struct CodexRange: Codable {

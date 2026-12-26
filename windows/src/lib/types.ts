@@ -83,6 +83,7 @@ export interface ClaudeRange {
 
 export interface ClaudeStat {
   ranges: Ranges<ClaudeRange>;
+  desktop_recorded_only?: boolean;
   session_name?: string;
   session_total?: number;
   q5?: number | null;

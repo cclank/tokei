@@ -191,6 +191,13 @@ class DoubaoBinaryTests(unittest.TestCase):
         value = cached([conversation()]); value["中文"] = "豆包😀"
         for compressed in (True, False):
             self.assertEqual(USAGE._doubao_v8_value(stored(value, compressed)), value)
+        # Chromium 159 writes Blink 21 and V8 16 for ordinary objects and for
+        # Snappy-wrapped values. Only the known JSON-like tags are accepted.
+        current = blink(value).replace(b"\xff\x0f", b"\xff\x10", 1)
+        for data in (current, b"\xff\x11\x02" + snappy_literal(current)):
+            self.assertEqual(USAGE._doubao_v8_value(b"\x03" + data), value)
+        with self.assertRaises(ValueError):
+            USAGE._doubao_v8_value(b"\x03" + current.replace(b"\xff\x10", b"\xff\x11", 1))
         # Root array gets ID 0; child object ID 1 can be referenced again.
         encoded = b"A\x02oS\x01xU\x01{\x01^\x01$\x00\x02"
         header = b"\0\xff\x15\xfe" + b"\0" * 12 + b"\xff\x0f"

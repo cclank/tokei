@@ -1022,3 +1022,4 @@
 "%@ 总量 · 本机会话" = "%@ · Sessions locales";
 "%@ 总量 · 多设备会话" = "%@ · Sessions synchronisées";
 "按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。" = "Le total des sessions et de l’historique conservé sur vos appareils pour ces dates peut différer du cumul du compte Codex.";
+"Claude Desktop 仅统计本机留有日期和 Token 计数的回复。" = "Claude Desktop ne compte que les réponses locales datées avec des compteurs de tokens.";

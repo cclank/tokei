@@ -183,6 +183,11 @@ def _existing_dirs(paths):
 
 
 CLAUDE_DIR = os.path.join(HOME, ".claude", "projects")
+CLAUDE_DESKTOP_DIRS = _path_candidates(
+    "TOKEI_CLAUDE_DESKTOP_DIR", os.path.join(HOME, "Library", "Application Support", "Claude"),
+    os.path.join(APPDATA, "Claude") if _IS_WINDOWS else None,
+    os.path.join(LOCALAPPDATA, "Claude") if _IS_WINDOWS else None,
+    _linux_xdg_path("XDG_CONFIG_HOME", "Claude"))
 CODEX_DIR = os.path.join(HOME, ".codex", "sessions")
 CODEX_ARCHIVED_DIR = os.path.join(HOME, ".codex", "archived_sessions")
 CODEX_AUTH = os.path.join(HOME, ".codex", "auth.json")
@@ -1434,7 +1439,7 @@ def _scan_shard_payloads(key, value, *, summary=False, reusable=None):
 
 
 # The dashboard and project trail share these session fields.
-_DAY_VIEW_FIELDS = {"claude": ("proj", "days", "day_hours"), "codex": ("proj", "days")}
+_DAY_VIEW_FIELDS = {"claude": ("proj", "days", "day_hours", "desktop_source"), "codex": ("proj", "days")}
 
 
 # Increment the view version when Claude deduplication or aggregation changes.
@@ -2294,7 +2299,27 @@ def _ledger_merge_sources(kept, current, tool=None):
         # v1 had no provenance. Preserve only its unattributed remainder, not
         # the whole old total plus all currently visible sessions.
         sources["legacy"] = _perf_drop_empty(_ledger_values(kept, live, subtract=True))
+    # Desktop and CLI can retain the same reply under different filenames.
+    # Keep only hashed aliases with the normal, expiring source metadata so
+    # a rebuilt scan cache cannot promote a surviving copy to a new request.
+    mirrors = ({alias: owner for owner, row in sources.items()
+                for alias in row.get("_claude_mirrors", {})} if tool == "claude" else {})
     for source, snapshot in current.items():
+        if tool == "claude" and (mirrors or "_claude_mirrors" in snapshot):
+            incoming = snapshot.get("_claude_mirrors", {})
+            owner = mirrors.get(source, source)
+            if owner not in sources:
+                owner = next((name for name in incoming if name in sources), owner)
+            names = dict(sources.get(owner, {}).get("_claude_mirrors", {}))
+            names.update(incoming)
+            if source != owner:
+                names[source] = 1
+                source = owner
+            names.pop(owner, None)
+            if names:
+                snapshot = dict(snapshot, _claude_mirrors=names)
+                if owner in sources:
+                    sources[owner] = dict(sources[owner], _claude_mirrors=names)
         authoritative_codex_source = (
             tool in ("codex", "codex_reserve")
             and snapshot.get("_accounting_version", 0) >= _CODEX_ACCOUNTING_VERSION
@@ -2321,6 +2346,7 @@ def _ledger_merge_sources(kept, current, tool=None):
     result = {}
     for snapshot in sources.values():
         result = _ledger_values(result, snapshot)
+    result.pop("_claude_mirrors", None)
     result["_sources"] = sources
     return result
 
@@ -3090,7 +3116,7 @@ def _prefer_claude_event(candidate, existing):
     return candidate.get("wf", 0) > existing.get("wf", 0)
 
 
-def _dedupe_claude_events(file_events):
+def _dedupe_claude_events(file_events, on_mirror=None):
     selected = []
     exact = {}
     by_message = {}
@@ -3106,7 +3132,11 @@ def _dedupe_claude_events(file_events):
             if index is None:
                 for candidate_index in by_message.get(message_id, []):
                     existing = selected[candidate_index][1]
-                    if event.get("sidechain") or existing.get("sidechain"):
+                    # The desktop mirror can omit the request ID. Never collapse
+                    # two distinct, known request IDs on the basis of a message ID.
+                    mirror = ((event.get("desktop") or existing.get("desktop"))
+                              and (not request_id or not existing.get("request_id")))
+                    if event.get("sidechain") or existing.get("sidechain") or mirror:
                         index = candidate_index
                         break
         elif event.get("event_id"):
@@ -3114,6 +3144,22 @@ def _dedupe_claude_events(file_events):
             index = exact.get(exact_key)
 
         if index is not None:
+            existing_source, existing = selected[index]
+            if (event.get("desktop") or existing.get("desktop")) and message_id:
+                # Keep the owning transcript's provenance even when the cache
+                # has a later streamed counter. A removed mirror cannot become
+                # a second retained source after the next refresh.
+                if (on_mirror and source != existing_source and not event.get("sidechain")
+                        and not existing.get("sidechain")):
+                    on_mirror(existing_source, source)
+                owner = source if existing.get("desktop") and not event.get("desktop") else existing_source
+                chosen = event if _prefer_claude_event(event, existing) else existing
+                if not chosen.get("request_id") and (request_id or existing.get("request_id")):
+                    chosen = dict(chosen, request_id=request_id or existing["request_id"])
+                selected[index] = (owner, chosen)
+                if exact_key is not None:
+                    exact[exact_key] = index
+                continue
             if _prefer_claude_event(event, selected[index][1]):
                 selected[index] = (source, event)
                 if exact_key is not None:
@@ -3589,6 +3635,8 @@ def _claude_parse_file(path, entry, size):
 
 
 def _claude_read_entry(path, entry, stat):
+    if isinstance(stat, _ClaudeDesktopFile):
+        return stat.read(path)
     events, proj, cut, end, costs = _claude_parse_file(path, entry, stat.st_size)
     events = [event for _, event in _dedupe_claude_events((path, item) for item in events)]
     return {"sig": f"{stat.st_mtime}:{stat.st_size}", "events": events, "proj": proj,
@@ -3701,7 +3749,7 @@ def _claude_related_sources(links, changed=None):
     return related
 
 
-def _claude_selected_runs(fc, related):
+def _claude_selected_runs(fc, related, on_mirror=None):
     if not related:
         for path in fc:
             yield path, None
@@ -3716,7 +3764,7 @@ def _claude_selected_runs(fc, related):
     for path in fc.keys() - related:
         by_path[path] = [placeholder]
     pairs = ((path, event) for path in fc for event in by_path.get(path, ()))
-    for path, run in groupby(_dedupe_claude_events(pairs), key=lambda pair: pair[0]):
+    for path, run in groupby(_dedupe_claude_events(pairs, on_mirror), key=lambda pair: pair[0]):
         yield path, [event for _, event in run] if path in related else None
 
 
@@ -3766,12 +3814,12 @@ def _accumulate_claude_run(events, aggregate):
     return quota_days
 
 
-def _aggregate_claude_events(fc, previous=None, reused=None, related=None):
+def _aggregate_claude_events(fc, previous=None, reused=None, related=None, on_mirror=None):
     view = {}
     aggregates = {}
     if related is None:
         related = _claude_related_sources({p: _claude_source_links(p, e) for p, e in fc.items()})
-    for order, (path, events) in enumerate(_claude_selected_runs(fc, related)):
+    for order, (path, events) in enumerate(_claude_selected_runs(fc, related, on_mirror)):
         entry = fc[path]
         # Reuse only when both scans proved this source independent. New entries lack days.
         sig = entry.get("sig") if events is None else None
@@ -3801,6 +3849,167 @@ def _aggregate_claude_events(fc, previous=None, reused=None, related=None):
         elif path not in view:
             entry.update(days={}, hours=[0] * 24, day_hours={}, dh=[])
     return view
+
+
+# Claude Desktop retains standard transcripts inside each Code / Cowork
+# session, and (in some versions) individual assistant counters in IndexedDB.
+# Only dated requests with an identity can enter the shared Claude ledger.
+def _claude_desktop_id(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[\w.:/-]{1,256}", value) else None
+
+
+def _claude_desktop_event(row):
+    if not isinstance(row, dict) or row.get("tombstone"):
+        return None
+    if row.get("type") == "assistant":
+        msg = row.get("message")
+    elif row.get("sender") == "assistant":
+        msg = row
+    else:
+        return None  # Includes cumulative result.modelUsage, not another request.
+    if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+        return None
+    mid = _claude_desktop_id(msg.get("id")) or _claude_desktop_id(row.get("uuid"))
+    model = msg.get("model")
+    if (not mid or not isinstance(model, str) or model in ("<synthetic>", "unknown")
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 ._:/\[\]()+-]{0,199}", model)):
+        return None
+    stamp = row.get("timestamp") or row.get("created_at")
+    try:
+        when = _recorded_datetime(stamp)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+    if not when or when.year < 2020 or when.date() > date.today() + timedelta(days=1):
+        return None
+    usage = msg["usage"]
+    fields = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    if any(type(usage.get(k, 0)) is not int or not 0 <= usage.get(k, 0) <= 10**12 for k in fields):
+        return None
+    if not any(usage.get(k) for k in fields):
+        return None
+    creation = usage.get("cache_creation") or {}
+    if not isinstance(creation, dict) or any(
+            type(creation.get(k, 0)) is not int or not 0 <= creation.get(k, 0) <= 10**12
+            for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")):
+        return None
+    # No title, text, cwd, account or organisation is retained from the cache.
+    event = _claude_usage({
+        "type": "assistant", "message": {"id": mid, "model": model, "usage": usage},
+        "requestId": _claude_desktop_id(row.get("requestId") or row.get("request_id")),
+        "isSidechain": row.get("isSidechain"),
+    })
+    event.update(timestamp=when.isoformat(), desktop=True)
+    return event
+
+
+def _claude_desktop_transcript(path):
+    limit = 16 * 1024 * 1024
+    with open(path, "rb") as stream:
+        while True:
+            line = stream.readline(limit + 1)
+            if not line:
+                return
+            if len(line) > limit:
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(limit)
+                continue
+            if b'"usage"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            event = _claude_desktop_event(row)
+            if event:
+                yield event, row.get("sessionId") or row.get("session_id")
+
+
+def _claude_desktop_session(session):
+    if isinstance(session, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", session):
+        return session + ".jsonl"
+    return None
+
+
+class _ClaudeDesktopFile:
+    """Expose a transcript or an already selected IndexedDB row to the scan cache."""
+    def __init__(self, mtime, size, events=None):
+        self.st_mtime, self.st_size, self.events = mtime, size, events
+
+    def read(self, path):
+        source = os.path.basename(path)
+        events = self.events
+        if events is None:
+            if isinstance(self.st_size, str):
+                raise OSError("missing Claude Desktop cache row")
+            records = list(_claude_desktop_transcript(path))
+            sessions = {_claude_desktop_session(s) for _, s in records}
+            if len(sessions) == 1 and not _claude_subagent_parent(path):
+                source = sessions.pop() or source
+            events = [event for event, _ in records]
+        return {"sig": f"{self.st_mtime}:{self.st_size}", "desktop_source": source,
+                "events": [e for _, e in _dedupe_claude_events((path, e) for e in events)],
+                "proj": None, "perf_v": _CLAUDE_PERF_VERSION, "costs": []}
+
+
+def _claude_desktop_logs(root):
+    # Do not descend into mounted workspaces, app storage or unrelated hidden trees.
+    junction = getattr(os.path, "isjunction", None)
+    for name in ("local-agent-mode-sessions", "claude-code-sessions"):
+        directory = os.path.join(root, name)
+        if not os.path.isdir(directory) or os.path.realpath(directory) != directory:
+            continue
+        pending = [(directory, 0, False)]
+        while pending:
+            folder, depth, transcript = pending.pop()
+            try:
+                with os.scandir(folder) as entries:
+                    for item in entries:
+                        if item.is_symlink() or (junction and junction(item.path)):
+                            continue
+                        if item.is_dir(follow_symlinks=False):
+                            if item.name == ".claude" and not transcript:
+                                for kind in ("projects", "transcripts"):
+                                    child = os.path.join(item.path, kind)
+                                    if (os.path.isdir(child) and not os.path.islink(child)
+                                            and os.path.realpath(child) == child):
+                                        pending.append((child, 0, True))
+                            elif (depth < 6 and not item.name.startswith(".")
+                                  and item.name not in ("node_modules", "mounts", "workspace", "outputs", "uploads")):
+                                pending.append((item.path, depth + 1, transcript))
+                        elif (transcript and item.name.endswith(".jsonl") and item.name != "audit.jsonl"
+                              and item.is_file(follow_symlinks=False)):
+                            st = item.stat(follow_symlinks=False)
+                            yield item.path, _ClaudeDesktopFile(st.st_mtime, st.st_size)
+            except OSError:
+                continue
+
+
+def _claude_add_desktop(files, fc, cache):
+    desktop, indexes = {}, {}
+    previous = cache.get("_claude_desktop_index") or {}
+    for base in CLAUDE_DESKTOP_DIRS:
+        if not os.path.isdir(base) or os.path.islink(base):
+            continue
+        root = os.path.realpath(base)
+        desktop.update(_claude_desktop_logs(root))
+        db = os.path.join(root, "IndexedDB", "https_claude.ai_0.indexeddb.leveldb")
+        if not os.path.isdir(db) or os.path.realpath(db) != db:
+            continue
+        try:
+            index, found = _claude_desktop_cache(db, fc, previous.get(db, {}))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, struct.error):
+            # A rotation, oversized database or unsupported format must not
+            # discard the last valid scan or stop the independent CLI scan.
+            index = previous.get(db, {})
+            found = {p: None for p in index.get("files", {}) if p in fc}
+        if index:
+            indexes[db] = index
+        desktop.update(found)
+    if previous != indexes:
+        cache["_claude_desktop_index"] = indexes
+        cache["_dirty"] = True
+    files.update(desktop)
+    return bool(desktop)
 
 
 def _claude_log_stats():
@@ -3840,7 +4049,7 @@ def _refresh_independent_claude(summary, info, files, changed, parsed_entries):
         # Independent sources each occupy one run. Other runs keep their original order.
         old["runs"][0][1] = local_view[path]["runs"][0][1]
         old["sig"] = entry["sig"]
-        daily.rows[path].update({k: entry[k] for k in _DAY_VIEW_FIELDS["claude"]})
+        daily.rows[path].update({k: entry[k] for k in _DAY_VIEW_FIELDS["claude"] if k in entry})
         rows[path] = dict(daily.rows[path], sig=entry["sig"], perf_v=entry["perf_v"])
     source = canonical.stage()
     day_ref = daily.stage()
@@ -3889,6 +4098,7 @@ def scan_claude(bounds, cache):
     cache.pop("_claude_reuse_buckets", None)
     summary = fc if isinstance(fc, _ClaudeScanSummary) else None
     files = _claude_log_stats()
+    desktop = _claude_add_desktop(files, fc, cache)
     zone = _claude_view_zone()
     parsed_entries = {}
     if summary is not None:
@@ -3916,7 +4126,7 @@ def scan_claude(bounds, cache):
         if st is None:
             continue
         mtime, size = st.st_mtime, st.st_size
-        if mtime > cur_mtime:
+        if not isinstance(st, _ClaudeDesktopFile) and mtime > cur_mtime:
             cur_mtime = mtime
             cur_file = f
         sig = f"{mtime}:{size}"
@@ -3944,6 +4154,19 @@ def scan_claude(bounds, cache):
         fc.pop(p, None)
         changed = True
 
+    aliases = cache.get("_claude_desktop_aliases") or {}
+
+    def identity(path, row):
+        name = row.get("desktop_source") or os.path.basename(path)
+        return aliases.get(name, name)
+
+    def link_mirrors(first, second):
+        # Existing rows precede newly discovered ones in the manifest. Continue
+        # using the original ledger ID when only one copy survives a cleanup.
+        a, b = identity(first, fc[first]), identity(second, fc[second])
+        if a != b:
+            aliases[b] = a
+
     ref = cache.get("_claude_quota_ref")
     if not fc and not files:
         # A missing installation has no live quota events. Avoid rewriting empty shards.
@@ -3963,7 +4186,10 @@ def scan_claude(bounds, cache):
                 pass
         reused = set()
         links = {p: _claude_source_links(p, e) for p, e in fc.items()}
-        cache["_claude_quota_view"] = _aggregate_claude_events(fc, previous, reused, _claude_related_sources(links))
+        cache["_claude_quota_view"] = _aggregate_claude_events(
+            fc, previous, reused, _claude_related_sources(links), link_mirrors if desktop else None)
+        if aliases:
+            cache["_claude_desktop_aliases"] = aliases
         cache["_claude_links"] = links
         if (reused and summary and isinstance(summary.source, list) and len(summary.source) > 1
                 and summary.bucket_count == _SCAN_SHARD_BUCKETS and tuple(fc) == tuple(summary)
@@ -4015,15 +4241,19 @@ def scan_claude(bounds, cache):
             except ValueError:
                 continue
             for k in classify(d):
-                B[k]["sessions"].add(f)
+                B[k]["sessions"].add(identity(f, entry) if desktop or aliases else f)
     # 项目名随天入账本(list 会被 snapshot 原样存档;_ledger_day_total 只加数值,不受影响),
     # 日志被清理后回顾页仍能回答"那天在干什么"。
     for dk, names in day_projects.items():
         live_days[dk]["projects"] = sorted(names)[:3]
 
     claude_sources = _ledger_file_sources(
-        fc, lambda path, _: os.path.basename(path),
+        fc, identity,
         accounting_version=_CLAUDE_ACCOUNTING_VERSION)
+    for name, target in aliases.items():
+        digest = hashlib.sha256(name.encode()).hexdigest()
+        for row in claude_sources.get(target, {}).values():
+            row.setdefault("_claude_mirrors", {})[digest] = 1
     # 仍在盘上的会话升级到新版口径后，若某天不再产生事件（例如旧版虚增的 [1m]/续接侧调用），
     # 用同来源 ID 的新版空记录替换旧版快照；已删除日志仍保留在账本中。
     stored_claude = _load_ledger()["tools"].get("claude") or {}
@@ -4032,7 +4262,7 @@ def scan_claude(bounds, cache):
         for path, entry in fc.items():
             if not isinstance(entry, dict):
                 continue
-            ident = os.path.basename(path)
+            ident = identity(path, entry)
             live_identities.setdefault(ident, set()).update((entry.get("days") or {}).keys())
         for ident, live_day_keys in live_identities.items():
             source_id = hashlib.sha256(str(ident).encode()).hexdigest()
@@ -4072,6 +4302,7 @@ def scan_claude(bounds, cache):
 
     return {
         "ranges": B,
+        **({"desktop_recorded_only": True} if desktop else {}),
         "cur": {"in": cur_in, "out": cur_out, "cr": cur_cr, "cw": cur_cw,
                 "name": os.path.basename(cur_file)[:8] if cur_file else "-"},
     }
@@ -4079,10 +4310,10 @@ def scan_claude(bounds, cache):
 
 def _claude_usage(line, want_dt=False):
     try:
-        o = json.loads(line)
+        o = line if isinstance(line, dict) else json.loads(line)
     except Exception:
         return None
-    if o.get("type") != "assistant":
+    if not isinstance(o, dict) or o.get("type") != "assistant":
         return None
     dt = None
     if want_dt:
@@ -4092,8 +4323,8 @@ def _claude_usage(line, want_dt=False):
             return None
         dt = dt.astimezone()
     msg = o.get("message", {})
-    u = msg.get("usage")
-    if not u:
+    u = msg.get("usage") if isinstance(msg, dict) else None
+    if not u or not isinstance(u, dict):
         return None
     inp = u.get("input_tokens", 0) or 0
     out = u.get("output_tokens", 0) or 0
@@ -15416,7 +15647,7 @@ def _openclaw_token_total(usage):
     return sum(usage.get(key, 0) for key in ("in", "out", "cr", "cw"))
 
 
-def _openclaw_datetime(value):
+def _recorded_datetime(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         seconds = float(value) / 1000 if value > 10_000_000_000 else float(value)
         try:
@@ -15442,9 +15673,9 @@ def _openclaw_usage_record(event, created_at=None, session_model=None):
     # The persisted event timestamp is authoritative. created_at mirrors it on
     # current databases and is the stable fallback when optional JSON fields are
     # absent; message.timestamp can precede persistence by several seconds.
-    occurred_at = (_openclaw_datetime(event.get("timestamp"))
-                   or _openclaw_datetime(created_at)
-                   or _openclaw_datetime(message.get("timestamp")))
+    occurred_at = (_recorded_datetime(event.get("timestamp"))
+                   or _recorded_datetime(created_at)
+                   or _recorded_datetime(message.get("timestamp")))
     if occurred_at is None:
         return None
 
@@ -16896,7 +17127,7 @@ def scan_grok_bot(bounds, cache):
 # Agent conversations; never turn cache sizes, model-item keys or task duration
 # into tokens, model names or throughput. This bounded reader uses only stdlib,
 # opens no database for writing, and never reads Cookies, Login Data or Keychain.
-_DOUBAOWORK_CACHE_VERSION = 2
+_DOUBAOWORK_CACHE_VERSION = 3  # Revisit caches with Blink 21 / V8 16 values.
 _DOUBAOWORK_MAX_FILE = 64 * 1024 * 1024
 _DOUBAOWORK_MAX_VALUE = 16 * 1024 * 1024
 
@@ -17259,7 +17490,7 @@ def _doubao_v8_value(data):
             if offset < reader.pos or offset + size != len(payload):
                 raise _DoubaoDataError("invalid Blink trailer")
             end = offset
-    if reader.take(1) != b"\xff" or reader.varint() not in (13, 14, 15):
+    if reader.take(1) != b"\xff" or reader.varint() not in (13, 14, 15, 16):
         raise _DoubaoDataError("unsupported V8 envelope")
     reader.data = payload[:end]
     refs, remaining = [], [200000]
@@ -17396,17 +17627,122 @@ def _doubao_blob_signatures(paths):
     return signatures
 
 
-def _doubao_read_db(root, files, blob_paths=None):
+def _claude_desktop_stores(latest):
+    # Chromium DatabaseNameKey and ObjectStoreMetaDataKey. Only the named
+    # database's "trees" records may be decoded. IDs are not stable across installs.
+    target = "claude-conversation-store".encode("utf-16-be")
+    databases, trees = set(), set()
+    for key, (_, kind, value) in latest.items():
+        if not kind:
+            continue
+        prefix = _doubao_key_prefix(key)
+        if not prefix or prefix[0][1:] != [0, 0]:
+            continue
+        db = prefix[0][0]
+        suffix = key[prefix[1]:]
+        if not db and suffix[0] == 201 and 0 < len(value) <= 8:
+            reader = _DoubaoBytes(suffix[1:])
+            reader.take(2 * reader.varint())  # origin
+            if reader.take(2 * reader.varint()) == target and reader.pos == len(reader.data):
+                databases.add(int.from_bytes(value, "little"))
+        elif db and suffix == b"\x01" and value == target:
+            databases.add(db)
+        elif db and suffix[0] == 50 and value == "trees".encode("utf-16-be"):
+            reader = _DoubaoBytes(suffix[1:])
+            store = reader.varint()
+            if reader.data[reader.pos:] == b"\0":
+                trees.add((db, store))
+    return {(d, s) for d, s in trees if d in databases}
+
+
+def _claude_desktop_messages(db, files, blobs):
+    latest = _indexeddb_latest(files, include_metadata=True)
+    stores = _claude_desktop_stores(latest)
+    conversations = {}
+    # Decode one tree at a time and keep only the small counter projection.
+    # A newer tombstone can retire a tree stored under an older cache key.
+    budget = 100_000
+    for key, (seq, kind, value) in latest.items():
+        if not kind or not _doubao_object_store_key(key):
+            continue
+        if tuple(_doubao_key_prefix(key)[0][:2]) not in stores:
+            continue
+        try:
+            record = _doubao_v8_value(_doubao_resolve_value(db, key, value, latest, blobs))
+        except (ValueError, OSError, RecursionError, struct.error):
+            continue
+        if not isinstance(record, dict) or not _claude_desktop_id(record.get("conversationUuid")):
+            continue
+        identity = tuple(_claude_desktop_id(record.get(k)) for k in ("accountUuid", "orgUuid", "conversationUuid"))
+        if identity in conversations and seq <= conversations[identity][0]:
+            continue
+        selected = []
+        conversations[identity] = (seq, selected)
+        if record.get("tombstone") or record.get("product") not in ("code", "cowork", "chat"):
+            continue
+        tree = record.get("tree")
+        if not isinstance(tree, dict):
+            continue
+        fallback = "desktop-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest() + ".jsonl"
+        for field in ("messages", "chat_messages"):
+            rows = tree.get(field)
+            if not isinstance(rows, list):
+                continue
+            budget -= len(rows)
+            if budget < 0:
+                raise ValueError("Claude Desktop cache exceeds message budget")
+            for row in rows:
+                event = _claude_desktop_event(row)
+                if event:
+                    name = _claude_desktop_session(row.get("session_id") or row.get("sessionId")) or fallback
+                    selected.append((name, event))
+    sessions = {}
+    for _, selected in conversations.values():
+        for name, event in selected:
+            sessions.setdefault(name, []).append(event)
+    return sessions
+
+
+def _claude_desktop_cache(db, fc, previous):
+    files, sig = _doubao_db_plan(db)
+    saved = previous.get("files", {})
+    if (sig == previous.get("sig") and previous.get("version") == _CLAUDE_PERF_VERSION
+            and all(p in fc and fc[p].get("sig") == f"0:{k}" for p, k in saved.items())
+            and previous.get("blobs") == _doubao_blob_signatures(row[0] for row in previous.get("blobs", []))):
+        return previous, {p: _ClaudeDesktopFile(0, k) for p, k in saved.items()}
+    blobs = set()
+    sessions = _claude_desktop_messages(db, files, blobs)
+    if sig != _doubao_db_plan(db)[1]:
+        raise ValueError("Claude Desktop cache changed during read")
+    rows = {}
+    for name, events in sessions.items():
+        key = os.path.join(db, "trees", name)  # Virtual path, never opened as a file.
+        digest = hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
+        rows[key] = _ClaudeDesktopFile(0, digest, events)
+    return {"version": _CLAUDE_PERF_VERSION, "sig": sig, "blobs": _doubao_blob_signatures(blobs),
+            "files": {p: st.st_size for p, st in rows.items()}}, rows
+
+
+def _indexeddb_latest(files, *, include_metadata=False):
     latest = {}
     for path in files:
         data = _doubao_read_file(path)
         records = (row for batch in _doubao_log_records(data) for row in _doubao_batch_records(batch)) \
             if path.endswith(".log") else _doubao_table_records(data)
         for key, sequence, kind, value in records:
-            if _doubao_object_store_key(key, (1, 3)) and (key not in latest or sequence > latest[key][0]):
+            if not _doubao_object_store_key(key, (1, 3)):
+                prefix = _doubao_key_prefix(key) if include_metadata else None
+                if not prefix or prefix[0][1:] != [0, 0]:
+                    continue
+            if key not in latest or sequence > latest[key][0]:
                 latest[key] = (sequence, kind, value)
         if len(latest) > 200000:
             raise _DoubaoDataError("cache has too many records")
+    return latest
+
+
+def _doubao_read_db(root, files, blob_paths=None):
+    latest = _indexeddb_latest(files)
     rows = {}
     for key, (_, kind, value) in latest.items():
         if not kind or not _doubao_object_store_key(key):
@@ -17500,11 +17836,12 @@ def scan_doubaowork(bounds, cache):
     for root in _doubao_databases():
         seen.add(root)
         old = file_cache.get(root)
-        old = old if isinstance(old, dict) and old.get("version") == _DOUBAOWORK_CACHE_VERSION else {}
+        old = old if isinstance(old, dict) and old.get("version") in (2, _DOUBAOWORK_CACHE_VERSION) else {}
         try:
             files, signature = _doubao_db_plan(root)
             old_blobs = old.get("blobs", [])
-            if old.get("sig") == signature and old_blobs == _doubao_blob_signatures(row[0] for row in old_blobs):
+            if (old.get("version") == _DOUBAOWORK_CACHE_VERSION and old.get("sig") == signature
+                    and old_blobs == _doubao_blob_signatures(row[0] for row in old_blobs)):
                 parsed = old.get("rows", [])
             else:
                 blob_paths = set()
@@ -22259,6 +22596,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
     result = {
         "claude": {
             "ranges": cranges,
+            **({"desktop_recorded_only": True} if cc.get("desktop_recorded_only") else {}),
             "session_name": cur["name"], "session_total": cur_total,
             "q5": plan.get("q5"), "q5_reset": plan.get("q5_reset"),
             "q7": plan.get("q7"), "q7_reset": plan.get("q7_reset"),

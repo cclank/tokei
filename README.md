@@ -230,7 +230,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 
 | 工具 | 日志路径 |
 |------|----------|
-| Claude Code | `~/.claude/projects/<proj>/<session>.jsonl` |
+| Claude Code | `~/.claude/projects/`，以及 [Claude Desktop 留存的 Code、Cowork 和聊天计数](CALCULATION.md#claude-desktop) |
 | Codex CLI | `~/.codex/sessions/`、`~/.codex/archived_sessions/` 中的 `rollout-*.jsonl` 与 `.jsonl.zst` |
 | Skydive | `~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3`。按会话时间戳合并重叠时段，历史统计保存在 `~/.tokei/skydive_history.json`，不参与设备同步。独立消耗为估算值。 |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` |

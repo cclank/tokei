@@ -701,10 +701,18 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
         with mock.patch.object(USAGE, "_IS_WINDOWS", False), \
                 mock.patch.object(USAGE, "_grok_bot_helper_path", return_value="/fixture/helper"), \
                 mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=1), \
+                mock.patch.object(USAGE, "_grok_bot_helper_running", return_value=True) as running, \
                 mock.patch.object(USAGE.subprocess, "Popen", return_value=mock.Mock(pid=123)) as launch:
             self.assertEqual(USAGE._grok_bot_helper_start("fixture"), (True, True))
             self.assertEqual(launch.call_args.args[0][-2], str(expected))
+            # The accounts share a result path. Simulate the first helper's
+            # lifetime without probing an unrelated PID on the test host.
+            self.assertEqual(USAGE._grok_bot_helper_start("other-account"), (True, False))
+            launch.assert_called_once()
+            self.assertEqual(json.loads(state.read_text())["marker"], "fixture")
+            running.return_value = False
             self.assertEqual(USAGE._grok_bot_helper_start("other-account"), (True, True))
+            self.assertEqual(launch.call_count, 2)
             self.assertEqual(launch.call_args.args[0][-2], "")
 
     def test_last_years_files_are_removed(self):

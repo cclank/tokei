@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=56
+# TOKEI_COLLECTOR_REVISION=57
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -14520,8 +14520,8 @@ _QODERCLI_DIRS = {
     "qodercli_cn": (os.path.join(HOME, ".qoder-cn", "projects"), "TOKEI_QODERCLI_CN_DIR",
                     "Qoder CN"),
 }
-# 3：回复附上起止时刻，用来算端到端速度。
-_QODERCLI_PARSER_VERSION = 3
+# 4：分开记录本轮配置与响应模型；v3 的请求索引可保留已清理的会话。
+_QODERCLI_PARSER_VERSION = 4
 _QODERCLI_LEDGER_VERSION = 1
 
 
@@ -14627,8 +14627,34 @@ def _est_tokens(text):
 def _qodercli_int(value):
     try:
         return max(int(value or 0), 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _qodercli_model_name(value):
+    if isinstance(value, str) and 0 < len(value) <= 160 and value.isprintable():
+        value = value.strip()
+        if value.lower() == "auto":
+            return "auto"
+        if value and value.lower() not in ("unknown", "null", "undefined"):
+            return value
+    return None
+
+
+def _qodercli_response_model(message, configured):
+    # The final usage may identify a route even when message.model is still Auto.
+    usage = message.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    fallback = None
+    for rank, raw in ((4, usage.get("actual_model")), (3, usage.get("model")),
+                      (2, message.get("model")), (1, configured)):
+        name = _qodercli_model_name(raw)
+        if name and name != "auto":
+            return name, rank
+        if name:
+            fallback = name
+    return fallback, 0
 
 
 def _qodercli_usage(message):
@@ -14641,6 +14667,8 @@ def _qodercli_usage(message):
         cw = _qodercli_int(usage.get("cache_creation_input_tokens"))
     else:
         cache_creation = usage.get("cache_creation") or {}
+        if not isinstance(cache_creation, dict):
+            cache_creation = {}
         cw = sum(_qodercli_int(cache_creation.get(key)) for key in (
             "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"))
     out = _qodercli_int(usage.get("output_tokens"))
@@ -14650,7 +14678,9 @@ def _qodercli_usage(message):
         credit_value = usage.get("original_credits")
     try:
         credits = max(float(credit_value or 0), 0.0)
-    except (TypeError, ValueError):
+        if not math.isfinite(credits):
+            credits = 0.0
+    except (TypeError, ValueError, OverflowError):
         credits = 0.0
     request_id = usage.get("request_id")
     return {"in": inp, "out": out, "cr": cr, "cw": cw, "credits": credits,
@@ -14672,8 +14702,10 @@ def _merge_qodercli_event(existing, candidate):
                          float(candidate.get("est", 0) or 0))
     merged["usage_available"] = bool(
         existing.get("usage_available") or candidate.get("usage_available"))
-    if not merged.get("model"):
+    if (not merged.get("model") or "model_rank" not in merged or
+            other.get("model_rank", 0) > merged.get("model_rank", 0)):
         merged["model"] = other.get("model")
+        merged["model_rank"] = other.get("model_rank", 0)
     # 同一回复分几行写：开始取最早的触发时刻，结束取最后一行
     starts = [value for value in (existing.get("start"), candidate.get("start")) if value]
     ends = [value for value in (existing.get("end"), candidate.get("end")) if value]
@@ -14689,7 +14721,9 @@ def _parse_qodercli_file(path):
     days = {}
     responses = {}
     message_requests = {}
+    provisional_ids = set()
     model = None
+    configured_model = None
     prev_ts = None
     trigger = None   # 最近一条用户消息 / 工具结果的时刻：下一次回复从这里开始
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -14705,8 +14739,8 @@ def _parse_qodercli_file(path):
                 continue
             typ = row.get("type")
             if typ == "runtime-config":
-                configured_model = row.get("model")
-                if configured_model:
+                if "model" in row:
+                    configured_model = _qodercli_model_name(row["model"])
                     model = configured_model
                 continue
             if typ not in ("user", "assistant"):
@@ -14737,6 +14771,8 @@ def _parse_qodercli_file(path):
                         message_key = str(message_id)
                         prior = None if message_key in message_requests \
                             else responses.pop(message_key, None)
+                        if prior is not None and message_key != response_id:
+                            provisional_ids.add(message_key)
                         message_requests[message_key] = response_id
                     else:
                         prior = None
@@ -14764,16 +14800,15 @@ def _parse_qodercli_file(path):
                             assistant_est += _est_tokens(block.get("text"))
                         elif block_type == "thinking":
                             assistant_est += _est_tokens(block.get("thinking"))
-                event_model = message.get("model") or model
-                if event_model:
-                    model = event_model
+                event_model, model_rank = _qodercli_response_model(message, configured_model)
                 event = {"id": str(response_id), "day": dk, "hour": dt.hour,
-                         "model": event_model, "est": assistant_est,
+                         "model": event_model, "model_rank": model_rank, "est": assistant_est,
                          "tools": sorted(tool_ids), "start": trigger, "end": ts, **usage}
                 existing = responses.get(str(response_id))
                 if prior is not None:
                     existing = _merge_qodercli_event(existing, prior)
                 responses[str(response_id)] = _merge_qodercli_event(existing, event)
+                model = responses[str(response_id)]["model"] or model
             else:
                 trigger = ts
             if typ == "user" and not row.get("isMeta") and not row.get("isSidechain"):
@@ -14787,7 +14822,8 @@ def _parse_qodercli_file(path):
                 if texts:
                     day["turns"] += 1
                     day["est"] += sum(_est_tokens(text) for text in texts)
-    return {"days": days, "responses": list(responses.values()), "model": model}
+    return {"days": days, "responses": list(responses.values()), "model": model,
+            "provisional_ids": provisional_ids}
 
 
 def _qodercli_usage_days(entries, use_cached=True):
@@ -14854,9 +14890,10 @@ def scan_qodercli(bounds, cache, tool="qodercli"):
     ledger_touch(tool)
     fc = cache.setdefault(tool, {})
     if fc.get("_parser") != _QODERCLI_PARSER_VERSION:
+        retained = fc.get("_requests") if fc.get("_parser") == 3 else None
         fc.clear()
         fc["_parser"] = _QODERCLI_PARSER_VERSION
-        fc["_requests"] = {}
+        fc["_requests"] = retained if isinstance(retained, dict) else {}
         cache["_dirty"] = True
     request_index = fc.setdefault("_requests", {})
     roots = [_qodercli_dir(tool)]
@@ -14900,6 +14937,11 @@ def scan_qodercli(bounds, cache, tool="qodercli"):
             parsed = _parse_qodercli_file(path)
         except OSError:
             continue
+        # A poll may have seen the first chunk before its request_id arrived.
+        # Only retire provisional entries confirmed by that same transcript.
+        for key in parsed["provisional_ids"]:
+            if not request_index.get(key, {}).get("request_id"):
+                request_index.pop(key, None)
         for event in parsed["responses"]:
             event_id = event.get("id")
             if event_id:

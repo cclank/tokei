@@ -14,7 +14,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | JSON 快照；会话、消息、响应、工具调用、时间 |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | SQLite, `chat_message.token_info` / `model_info` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` | SQLite, `messages.metadata` |
-| Qoder CLI | `~/.qoder/projects/**/*.jsonl` | JSONL, 会话/调用/工具/时长；文本量估算 Token |
+| Qoder CLI | `~/.qoder/projects/**/*.jsonl` | JSONL，按请求读取 Token、Credits 和耗时，文本量估算单列 |
 | Qoder CN | `~/.qoder-cn/projects/**/*.jsonl` | 与 Qoder CLI 同格式同口径，单独成键 `qodercli_cn`；内置路由不落 token 时只记 Credits |
 | Hermes | `~/.hermes/state.db` + `~/.hermes/profiles/*/state.db` | SQLite, `session_model_usage*` 用量表，回退 `sessions` 表 |
 | OpenClaw | `~/.openclaw/state/openclaw.sqlite` + agent SQLite；兼容旧 JSONL | SQLite/JSONL 用量 + SQLite 任务 |
@@ -121,7 +121,12 @@ token 快照误删。
 - 推理 = `usage.reasoning`(如果存在)
 - 成本 = `usage.cost.total`(优先使用)
 - `pi_session_dirs` 中的额外目录和 Pi / oh-my-pi 默认目录一起扫描。重叠路径只读取一次。会话 ID 相同且文件内容完全相同或一份是另一份的完整前缀时，只统计较长的一份。内容不同的分片保留各自的用量。
-- Qoder CLI 和 Qoder CN 的额外目录分别使用 `qodercli_session_dirs` 和 `qodercli_cn_session_dirs`。各版本和原有目录共用各自的请求索引，重复的请求 ID 只计一次。
+
+**Qoder CLI 与 Qoder CN**
+
+- 优先按用量记录、回复里明确写出的模型归类。回复只写 Auto 或没有型号时，采用当时的 `runtime-config.model`。这个值代表用户所选的路由，未必能识别后端实际模型。仅记录 Auto 的请求仍归为 Auto。
+- 流式回复补齐请求 ID、模型或 Credits 时合并原请求。Token 取最完整的一份，Credits 取最大读数。
+- 两个版本的额外目录分别使用 `qodercli_session_dirs` 和 `qodercli_cn_session_dirs`。各版本和原有目录共用各自的请求索引，重复的请求 ID 只计一次。
 
 **DeepSeek Harness** — 底层字段互斥保存，卡片主口径与 Harness 自身一致:
 - 输入 = `inputTokens + cacheReadTokens + cacheWriteTokens`

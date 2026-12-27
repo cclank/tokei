@@ -974,6 +974,8 @@ def _known_id_or_raw(model: str):
     s = (model or "").strip()
     if not s or s.lower() == "<synthetic>":
         return None
+    if _is_group_model(s):
+        return s
     alias = _override_alias(s)
     if alias:
         return alias
@@ -996,6 +998,8 @@ def _model_identity_id(model: str):
     s = (model or "").strip()
     if not s or s.lower() == "<synthetic>":
         return None
+    if _is_group_model(s):
+        return s
     alias = _override_alias(s)
     if alias:
         return alias
@@ -1039,7 +1043,7 @@ def _in_catalog(model_id):
 
 def _is_group_model(model):
     """是否为网关路由组名（group/...）：它只是选组请求，不是一个具体模型。"""
-    return isinstance(model, str) and model.startswith("group/")
+    return isinstance(model, str) and model.strip().startswith("group/")
 
 
 def _pricing_id(model: str):
@@ -1135,10 +1139,10 @@ def _raw_price(model: str):
 
 def price_for(model: str):
     """Claude 成本用:补 write5m/write1h 两档(write5m = OpenRouter cache_write)。"""
-    p = _raw_price(model)
     if _is_group_model(model):
         # 路由组未识别出真实模型时不套 Opus 兜底价（例如 group/glm-free 会被 _normalize 误认成 glm-5.2）。
         return {"in": 0.0, "out": 0.0, "cache_read": 0.0, "write5m": 0.0, "write1h": 0.0}
+    p = _raw_price(model)
     return {"in": p["in"], "out": p["out"], "cache_read": p["cache_read"],
             "write5m": p["cache_write"], "write1h": p.get("write1h", p["cache_write"])}
 
@@ -3416,6 +3420,9 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         for _, e in _dedupe_claude_events((path, e) for e in segment):
             model_key = _claude_base_model(e.get("model") or "unknown") or "unknown"
             model_key = spelling.get(_model_merge_key(model_key), model_key)
+            route_group = e.get("route_group")
+            if _is_group_model(route_group) and route_group in usage:
+                model_key = route_group
             total = logged.setdefault(model_key, dict.fromkeys(_CLAUDE_SIDE_FIELDS, 0))
             for key in _CLAUDE_SIDE_FIELDS:
                 total[key] += int(e.get(key) or 0)
@@ -3619,6 +3626,8 @@ def _claude_parse_lines(handle, offset, line_number, events, when, via, costs=No
             event["wf"] = u["wf"]
         if u.get("fast"):
             event["fast"] = True
+        if u.get("route_group"):
+            event["route_group"] = u["route_group"]
         events.append(event)
         if proj is None and u.get("cwd"):
             proj = u["cwd"]
@@ -3653,7 +3662,27 @@ def _claude_parse_file(path, entry, size):
 def _claude_read_entry(path, entry, stat):
     if isinstance(stat, _ClaudeDesktopFile):
         return stat.read(path)
+    prior_routes = {}
+    if isinstance(entry, dict):
+        for old_event in entry.get("events") or ():
+            if not isinstance(old_event, dict):
+                continue
+            rg = old_event.get("route_group")
+            mid = old_event.get("mid")
+            model = old_event.get("model")
+            if _is_group_model(rg) and isinstance(mid, str) and mid and model and not _is_group_model(model):
+                prior_routes[(rg, mid)] = model
     events, proj, cut, end, costs = _claude_parse_file(path, entry, stat.st_size)
+    if prior_routes:
+        for event in events:
+            model = event.get("model")
+            mid = event.get("mid")
+            if _is_group_model(model) and isinstance(mid, str) and mid:
+                resolved = prior_routes.get((model, mid))
+                if resolved:
+                    event["route_group"] = model
+                    event["model"] = resolved
+                    event["cost"] = _claude_event_cost(event)
     events = [event for _, event in _dedupe_claude_events((path, item) for item in events)]
     return {"sig": f"{stat.st_mtime}:{stat.st_size}", "events": events, "proj": proj,
             "perf_v": _CLAUDE_PERF_VERSION, "cut": cut, "end": end, "costs": costs}
@@ -3909,8 +3938,11 @@ def _claude_desktop_event(row):
             for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")):
         return None
     # No title, text, cwd, account or organisation is retained from the cache.
+    message = {"id": mid, "model": model, "usage": usage}
+    if isinstance(msg.get("responseModel"), str):
+        message["responseModel"] = msg["responseModel"]
     event = _claude_usage({
-        "type": "assistant", "message": {"id": mid, "model": model, "usage": usage},
+        "type": "assistant", "message": message,
         "requestId": _claude_desktop_id(row.get("requestId") or row.get("request_id")),
         "isSidechain": row.get("isSidechain"),
     })
@@ -4110,7 +4142,8 @@ def _claude_scan_rows(cache, summary, files, zone, parsed_entries):
 def _claude_backfill_routes(cache):
     """按本机喜鹊网关日志给未识别的 group/... Claude 事件补回真实模型。
 
-    网关文件签名与上次查表一致时不重复读取；只有日汇总的条目按需取回规范分片。返回缓存是否有更新。
+    网关文件签名与上次查表一致时不重复读取；只有日汇总的条目按需取回规范分片。
+    本轮无事件更新时只推进网关签名，不退化汇总缓存也不触发全量重聚合。返回是否有事件模型更新。
     """
     fc = cache.get("claude")
     if not isinstance(fc, dict) or not fc:
@@ -4142,31 +4175,77 @@ def _claude_backfill_routes(cache):
             rows = _read_scan_shards(_scan_shard_dir(), "claude", summary.source)
         except (OSError, ValueError, TypeError, KeyError, IndexError):
             return False
+
+    def route_sig(path, entry):
+        if summary is not None and path in summary:
+            return summary[path].get("route_log_sig")
+        return entry.get("route_log_sig")
+
     candidates = {path: entry for path, entry in rows.items()
-                  if pending(entry) and (entry.get("route_log_sig") or [None])[:4] != signature[:4]}
+                  if pending(entry) and (route_sig(path, entry) or [None])[:4] != signature[:4]}
     if not candidates:
         return False
 
-    groups, wanted, sessions = set(), {}, {}
-    for path, entry in candidates.items():
-        session = _claude_session_id(path)
+    groups, wanted = set(), set()
+    for entry in candidates.values():
         for event in _claude_route_events(entry):
             digest = _claude_route_digest(event.get("mid"))
             if not digest:
                 continue
             groups.add(event["model"])
-            wanted[digest] = session
-            sessions.setdefault(digest, set()).add(session)
+            wanted.add(digest)
     if not wanted:
         return False
-    result = _magpie_route_groups(groups, wanted, signature)
+    # 统计全量会话里共享同一响应 ID 摘要的会话数，避免无会话网关记录在跨会话时误判唯一。
+    sessions = {}
+    for path, entry in rows.items():
+        if not isinstance(entry, dict):
+            continue
+        session = _claude_session_id(path)
+        for event in entry.get("events") or ():
+            if not isinstance(event, dict):
+                continue
+            digest = _claude_route_digest(event.get("mid"))
+            if digest and digest in wanted:
+                sessions.setdefault(digest, set()).add(session)
+
+    previous = route_sig(*next(iter(candidates.items())))
+    if (not isinstance(previous, list) or len(previous) < 5
+            or any(route_sig(p, e) != previous for p, e in candidates.items())):
+        previous = None
+    result = _magpie_route_groups(groups, wanted, signature, previous=previous)
     if result is None:
         return False
     models, stamp = result
 
+    updated = False
+    conflicted = False
     for path, entry in candidates.items():
-        _claude_backfill_entry_routes(path, entry, models, sessions)
+        changed_entry, conflict_entry = _claude_backfill_entry_routes(path, entry, models, sessions)
+        if changed_entry:
+            updated = True
+        if conflict_entry:
+            conflicted = True
         entry["route_log_sig"] = stamp
+    if not updated:
+        if summary is not None and not conflicted:
+            for path in candidates:
+                if path in summary:
+                    summary[path]["route_log_sig"] = stamp
+            try:
+                daily = _ScanRowEdit(_scan_shard_dir(), "summary-claude", summary.summary,
+                                     set(candidates) & summary.keys(), _SCAN_SUMMARY_BUCKETS)
+                for row in daily.rows.values():
+                    row["route_log_sig"] = stamp
+                summary.summary = daily.stage()
+                cache["_dirty"] = True
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                pass
+        else:
+            if summary is not None and conflicted:
+                cache["claude"] = rows
+            cache["_dirty"] = True
+        return False
     if summary is not None:
         cache["claude"] = rows
     cache.pop("_claude_quota_ref", None)
@@ -4216,13 +4295,15 @@ def scan_claude(bounds, cache):
         sig = f"{mtime}:{size}"
         entry = fc.get(f)
         # v5 里只有含 Fable 5.2 的文件需要重新读取原日志，补出请求的 Fast 状态；
-        # v6 里只有含 cost-state 的文件需要重读补出 startTime 与基础模型归一化。
-        if entry and entry.get("perf_v") in (5, 6):
+        # v6 里只有含 cost-state 的文件需要重读补出 startTime 与基础模型归一化；
+        # v7 里只有含 group/... 路由事件的文件需要重读补出 responseModel 并修正未识别路由成本。
+        if entry and entry.get("perf_v") in (5, 6, 7):
             needs_fast = (entry.get("perf_v") == 5
                           and _cached_entry_has_pricing_change(
                               {"events": entry.get("events")}, _CLAUDE_FAST_PRICE_MULTIPLIERS))
-            needs_costs = bool(entry.get("costs"))
-            if not needs_fast and not needs_costs:
+            needs_costs = entry.get("perf_v") in (5, 6) and bool(entry.get("costs"))
+            needs_routes = bool(_claude_route_events(entry))
+            if not needs_fast and not needs_costs and not needs_routes:
                 entry["perf_v"] = _CLAUDE_PERF_VERSION
                 changed = True
         if (not entry or entry.get("sig") != sig
@@ -4413,9 +4494,8 @@ def _claude_served_model(requested, response_model):
 def _claude_session_id(path):
     """Claude 会话 ID 取自文件路径：<项目>/<会话ID>.jsonl，子代理取其父会话目录名。"""
     parent = _claude_subagent_parent(path)
-    if parent:
-        return os.path.basename(parent)[:-len(".jsonl")]
-    return os.path.basename(path)[:-len(".jsonl")]
+    name = os.path.basename(parent or path)
+    return name[:-len(".jsonl")] if name.endswith(".jsonl") else name
 
 
 def _claude_route_digest(mid):
@@ -4424,25 +4504,42 @@ def _claude_route_digest(mid):
 
 
 def _claude_route_events(entry):
-    """entry 中仍在等待网关归属的路由事件（model 仍是 group/...）。"""
+    """entry 中仍在等待网关归属的路由事件（model 仍是 group/... 且未判定冲突）。"""
     return [event for event in entry.get("events") or ()
-            if isinstance(event, dict) and _is_group_model(event.get("model"))]
+            if isinstance(event, dict) and _is_group_model(event.get("model"))
+            and not event.get("route_conflict")]
 
 
 def _claude_backfill_entry_routes(path, entry, models, sessions):
-    """按 (路由组, 响应 ID 摘要) 与会话把 group/... 事件改成网关真实模型并重算成本。"""
+    """按 (路由组, 响应 ID 摘要) 与会话把 group/... 事件改成网关真实模型并重算成本。返回 (有更新, 有新冲突)。"""
     session = _claude_session_id(path)
+    changed = False
+    conflicted = False
     for event in _claude_route_events(entry):
         digest = _claude_route_digest(event.get("mid"))
         answers = models.get((event["model"], digest)) if digest else None
         if not answers:
             continue  # 网关日志已轮转时保留此前确认的归属
-        resolved = answers.get(session)
-        if resolved is None and None in answers and len(answers) == 1 and len(sessions.get(digest) or ()) == 1:
+        if session in answers:
+            resolved = answers[session]
+            if resolved is None:
+                event["route_conflict"] = True
+                conflicted = True
+                continue
+        elif None in answers and len(answers) == 1 and len(sessions.get(digest) or ()) == 1:
             resolved = answers[None]  # 无会话标识且只属于一个会话时才采用
+            if resolved is None:
+                event["route_conflict"] = True
+                conflicted = True
+                continue
+        else:
+            continue
         if resolved:
+            event["route_group"] = event["model"]
             event["model"] = resolved
             event["cost"] = _claude_event_cost(event)
+            changed = True
+    return changed, conflicted
 
 
 def _claude_usage(line, want_dt=False):
@@ -4484,6 +4581,8 @@ def _claude_usage(line, want_dt=False):
            "request_id": o.get("requestId") or o.get("request_id"),
            "event_id": o.get("uuid"), "sidechain": o.get("isSidechain") is True,
            "parent": o.get("parentUuid"), "think_ms": o.get("thinkingDurationMs")}
+    if _is_group_model(requested) and model != requested:
+        res["route_group"] = requested
     if u.get("speed") == "fast":
         res["fast"] = True
     res["cost"] = _claude_event_cost(res)
@@ -6890,38 +6989,45 @@ def _magpie_scan_records(signature, previous, visit):
         return hashlib.sha256(file.read(min(size, 512))).hexdigest()
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(_MAGPIE_USAGE_FILE, flags), "rb") as file:
-        info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or _magpie_signature(info) != signature:
-            return None
-        size = info.st_size
-        start = max(0, size - _MAGPIE_MAX_BYTES)
-        if (previous and previous[:2] == signature[:2] and previous[3] < size
-                and guard(file, previous[3]) == previous[4]):
-            # Include overlap for a partially written line or a slightly earlier
-            # reply logged by the gateway before the client flushed its log.
-            start = max(start, previous[3] - 2 * _MAGPIE_MAX_LINE)
-        file.seek(max(0, start - 1))
-        discard = start > 0 and file.read(1) != b"\n"
-        while file.tell() < size:
-            line = file.readline(min(_MAGPIE_MAX_LINE, size - file.tell()))
-            if not line:
-                break
-            oversize = not line.endswith(b"\n") and file.tell() < size
-            if discard or oversize:
-                discard = oversize
-                continue
-            if b'"agent"' not in line or b'"req"' not in line:
-                continue
-            try:
-                record = json.loads(line)
-            except (ValueError, UnicodeError, RecursionError):
-                continue
-            if isinstance(record, dict):
-                visit(record)
-        if _magpie_signature(os.fstat(file.fileno())) != signature:
-            return None
-        return signature + [guard(file, size)]
+    try:
+        fd = os.open(_MAGPIE_USAGE_FILE, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or _magpie_signature(info) != signature:
+                return None
+            size = info.st_size
+            start = max(0, size - _MAGPIE_MAX_BYTES)
+            if (previous and previous[:2] == signature[:2] and previous[3] < size
+                    and guard(file, previous[3]) == previous[4]):
+                # Include overlap for a partially written line or a slightly earlier
+                # reply logged by the gateway before the client flushed its log.
+                start = max(start, previous[3] - 2 * _MAGPIE_MAX_LINE)
+            file.seek(max(0, start - 1))
+            discard = start > 0 and file.read(1) != b"\n"
+            while file.tell() < size:
+                line = file.readline(min(_MAGPIE_MAX_LINE, size - file.tell()))
+                if not line:
+                    break
+                oversize = not line.endswith(b"\n") and file.tell() < size
+                if discard or oversize:
+                    discard = oversize
+                    continue
+                if b'"req"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeError, RecursionError):
+                    continue
+                if isinstance(record, dict):
+                    visit(record)
+            if _magpie_signature(os.fstat(file.fileno())) != signature:
+                return None
+            return signature + [guard(file, size)]
+    except OSError:
+        return None
 
 
 def _magpie_served_models(signature, previous, wanted):
@@ -6961,11 +7067,14 @@ def _magpie_file_signature():
     return _magpie_signature(info) if stat.S_ISREG(info.st_mode) else None
 
 
-def _magpie_route_groups(groups, wanted, signature=None):
+def _magpie_route_groups(groups, wanted, signature=None, previous=None):
     """按路由组名与响应 ID 摘要从网关日志查真实模型，不限客户端 agent 标签。
 
     返回 ({(group, digest): {session_or_None: 模型}}, stamp)；网关文件不存在或读取中途变化时返回 None。
     """
+    sig = signature or _magpie_file_signature()
+    if sig is None:
+        return None
     groups = set(groups)
     matches = {}
 
@@ -6987,14 +7096,12 @@ def _magpie_route_groups(groups, wanted, signature=None):
             if not isinstance(session, str) or not session.strip():
                 return
             session = session.strip()
-            if session.startswith("sess_"):
-                session = session[5:]
         by_session = matches.setdefault((group, digest), {})
         if session in by_session and by_session[session] != resolved:
             resolved = None
         by_session[session] = resolved
 
-    stamp = _magpie_scan_records(signature or _magpie_file_signature(), None, visit)
+    stamp = _magpie_scan_records(sig, previous, visit)
     return (matches, stamp) if stamp is not None else None
 
 
@@ -19224,7 +19331,7 @@ def _zcode_route_session(session_id):
     return session[5:] if session.startswith("sess_") else session
 
 
-def _scan_zcode_database(path, resolved=None, routes=None):
+def _scan_zcode_database(path, resolved=None, routes=None, used_resolved=None):
     import sqlite3
 
     def number(value):
@@ -19264,8 +19371,12 @@ def _scan_zcode_database(path, resolved=None, routes=None):
                 continue
             if _is_group_model(model):
                 # 已通过网关确认的模型按真实模型计费；未确认的先记路由组（不计美元）。
-                model = (resolved or {}).get(row_id) or model
-                if routes is not None and _is_group_model(model):
+                matched = (resolved or {}).get(row_id)
+                if isinstance(matched, str) and matched and not _is_group_model(matched):
+                    model = matched
+                    if used_resolved is not None:
+                        used_resolved[row_id] = matched
+                elif routes is not None:
                     start_ms = number(started_at)
                     routes.append({
                         "id": row_id, "group": model, "session": _zcode_route_session(session_id),
@@ -19298,15 +19409,15 @@ def _scan_zcode_database(path, resolved=None, routes=None):
     return days
 
 
-def _magpie_route_zcode(routes, signature):
+def _magpie_route_zcode(routes, signature, previous=None):
     """按会话、路由组、起止时段与 out/cache_read 给 ZCode 路由行匹配真实模型。
 
-    返回 ({行 ID: 模型}, stamp)；候选模型不唯一或网关读取期间变化时返回 None。
+    返回 ({行 ID: 模型}, 冲突行 ID 集合, stamp)；网关读取期间变化或不可读时返回 None。
     """
     groups = {route["group"] for route in routes}
     sessions = {route["session"] for route in routes if route.get("session")}
     if not groups or not sessions:
-        return {}, signature
+        return {}, set(), signature
     lowest = min(route["start"] for route in routes) - _ZCODE_ROUTE_WINDOW_MS
     highest = max(route["end"] for route in routes) + _ZCODE_ROUTE_WINDOW_MS
     buckets = {}
@@ -19315,6 +19426,15 @@ def _magpie_route_zcode(routes, signature):
         group = record.get("req")
         if group not in groups:
             return
+        if record.get("handed_on") is True or record.get("err"):
+            return
+        status = record.get("status")
+        if status is not None:
+            try:
+                if not 200 <= int(status) < 300:
+                    return
+            except (TypeError, ValueError):
+                return
         session = _zcode_route_session(record.get("native_session") or record.get("session"))
         if session not in sessions:
             return
@@ -19334,10 +19454,10 @@ def _magpie_route_zcode(routes, signature):
             return
         buckets.setdefault((group, session, out, cache_read), []).append((at_ms, model))
 
-    stamp = _magpie_scan_records(signature, None, visit)
+    stamp = _magpie_scan_records(signature, previous, visit)
     if stamp is None:
         return None
-    matches = {}
+    matches, conflicts = {}, set()
     for route in routes:
         bucket = buckets.get((route["group"], route["session"], route["out"], route["cr"]))
         if not bucket:
@@ -19347,25 +19467,41 @@ def _magpie_route_zcode(routes, signature):
         answers = {model for at_ms, model in bucket if start <= at_ms <= end}
         if len(answers) == 1:  # 歧义或冲突不猜
             matches[route["id"]] = answers.pop()
-    return matches, stamp
+        elif len(answers) > 1:
+            conflicts.add(route["id"])
+    return matches, conflicts, stamp
 
 
 def _zcode_backfill_routes(entry, cache):
     """按喜鹊网关日志把未识别的 ZCode 路由行归到真实模型；网关未变时不重读。"""
+    import sqlite3
     routes = entry.get("routes")
     if not routes:
         return
     gateway = _magpie_file_signature()
-    if gateway is None or (entry.get("route_log_sig") or [None])[:4] == gateway[:4]:
+    previous = entry.get("route_log_sig")
+    if gateway is None or (previous or [None])[:4] == gateway[:4]:
         return
-    result = _magpie_route_zcode(routes, gateway)
+    if not isinstance(previous, list) or len(previous) < 5:
+        previous = None
+    result = _magpie_route_zcode(routes, gateway, previous=previous)
     if result is None:
         return
-    matches, stamp = result
+    matches, conflicts, stamp = result
     if matches:
+        resolved = dict(entry.get("resolved") or {})
+        resolved.update(matches)
         remaining = []
-        entry["days"] = _scan_zcode_database(ZCODE_DB, resolved=matches, routes=remaining)
-        routes = remaining
+        kept_resolved = {}
+        try:
+            entry["days"] = _scan_zcode_database(
+                ZCODE_DB, resolved=resolved, routes=remaining, used_resolved=kept_resolved)
+        except (OSError, sqlite3.Error):
+            return
+        entry["resolved"] = kept_resolved
+        routes = [route for route in remaining if route["id"] not in conflicts]
+    elif conflicts:
+        routes = [route for route in routes if route["id"] not in conflicts]
     entry["routes"] = routes
     entry["route_log_sig"] = stamp
     cache["_dirty"] = True
@@ -19383,11 +19519,17 @@ def scan_zcode(bounds, cache):
     cache_key = "db:" + os.path.realpath(ZCODE_DB)
     signature = _sqlite_signature(ZCODE_DB)
     entry = fc.get(cache_key)
-    # 2：附上每次调用的计时；3：记录未识别的路由行，按喜鹊网关日志补回真实模型
+    # 2：附上每次调用的计时；3：记录未识别的路由行与已确认归属，按喜鹊网关日志补回真实模型
     if not entry or entry.get("sig") != signature or entry.get("version") != 3:
+        prior_resolved = (entry.get("resolved") if isinstance(entry, dict)
+                          and entry.get("version") == 3
+                          and isinstance(entry.get("resolved"), dict) else None)
         routes = []
-        entry = {"sig": signature, "days": _scan_zcode_database(ZCODE_DB, routes=routes),
-                 "version": 3, "routes": routes}
+        kept_resolved = {}
+        days = _scan_zcode_database(
+            ZCODE_DB, resolved=prior_resolved, routes=routes, used_resolved=kept_resolved)
+        entry = {"sig": signature, "days": days, "version": 3,
+                 "routes": routes, "resolved": kept_resolved}
         fc.clear()
         fc[cache_key] = entry
         cache["_dirty"] = True

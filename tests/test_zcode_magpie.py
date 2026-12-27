@@ -84,11 +84,11 @@ class ZCodeMagpieTests(unittest.TestCase):
 
     def test_ambiguous_or_mismatched_gateway_records_do_not_guess(self):
         cases = [
-            [self.gateway_record(model="grok-4.7"), self.gateway_record(model="glm-5.2")],
-            [self.gateway_record(model="grok-4.7", out=21)],
-            [self.gateway_record(model="grok-4.7", cache_read=31)],
+            ([self.gateway_record(model="grok-4.7"), self.gateway_record(model="glm-5.2")], 0),
+            ([self.gateway_record(model="grok-4.7", out=21)], 1),
+            ([self.gateway_record(model="grok-4.7", cache_read=31)], 1),
         ]
-        for records in cases:
+        for records, expected_pending in cases:
             with self.subTest(records=records):
                 self.gateway.unlink(missing_ok=True)
                 self.write_gateway(*records)
@@ -97,10 +97,14 @@ class ZCodeMagpieTests(unittest.TestCase):
                 self.assertEqual(set(result["models"]), {"group/smart-split"})
                 self.assertEqual(result["cost"], 0.0)
                 entry = next(iter(cache["zcode"].values()))
-                self.assertEqual(len(entry["routes"]), 1)
+                self.assertEqual(len(entry["routes"]), expected_pending)
                 with mock.patch.object(USAGE, "_magpie_scan_records",
                                        side_effect=AssertionError("unchanged gateway must not be re-read")):
                     self.assertEqual(self.scan(cache), result)
+                if expected_pending == 0:
+                    # 明确冲突的行不再因后续追加单条记录被翻案成唯一模型
+                    self.write_gateway(self.gateway_record(model="grok-4.7"), append=True)
+                    self.assertEqual(set(self.scan(cache)["models"]), {"group/smart-split"})
 
     def test_session_and_time_window_are_required(self):
         outside = self.started - 2 * USAGE._ZCODE_ROUTE_WINDOW_MS
@@ -139,6 +143,89 @@ class ZCodeMagpieTests(unittest.TestCase):
         day = next(iter(ledger["tools"]["zcode"].values()))
         self.assertEqual(set(day["models"]), {"x-ai/grok-4.7"})
         self.assertEqual((day["in"], day["out"], day["cr"]), (70, 20, 30))
+
+    def insert_row(self, row_id, model="group/smart-split", session="sess_abc",
+                   inp=200, out=40, cr=60, offset_ms=5000):
+        connection = sqlite3.connect(self.db)
+        connection.execute(
+            "INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (row_id, session, model, inp, out, 0, 0, cr,
+             self.started + offset_ms, self.completed + offset_ms),
+        )
+        connection.commit()
+        connection.close()
+
+    def test_staggered_gateway_records_keep_previously_resolved_rows(self):
+        self.insert_row("req-2", inp=200, out=40, cr=60, offset_ms=4000)
+        self.write_gateway(self.gateway_record(model="grok-4.7", out=20, cache_read=30))
+        first = self.scan()
+        self.assertEqual(set(first["models"]), {"x-ai/grok-4.7", "group/smart-split"})
+        self.write_gateway(
+            self.gateway_record(model="glm-5.2", out=40, cache_read=60, at=self.started + 4000),
+            append=True,
+        )
+        second = self.scan()
+        self.assertEqual(set(second["models"]), {"x-ai/grok-4.7", "z-ai/glm-5.2"})
+        self.assertEqual((second["in"], second["out"], second["cr"]), (210, 60, 90))
+        entry = next(iter(self.cache["zcode"].values()))
+        self.assertEqual(entry["routes"], [])
+        self.assertEqual(entry["resolved"], {"req-1": "x-ai/grok-4.7", "req-2": "z-ai/glm-5.2"})
+
+    def test_db_update_after_gateway_rotation_preserves_confirmed_rows(self):
+        self.write_gateway(self.gateway_record(model="grok-4.7"))
+        first = self.scan()
+        self.assertEqual(set(first["models"]), {"x-ai/grok-4.7"})
+        # 网关日志轮转清空 req-1，随后 ZCode 写入一条新记录触发 DB 重扫
+        self.write_gateway(self.gateway_record(model="glm-5.2", out=40, cache_read=60, at=self.started + 4000))
+        self.insert_row("req-2", inp=200, out=40, cr=60, offset_ms=4000)
+        second = self.scan()
+        self.assertEqual(set(second["models"]), {"x-ai/grok-4.7", "z-ai/glm-5.2"})
+
+    def test_unresolved_family_named_group_stays_unrecognized_and_zero_cost_after_recalc(self):
+        connection = sqlite3.connect(self.db)
+        connection.execute("UPDATE model_usage SET model_id = ? WHERE id = ?",
+                           ("group/auto-glm-5-4", "req-1"))
+        connection.commit()
+        connection.close()
+        self.assertEqual(USAGE._known_id_or_raw("group/auto-glm-5-4"), "group/auto-glm-5-4")
+        self.assertEqual(USAGE._known_id_or_raw("group/opus-mix"), "group/opus-mix")
+        self.assertEqual(USAGE._known_id_or_raw("group/gemini-fast"), "group/gemini-fast")
+        scanned = USAGE.scan_zcode(USAGE.range_bounds(), self.cache)
+        all_range = scanned["ranges"]["all"]
+        self.assertEqual(set(all_range["models"]), {"group/auto-glm-5-4"})
+        self.assertEqual(all_range["cost"], 0.0)
+        formatted = {"zcode": {"ranges": {
+            k: {"models": USAGE._format_token_models(v["models"]), "cost": v["cost"]}
+            for k, v in scanned["ranges"].items()
+        }}}
+        USAGE._recalc_costs(formatted)
+        row = formatted["zcode"]["ranges"]["all"]["models"][0]
+        self.assertEqual(row["model_id"], "group/auto-glm-5-4")
+        self.assertEqual(row["name"], "路由模型未识别")
+        self.assertEqual(row["cost"], 0.0)
+        self.assertEqual(formatted["zcode"]["ranges"]["all"]["cost"], 0.0)
+
+    def test_failed_gateway_records_are_ignored_and_open_oserror_does_not_fail(self):
+        failed = self.gateway_record(model="glm-5.2")
+        failed["status"] = 503
+        failed["handed_on"] = True
+        failed["err"] = "upstream unavailable"
+        self.write_gateway(failed, self.gateway_record(model="grok-4.7"))
+        result = self.scan()
+        self.assertEqual(set(result["models"]), {"x-ai/grok-4.7"})
+        # 网关文件 open 失败时不中断 scan_zcode
+        cache = {"v": USAGE._SCAN_CACHE_VERSION}
+        real_open = USAGE.os.open
+
+        def fail_gateway_open(path, *args, **kwargs):
+            if path == str(self.gateway):
+                raise FileNotFoundError("rotated away")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(USAGE.os, "open", side_effect=fail_gateway_open):
+            fallback = self.scan(cache)
+        self.assertEqual(set(fallback["models"]), {"group/smart-split"})
+        self.assertEqual(fallback["cost"], 0.0)
 
 
 if __name__ == "__main__":

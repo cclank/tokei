@@ -270,7 +270,7 @@ class ClaudeMagpieTests(unittest.TestCase):
             assistant("msg_second", self.now + timedelta(seconds=10), model="group/smart-split",
                       inp=200, out=40, cr=60, cw=0),
         ], append=True)
-        # 网关尚未写入第二条路由：旧事件保留已确认的 glm-5.4，新事件暂记路由组。
+        # 网关尚未写入第二条路由：旧事件保留已确认的 glm-5.2，新事件暂记路由组。
         self.write_gateway(self.gateway_record("msg_first", model="glm-5.2"))
         partial = self.scan()
         self.assertEqual(set(partial["models"]), {"z-ai/glm-5.2", "group/smart-split"})
@@ -278,6 +278,146 @@ class ClaudeMagpieTests(unittest.TestCase):
         resolved = self.scan()
         self.assertEqual(set(resolved["models"]), {"z-ai/glm-5.2", "moonshotai/kimi-k3"})
         self.assertEqual((resolved["in"], resolved["out"], resolved["cr"]), (300, 60, 90))
+
+    def test_cost_state_deducts_resolved_route_without_double_counting(self):
+        cost_state = compact({
+            "type": "cost-state", "startTime": 1700000000000,
+            "modelUsage": {"group/free-pool": {
+                "inputTokens": 1000, "outputTokens": 200,
+                "cacheReadInputTokens": 3000, "cacheCreationInputTokens": 0,
+            }},
+        })
+        self.write_session("s1", [
+            user("11111111-1111-1111-1111-111111111111", self.now),
+            assistant("msg_cs", self.now, model="group/free-pool", inp=1000, out=200, cr=3000, cw=0),
+            cost_state,
+        ])
+        self.write_gateway(self.gateway_record("msg_cs", model="glm-5.2", group="group/free-pool"))
+        result = self.scan()
+        self.assertEqual(set(result["models"]), {"z-ai/glm-5.2"})
+        self.assertEqual((result["in"], result["out"], result["cr"], result["cw"]),
+                         (1000, 200, 3000, 0))
+
+    def test_same_turn_append_after_gateway_rotation_preserves_confirmed_model(self):
+        self.write_session("s1", [
+            user("11111111-1111-1111-1111-111111111111", self.now),
+            assistant("msg_1", self.now, model="group/smart-split", inp=100, out=20, cr=30, cw=0),
+        ])
+        self.write_gateway(self.gateway_record("msg_1", model="glm-5.2"))
+        first = self.scan()
+        self.assertEqual(set(first["models"]), {"z-ai/glm-5.2"})
+        # 网关日志轮转后不再包含 msg_1；同一轮对话追加第二条 assistant（cut 仍在 line 1）
+        self.write_gateway(self.gateway_record("msg_2", model="kimi-k3"))
+        self.write_session("s1", [
+            assistant("msg_2", self.now + timedelta(seconds=5), model="group/smart-split",
+                      inp=200, out=40, cr=60, cw=0),
+        ], append=True)
+        second = self.scan()
+        self.assertEqual(set(second["models"]), {"z-ai/glm-5.2", "moonshotai/kimi-k3"})
+        self.assertEqual((second["in"], second["out"], second["cr"]), (300, 60, 90))
+
+    def test_unrelated_gateway_append_keeps_summary_cache_and_skips_reaggregation(self):
+        self.write_session("s1", [
+            user("u1", self.now),
+            assistant("msg_wait", self.now, model="group/smart-split", inp=100, out=20, cr=30, cw=0),
+        ])
+        self.write_gateway({"req": "group/other", "response_id": "x1", "served": "glm-5.2"})
+        with mock.patch.object(USAGE, "_SCAN_SHARD_BUCKET_BYTES", 1):
+            first = self.scan()
+            self.assertEqual(set(first["models"]), {"group/smart-split"})
+            USAGE._save_scan_cache(self.cache)
+            summary_cache = USAGE._load_scan_cache(scan_summary=True)
+            self.assertIsInstance(summary_cache["claude"], USAGE._ClaudeScanSummary)
+            # 无关记录追加（同时省略 agent 字段验证通用查表不依赖 agent 键）
+            self.write_gateway({"req": "group/other", "response_id": "x2", "served": "glm-5.2"}, append=True)
+            with mock.patch.object(USAGE, "_aggregate_claude_events",
+                                   side_effect=AssertionError("zero-match backfill must not re-aggregate")):
+                again = USAGE.scan_claude(self.bounds, summary_cache)["ranges"]["all"]
+            self.assertEqual(again, first)
+            self.assertIsInstance(summary_cache["claude"], USAGE._ClaudeScanSummary)
+            USAGE._save_scan_cache(summary_cache)
+            # 冷重载后网关未变，不应再次打开网关
+            reloaded = USAGE._load_scan_cache(scan_summary=True)
+            with mock.patch.object(USAGE, "_magpie_route_groups",
+                                   side_effect=AssertionError("persisted summary signature must skip gateway")):
+                self.assertEqual(USAGE.scan_claude(self.bounds, reloaded)["ranges"]["all"], first)
+            # 真正匹配记录追加（省略 agent 字段）后成功增量回填
+            self.write_gateway({"req": "group/smart-split", "response_id": "msg_wait",
+                                "session": "s1", "served": "glm-5.2"}, append=True)
+            resolved = USAGE.scan_claude(self.bounds, reloaded)["ranges"]["all"]
+            self.assertEqual(set(resolved["models"]), {"z-ai/glm-5.2"})
+
+    def test_missing_gateway_or_open_oserror_does_not_fail_scan(self):
+        self.assertIsNone(USAGE._magpie_route_groups({"group/smart-split"}, {"deadbeef"}))
+        self.write_session("s1", [
+            user("u1", self.now),
+            assistant("msg_err", self.now, model="group/smart-split", inp=100, out=20, cr=30, cw=0),
+        ])
+        self.write_gateway(self.gateway_record("msg_err", model="glm-5.2"))
+        real_open = USAGE.os.open
+
+        def fail_gateway_open(path, *args, **kwargs):
+            if path == str(self.gateway):
+                raise FileNotFoundError("rotated away")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(USAGE.os, "open", side_effect=fail_gateway_open):
+            result = self.scan()
+        self.assertEqual(set(result["models"]), {"group/smart-split"})
+        self.assertEqual(result["cost"], 0.0)
+
+    def test_legacy_perf_v6_cache_with_route_group_rereads_response_model_and_clears_fallback_cost(self):
+        log = self.write_session("s1", [
+            user("u1", self.now),
+            assistant("msg_old", self.now, model="group/free-pool", response_model="glm-5.2",
+                      inp=1000, out=100, cr=0, cw=0),
+        ])
+        st = log.stat()
+        old_cache = {
+            "v": USAGE._SCAN_CACHE_VERSION,
+            "_pricing_fingerprint": USAGE._PRICING_FINGERPRINT,
+            "claude": {str(log): {
+                "sig": f"{st.st_mtime}:{st.st_size}", "perf_v": 6, "proj": "/tmp/claude-project",
+                "costs": [],
+                "events": [{"in": 1000, "out": 100, "cr": 0, "cw": 0, "cw5": None, "cw1": None,
+                            "ws": 0, "cost": 0.0075, "model": "group/free-pool",
+                            "cwd": "/tmp/claude-project", "mid": "msg_old", "request_id": "req-1",
+                            "event_id": "e1", "sidechain": False, "timestamp": self.now.isoformat(),
+                            "line": 2}],
+            }},
+        }
+        result = self.scan(old_cache)
+        self.assertEqual(set(result["models"]), {"z-ai/glm-5.2"})
+        self.assertAlmostEqual(result["cost"], self.expected_cost("z-ai/glm-5.2", 1000, 100, 0, 0),
+                               places=12)
+
+    def test_sessionless_record_checks_all_sessions_and_handles_virtual_paths_and_desktop_response_model(self):
+        self.write_session("s1", [
+            user("u1", self.now),
+            assistant("msg_dup", self.now, model="group/smart-split", inp=100, out=20, cr=30, cw=0),
+        ])
+        self.write_gateway(self.gateway_record("msg_dup", model="glm-5.2", session="s1"))
+        self.assertEqual(set(self.scan()["models"]), {"z-ai/glm-5.2"})
+        # s1 已完成回填不在 candidates 中；新增共享同 mid 但不同 requestId 的 s2，且网关为无 session 记录
+        s2_line = json.loads(assistant("msg_dup", self.now, model="group/smart-split",
+                                       inp=100, out=20, cr=30, cw=0))
+        s2_line["requestId"] = "req-other-session"
+        s2_path = self.write_session("s2", [user("u2", self.now), compact(s2_line)])
+        self.write_gateway(self.gateway_record("msg_dup", model="kimi-k3", session=None))
+        result = self.scan()
+        self.assertEqual(self.cache["claude"][str(s2_path)]["events"][0]["model"], "group/smart-split")
+        self.assertEqual(set(result["models"]), {"z-ai/glm-5.2", "group/smart-split"})
+        # 非 .jsonl 虚拟路径不被截断
+        self.assertEqual(USAGE._claude_session_id("/app/IndexedDB/db/trees/conv-abc-123"), "conv-abc-123")
+        # Claude Desktop 事件透传 responseModel
+        desktop_event = USAGE._claude_desktop_event({
+            "type": "assistant", "timestamp": self.now.isoformat(),
+            "message": {"id": "msg_desk", "model": "group/smart-split", "responseModel": "glm-5.2",
+                        "usage": {"input_tokens": 100, "output_tokens": 20,
+                                  "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
+        })
+        self.assertEqual(desktop_event["model"], "z-ai/glm-5.2")
+        self.assertEqual(desktop_event["route_group"], "group/smart-split")
 
 
 if __name__ == "__main__":

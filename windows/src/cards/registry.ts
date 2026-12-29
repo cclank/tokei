@@ -7,7 +7,7 @@ import { doubaoWorkCard } from "./doubaowork";
 import { hermesCard } from "./hermes";
 import { openclawCard } from "./openclaw";
 import { opencodeCard } from "./opencode";
-import { cursorCard, devinCard, minimaxCard, sub2apiCard, zaiCard, zedCard } from "./providerQuota";
+import { cursorCard, devinCard, kiroCard, minimaxCard, sub2apiCard, zaiCard, zedCard } from "./providerQuota";
 import { qodercliCard, qodercliCNCard, qoderIdeCard, qoderworkCard } from "./qoder";
 import { qwenworkCard } from "./qwenwork";
 import type { CardSpec } from "./spec";
@@ -36,6 +36,7 @@ export const CARDS: CardSpec[] = [
   geminiCard,
   cursorCard,
   zedCard,
+  kiroCard,
   sub2apiCard,
   zaiCard,
   grokCard,

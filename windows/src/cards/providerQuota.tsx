@@ -31,6 +31,7 @@ export interface ProviderQuotaWindow {
   id?: string;
   title?: string;
   used_pct?: number | null;
+  remaining_label?: string | null;
   reset?: number | null;
   window_minutes?: number | null;
   detail?: string | null;
@@ -126,6 +127,7 @@ export function ProviderQuotaContent({ quota, tint, expiresAtReset = false }: {
               key={w.id || index}
               title={title}
               pct={Math.max(0, Math.min(100, 100 - w.used_pct))}
+              remainingText={w.id === "kiro-month" ? w.remaining_label : undefined}
               detail={w.detail ? data(w.detail) : null}
               reset={w.reset}
               tint={tint}
@@ -233,7 +235,7 @@ interface ProviderQuotaCardConfig {
   name: CardSpec["name"];
   visibleKey: string;
   tint: RGB;
-  setupHint: () => string;
+  setupHint: (status?: string | null) => string;
   /** Cursor、z.ai 有账号级用量：有用量就是标准卡，否则是只显示额度的小卡。 */
   hasAccountUsage?: boolean;
   /** Zed、Sub2API：打开开关就画（没配置时显示设置提示）。 */
@@ -289,7 +291,7 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
           ) : (
             !hasUsage && <SetupHint text={isBuild && quota.status === "protected_login"
               ? L("桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。")
-              : config.setupHint()} />
+              : config.setupHint(quota.status)} />
           )}
         </VStack>
       );
@@ -315,6 +317,22 @@ export const zedCard = providerQuotaCard({
   tint: Theme.zed,
   activeWhenVisible: true,
   setupHint: () => L("请先在 Zed 中登录 GitHub，再到设置的「Provider 额度」中授权读取登录态。"),
+});
+
+export const kiroCard = providerQuotaCard({
+  id: "kiro",
+  key: "kiro",
+  name: "Kiro",
+  visibleKey: "showKiro",
+  tint: Theme.kiro,
+  activeWhenVisible: true,
+  setupHint: (status) => {
+    if (!status) return L("正在查询 Kiro 额度…");
+    if (status === "missing_cli") return L("请先安装 Kiro CLI 并登录。");
+    if (status === "check_login") return L("请在 Kiro CLI 中检查登录状态。");
+    if (status === "no_details") return L("Kiro 未返回月度明细，请在 CLI 中核对 /usage。");
+    return L("暂时无法获取 Kiro 额度，稍后会自动重试。");
+  },
 });
 
 export const sub2apiCard = providerQuotaCard({

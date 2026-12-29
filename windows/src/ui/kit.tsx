@@ -249,6 +249,7 @@ export function QuotaRow({
   stale = false,
   dimWhenStale = true,
   belowOne = false,
+  remainingText,
 }: {
   title: string;
   pct: number;
@@ -258,6 +259,7 @@ export function QuotaRow({
   stale?: boolean;
   dimWhenStale?: boolean;
   belowOne?: boolean;
+  remainingText?: string | null;
 }) {
   const low = pct <= 15 && !stale;
   const dimmed = stale && dimWhenStale;
@@ -287,7 +289,7 @@ export function QuotaRow({
                 color: low ? rgba(Theme.red) : dimmed ? T.tertiary : T.primary,
               }}
             >
-              {belowOne ? "<1%" : remainingLabel(pct)}
+              {remainingText ?? (belowOne ? "<1%" : remainingLabel(pct))}
             </span>
             {reset != null && (
               <span style={{ fontSize: fs(9.5), fontFamily: MONO, color: T.tertiary, whiteSpace: "nowrap" }}>

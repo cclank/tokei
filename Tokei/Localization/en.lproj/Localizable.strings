@@ -1149,3 +1149,13 @@
 "按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。" = "Sessions and retained history on your devices for the selected dates may differ from your Codex account total.";
 "Claude Desktop 仅统计本机留有日期和 Token 计数的回复。" = "Claude Desktop totals cover only locally saved replies with dates and token counts.";
 "桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。" = "The desktop app encrypts your sign-in details. Account quota and usage are unavailable. You don’t need to sign in again.";
+"本月已用" = "Used this month";
+"赠送剩余" = "Bonus left";
+"重置日期" = "Reset date";
+"请先安装 Kiro CLI 并登录。" = "Install Kiro CLI and sign in first.";
+"请在 Kiro CLI 中检查登录状态。" = "Check your sign-in status in Kiro CLI.";
+"Kiro 未返回月度明细，请在 CLI 中核对 /usage。" = "Kiro returned no monthly breakdown. Check /usage in Kiro CLI.";
+"正在查询 Kiro 额度…" = "Checking Kiro credits…";
+"暂时无法获取 Kiro 额度，稍后会自动重试。" = "Kiro credits are unavailable. Tokei will retry shortly.";
+"无法保存 Kiro 设置，请检查本机配置文件。" = "Couldn’t save Kiro settings. Check the local configuration file.";
+"通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。" = "Uses /usage in your signed-in Kiro CLI every 10 minutes. Credits stay on this device.";

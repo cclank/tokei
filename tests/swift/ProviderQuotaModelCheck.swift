@@ -18,11 +18,22 @@ struct ProviderQuotaModelCheck {
             let usage = try JSONDecoder().decode(Usage.self, from: data)
             try expect(!usage.cursor.available, "disabled Cursor should decode as unavailable")
             try expect(!usage.zed.available, "disabled Zed should decode as unavailable")
+            try expect(!usage.kiro.available, "older usage snapshots do not include Kiro")
             try expect(!usage.sub2api.available, "disabled Sub2API should decode as unavailable")
             try expect(!usage.zai.available, "disabled z.ai should decode as unavailable")
             print("provider quota usage decode passed")
             return
         }
+        let kiro = try JSONDecoder().decode(ProviderQuotaStat.self, from: Data("""
+        {"available":true,"plan":"Kiro Pro+",
+         "windows":[{"id":"kiro-month","title":"月剩余","used_pct":73.519,
+                     "remaining_label":"26.5%","detail":"529.62 Credits"}],
+         "details":[{"label":"重置日期","value":"2027-01-01"}]}
+        """.utf8))
+        try expect(kiro.windows.first?.remaining_label == "26.5%" && kiro.usage == nil,
+                   "Kiro fractional credit balance must stay separate from tokens")
+        try expect(kiro.details.first?.value == "2027-01-01" && kiro.windows.first?.reset == nil,
+                   "Kiro calendar dates have no invented reset time")
         let data = Data("""
         {
           "available": true,

@@ -8,6 +8,7 @@ struct UsageToolVisibility: Equatable {
     var gemini = true
     var cursor = true
     var zed = true
+    var kiro = false
     var sub2api = true
     var zai = true
     var grok = true

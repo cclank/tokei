@@ -1129,6 +1129,7 @@ struct ProviderQuotaWindow: Codable, Identifiable, Equatable {
     var title = ""
     var used_pct: Double?
     var remaining_pct: Double?
+    var remaining_label: String?
     var reset: Int?
     var window_minutes: Int?
     var detail: String?
@@ -1171,6 +1172,7 @@ struct ProviderQuotaWindow: Codable, Identifiable, Equatable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? id
         used_pct = try? c.decodeIfPresent(Double.self, forKey: .used_pct)
         remaining_pct = try? c.decodeIfPresent(Double.self, forKey: .remaining_pct)
+        remaining_label = try? c.decodeIfPresent(String.self, forKey: .remaining_label)
         reset = try? c.decodeIfPresent(Int.self, forKey: .reset)
         window_minutes = try? c.decodeIfPresent(Int.self, forKey: .window_minutes)
         detail = try? c.decodeIfPresent(String.self, forKey: .detail)
@@ -1782,6 +1784,7 @@ struct Usage: Codable {
     @Boxed var antigravity: ProviderQuotaStat
     @Boxed var cursor: ProviderQuotaStat
     @Boxed var zed: ProviderQuotaStat
+    @Boxed var kiro: ProviderQuotaStat
     @Boxed var sub2api: ProviderQuotaStat
     @Boxed var zai: ProviderQuotaStat
 
@@ -1793,7 +1796,7 @@ struct Usage: Codable {
         case openclaw, pi, workbuddy, workbuddyAI = "workbuddy_ai"
         case codebuddy
         case deepseekHarness = "deepseek_harness", opencode, qwencode
-        case qwenwork, kimicode, musecode, cmdcode, reasonix, trae_cli, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, sub2api, zai
+        case qwenwork, kimicode, musecode, cmdcode, reasonix, trae_cli, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, kiro, sub2api, zai
     }
 
     init(from decoder: Decoder) throws {
@@ -1840,6 +1843,7 @@ struct Usage: Codable {
         antigravity = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .antigravity) ?? ProviderQuotaStat()
         cursor = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .cursor) ?? ProviderQuotaStat()
         zed = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zed) ?? ProviderQuotaStat()
+        kiro = (try? c.decode(ProviderQuotaStat.self, forKey: .kiro)) ?? ProviderQuotaStat()
         sub2api = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .sub2api) ?? ProviderQuotaStat()
         zai = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zai) ?? ProviderQuotaStat()
     }

@@ -10508,7 +10508,7 @@ def _provider_quota_enabled(provider):
     if env == "1":
         return True
     default = provider in ("antigravity", "devin")
-    if provider in ("claude_cli", "opencode_go"):
+    if provider in ("claude_cli", "opencode_go", "kiro"):
         return _tokei_config().get(f"{provider}_quota_enabled") is True
     return bool(_tokei_config().get(f"{provider}_quota_enabled", default))
 
@@ -12413,6 +12413,217 @@ def fetch_zed_quota():
 
 def scan_zed_quota():
     return fetch_zed_quota() if _provider_quota_enabled("zed") else {}
+
+
+# ---------- Kiro CLI ----------
+# Only the local panel can opt in. Kiro handles its login and /usage request.
+_KIRO_MAX_BYTES = 64 * 1024
+_KIRO_TTL = 600
+_KIRO_TIMEOUT = 8
+_KIRO_NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3}){1,3}|[0-9]{1,12})(?:\.[0-9]{1,6})?"
+
+
+def _kiro_quota_from_text(text, updated):
+    """Parse plan credits only. Neither session credits nor grants alter the monthly pool."""
+    from decimal import Decimal, ROUND_HALF_UP
+
+    def number(value):
+        return Decimal(value.replace(",", ""))
+
+    def amount(value):
+        return format(value, ",f").rstrip("0").rstrip(".") if value % 1 else format(int(value), ",")
+
+    def percentage(exact, rounded):
+        if 0 < exact < Decimal("0.1"):
+            return "<0.1%"
+        if Decimal("99.9") < exact < 100:
+            return ">99.9%"
+        return f"{amount(rounded)}%"
+
+    if not isinstance(text, str) or len(text) > _KIRO_MAX_BYTES:
+        return None
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    pairs, grants = set(), {}
+    reset, plan = None, None
+    bonus_section = False
+    for raw in text.splitlines():
+        line = raw.strip().strip("│|").strip()
+        if len(line) > 512:
+            continue
+        if re.match(r"^(Estimated Usage\b|Plan:|KIRO\s)", line, re.I):
+            match = re.search(r"\bKIRO\s+(FREE|PRO MAX|PRO\+|PRO|POWER|TEAMS?|ENTERPRISE)(?=\s*(?:\||$))", line, re.I)
+            if match:
+                plan = "Kiro " + match[1].title()
+        if re.match(r"^(Estimated Usage\b|(?:Credits\s*)?\(|Resets on\b)", line, re.I):
+            day = re.search(r"\bresets on\s+(\d{4}-\d\d-\d\d|\d\d/\d\d)\b", line, re.I)
+            if day:
+                try:
+                    # Kiro reports a calendar day, not a reset instant or timezone.
+                    date.fromisoformat(day[1] if "-" in day[1] else "2000-" + day[1].replace("/", "-"))
+                    reset = day[1]
+                except ValueError:
+                    pass
+        match = re.fullmatch(
+            rf"(?:Credits\s*)?\(\s*({_KIRO_NUMBER})\s+of\s+({_KIRO_NUMBER})\s+covered in plan\s*\)"
+            r"(?:,?\s*(?:[0-9.]+%|resets on [0-9/-]+))?", line, re.I)
+        if match:
+            pairs.add((number(match[1]), number(match[2])))
+            bonus_section = False
+            continue
+        if re.fullmatch(r"Bonus credits:?", line, re.I):
+            bonus_section = True
+            continue
+        grant = re.fullmatch(rf"([^:]{{1,96}}):\s*({_KIRO_NUMBER})\s*/\s*({_KIRO_NUMBER})"
+                             r"\s+credits used(?:,\s*expires in \d+ days?)?", line, re.I)
+        if grant and (bonus_section or grant[1].lower().endswith("bonus credits")):
+            used, total = number(grant[2]), number(grant[3])
+            if 0 <= used <= total:
+                grants[grant[1]] = total - used
+        elif line:
+            bonus_section = False
+    if len(pairs) != 1:
+        return None
+    used, total = pairs.pop()
+    remaining = max(0, total - used)
+    details = []
+    windows = []
+    if total > 0:
+        pct = used * 100 / total
+        percent = pct.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+        label = percentage(pct, percent)
+        # Round the pair together so a fractional balance never appears exhausted.
+        left = percentage(100 - pct, 100 - percent) if remaining else None
+        windows.append({"id": "kiro-month", "title": "月剩余", "used_pct": float(min(100, pct)),
+                        "remaining_label": left, "detail": f"{amount(remaining)} Credits"})
+        details.append({"label": "本月已用", "value": f"{amount(used)} / {amount(total)} · {label}"})
+    else:
+        # No denominator means no percentage. A zero allowance can still have grants.
+        details.append({"label": "本月已用", "value": f"{amount(used)} Credits"})
+        details.append({"label": "月剩余", "value": "0 Credits"})
+    if grants:
+        details.append({"label": "赠送剩余", "value": f"{amount(sum(grants.values()))} Credits"})
+    if reset:
+        details.append({"label": "重置日期", "value": reset})
+    return {"available": True, "source": "kiro_cli", "updated": updated, "plan": plan,
+            "windows": windows, "details": details}
+
+
+def _kiro_executable():
+    """Only check ordinary install locations. Never search the cwd or run shell wrappers."""
+    import stat
+    if _IS_WINDOWS:
+        root = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        paths = [root / "Kiro-Cli" / "kiro-cli.exe", root / "Kiro-Cli" / "bin" / "kiro-cli.exe"]
+    else:
+        paths = [Path(HOME) / ".local/bin/kiro-cli", Path("/usr/local/bin/kiro-cli"),
+                 Path("/opt/homebrew/bin/kiro-cli"), Path("/usr/bin/kiro-cli"),
+                 Path("/Applications/Kiro CLI.app/Contents/MacOS/kiro-cli")]
+    for path in paths:
+        try:
+            if not path.is_absolute():
+                continue
+            target = path.resolve(strict=True)
+            info = target.stat()
+            if not stat.S_ISREG(info.st_mode) or not os.access(target, os.X_OK):
+                continue
+            if _IS_WINDOWS:
+                if target.suffix.lower() != ".exe":
+                    continue
+            elif info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                continue
+            return str(target)
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _kiro_usage(executable):
+    """Run the slash command in isolation, with no project, shell, stdin or inherited provider keys."""
+    import signal
+    import time
+    env = {key: os.environ[key] for key in (
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+        "TMP", "TEMP", "TMPDIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+    ) if key in os.environ}
+    env.update(PATH=os.path.join(env.get("SYSTEMROOT", r"C:\Windows"), "System32") if _IS_WINDOWS
+               else "/usr/bin:/bin", NO_COLOR="1", TERM="dumb", LANG="en_US.UTF-8", CI="1")
+    with _tempfile.TemporaryDirectory(prefix="tokei-kiro-") as cwd:
+        options = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       close_fds=True, **_NO_WINDOW)
+        # A signed-out CLI must never be asked to start a chat or a login flow.
+        check = subprocess.run([executable, "whoami", "--format", "json"], stdout=subprocess.DEVNULL,
+                               timeout=3, **options)
+        if check.returncode:
+            return {"available": False, "status": "check_login"}
+        # Scope the agent to this empty temp directory. No inherited tools, MCP
+        # servers or custom agent startup hooks. V3 can treat /usage as a prompt.
+        agent = Path(cwd) / ".kiro" / "agents" / "tokei-usage.json"
+        agent.parent.mkdir(parents=True)
+        agent.write_text(json.dumps({"name": "tokei-usage", "tools": [], "allowedTools": [],
+                                     "resources": [], "includeMcpJson": False, "mcpServers": {}}),
+                         encoding="utf-8")
+        settings = Path(cwd) / ".kiro" / "settings" / "cli.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"chat.disableInheritingDefaultResources":true}', encoding="utf-8")
+        command = [executable, "chat", "--no-interactive", "--v2", "--agent", "tokei-usage", "/usage"]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=not _IS_WINDOWS, **options)
+        output = []
+
+        def read_bounded():
+            with process.stdout as stream:
+                output.append(stream.read(_KIRO_MAX_BYTES + 1))
+
+        deadline = time.monotonic() + _KIRO_TIMEOUT
+        reader = threading.Thread(target=read_bounded, daemon=True)
+        reader.start()
+        try:
+            reader.join(_KIRO_TIMEOUT)
+            if reader.is_alive() or not output or len(output[0]) > _KIRO_MAX_BYTES:
+                return None
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                return None
+        finally:
+            if process.poll() is None or reader.is_alive():
+                try:
+                    if _IS_WINDOWS:
+                        process.kill()
+                    else:
+                        os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                process.wait(timeout=1)
+                reader.join(0.2)
+        quota = _kiro_quota_from_text(output[0].decode("utf-8", "replace"), int(time.time()))
+        return quota or {"available": False, "status": "no_details"}
+
+
+def scan_kiro_quota():
+    if not _provider_quota_enabled("kiro"):
+        return {}
+    executable = _kiro_executable()
+    if not executable:
+        return {"available": False, "status": "missing_cli"}
+    # Never carry over last month's reading or show stale credits after a failed refresh.
+    now = datetime.now(timezone.utc)
+    marker = _provider_credential_marker("kiro-v1", executable, now.date(), now.astimezone().date())
+    cached = _cached_provider_quota("kiro", marker, _KIRO_TTL)
+    if cached and not cached.get("available"):
+        # Let sign-in or a CLI upgrade take effect without a 10-minute wait.
+        cached = _cached_provider_quota("kiro", marker, 120)
+    if cached:
+        return cached
+    failed = {"available": False, "status": "unavailable"}
+    if _provider_quota_recent_attempt_result("kiro", marker, _PROVIDER_QUOTA_TTL):
+        return failed
+    _save_provider_quota_attempt("kiro", marker)
+    try:
+        result = _kiro_usage(executable)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return failed
+    if not result:
+        return failed
+    _save_provider_quota_cache("kiro", marker, result, cache_unavailable=True)
+    return result
 
 
 # ----- sub2api -----
@@ -14593,7 +14804,7 @@ def scan_opencode_go_quota():
     return {"available": False, "status": "unavailable"}
 
 
-def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
+def scan_provider_quotas(errors=None, *, opencode_go_quota=False, kiro_quota=False):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     all_scans = {
@@ -14608,6 +14819,8 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False):
         "opencode_go": scan_opencode_go_quota,
     }
     result = {name: {} for name in (*all_scans, "grok")}
+    if kiro_quota:
+        all_scans["kiro"] = scan_kiro_quota
     scans = {name: scan for name, scan in all_scans.items()
              if (name != "opencode_go" or opencode_go_quota) and _provider_quota_enabled(name)}
     scans["grok"] = scan_grok_quota
@@ -23384,13 +23597,13 @@ def _gemini_range_models(usage_by_model):
     return models, group_key
 
 
-def compute(local_only=False, *, opencode_go_quota=False):
-    return _scan_usage(local_only=local_only, opencode_go_quota=opencode_go_quota)
+def compute(local_only=False, *, opencode_go_quota=False, kiro_quota=False):
+    return _scan_usage(local_only=local_only, opencode_go_quota=opencode_go_quota, kiro_quota=kiro_quota)
 
 
 @_with_scan_cache_lock
 @_magpie_scan_window()
-def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False):
+def _scan_usage(*, local_only, opencode_go_quota=False, kiro_quota=False, project_cache_only=False):
     bounds = range_bounds()
     cache = _load_scan_cache(scan_summary=True)
     errors = {}
@@ -23660,7 +23873,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
         kimi_limits, kimi_plan, kimi_updated = kimi_live if kimi_live else (None, None, None)
         kimi_quota = _kimi_quota_values(kimi_limits, updated_at=kimi_updated)
         grok_bot_cache_key = _grok_bot_provider_days_cache_key()
-        provider_quotas = scan_provider_quotas(errors, opencode_go_quota=opencode_go_quota)
+        provider_quotas = scan_provider_quotas(errors, opencode_go_quota=opencode_go_quota, kiro_quota=kiro_quota)
         if _provider_quota_enabled("antigravity") and not provider_quotas.get("antigravity"):
             others = _antigravity_other_accounts(None, quota_available=False)
             if others:
@@ -23715,6 +23928,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False
         },
         "cursor": provider_quotas["cursor"],
         "zed": provider_quotas["zed"],
+        **({"kiro": provider_quotas["kiro"]} if provider_quotas.get("kiro") else {}),
         "sub2api": provider_quotas["sub2api"],
         "zai": provider_quotas["zai"],
         "grok": {
@@ -23992,7 +24206,7 @@ def _sync_safe_usage_payload(payload):
     snapshot.pop(_AG_WEEK_KEY, None)
     # Provider quotas are account-local, are not merged by SyncManager, and may
     # contain an email/login label. Keep them in the local cache only.
-    for key in ("cursor", "zed", "sub2api", "zai", "antigravity", "skydive", "muse"):
+    for key in ("cursor", "zed", "kiro", "sub2api", "zai", "antigravity", "skydive", "muse"):
         snapshot.pop(key, None)
     codex = snapshot.get("codex")
     if isinstance(codex, dict) and "monthly_quota" in codex:
@@ -24001,7 +24215,7 @@ def _sync_safe_usage_payload(payload):
     if isinstance(gemini, dict) and "profiles" in gemini:
         snapshot["gemini"] = {key: value for key, value in gemini.items() if key != "profiles"}
     errors = snapshot.get("_errors")
-    local_quota_errors = {"antigravity_quota", "opencode_go_quota", "skydive", "muse"}
+    local_quota_errors = {"antigravity_quota", "opencode_go_quota", "kiro_quota", "skydive", "muse"}
     if isinstance(errors, dict) and local_quota_errors.intersection(errors):
         # Readout errors can include local connection or header details.
         snapshot["_errors"] = {key: value for key, value in errors.items() if key not in local_quota_errors}
@@ -24190,7 +24404,7 @@ def _annual_estimate(ledger, today):
 
 def main_json():
     local_only = "--local-only" in sys.argv
-    d = compute(local_only=local_only, opencode_go_quota=not local_only)
+    d = compute(local_only=local_only, opencode_go_quota=not local_only, kiro_quota=not local_only)
     d["_pricing"] = _pricing_metadata()
     # Keep the optional local hint out of shared snapshots and pricing requests.
     hint = (_annual_estimate(_LEDGER_CACHE.get("data"), date.today())

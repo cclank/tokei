@@ -1024,3 +1024,13 @@
 "按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。" = "Le total des sessions et de l’historique conservé sur vos appareils pour ces dates peut différer du cumul du compte Codex.";
 "Claude Desktop 仅统计本机留有日期和 Token 计数的回复。" = "Claude Desktop ne compte que les réponses locales datées avec des compteurs de tokens.";
 "桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。" = "L’application chiffre vos données de connexion. Le quota et la consommation du compte sont indisponibles. Inutile de vous reconnecter.";
+"本月已用" = "Utilisés ce mois-ci";
+"赠送剩余" = "Bonus restants";
+"重置日期" = "Réinitialisation";
+"请先安装 Kiro CLI 并登录。" = "Installez Kiro CLI et connectez-vous.";
+"请在 Kiro CLI 中检查登录状态。" = "Vérifiez votre connexion dans Kiro CLI.";
+"Kiro 未返回月度明细，请在 CLI 中核对 /usage。" = "Kiro ne fournit pas de détail mensuel. Vérifiez /usage dans Kiro CLI.";
+"正在查询 Kiro 额度…" = "Vérification des crédits Kiro…";
+"暂时无法获取 Kiro 额度，稍后会自动重试。" = "Crédits Kiro indisponibles. Tokei réessaiera bientôt.";
+"无法保存 Kiro 设置，请检查本机配置文件。" = "Impossible d’enregistrer les réglages Kiro. Vérifiez le fichier de configuration local.";
+"通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。" = "Consulte /usage dans votre session Kiro CLI toutes les 10 minutes. Le solde reste sur cet appareil.";

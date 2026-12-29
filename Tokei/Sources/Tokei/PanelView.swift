@@ -256,6 +256,8 @@ struct PanelView: View {
     @AppStorage("showGemini") private var showGemini = true
     @AppStorage("showCursor") private var showCursor = false
     @AppStorage("showZed") private var showZed = false
+    @AppStorage("showKiro") private var showKiro = false
+    @State private var kiroConfigError = false
     @AppStorage("showSub2API") private var showSub2API = false
     @AppStorage("showZai") private var showZai = false
     @AppStorage("showGrok") private var showGrok = true
@@ -324,7 +326,7 @@ struct PanelView: View {
     private var toolVisibility: UsageToolVisibility {
         UsageToolVisibility(
             claude: showClaude, codex: showCodex, skydive: showSkydive, gemini: showGemini,
-            cursor: showCursor, zed: showZed, sub2api: showSub2API, zai: showZai,
+            cursor: showCursor, zed: showZed, kiro: showKiro, sub2api: showSub2API, zai: showZai,
             grok: showGrok,
             grokBot: showGrokBot,
             doubaoWork: showDoubaoWork,
@@ -344,7 +346,7 @@ struct PanelView: View {
 
     private var visibleCount: Int {
         [showClaude, showCodex, showSkydive && store.usage?.skydive.hasActivity == true,
-         showGemini, showCursor, showZed, showSub2API, showZai,
+         showGemini, showCursor, showZed, showKiro, showSub2API, showZai,
          showGrok, showGrokBot, showDoubaoWork, showQoder, showQoderWork, showQoderCli, showQoderCliCN, showHermes,
          showZcode, showMimoCode, showDevEcoCode,
          showOpenClaw, showPi, showWorkBuddy, showWorkBuddyAI, showDeepSeekHarness,
@@ -826,6 +828,11 @@ struct PanelView: View {
                          content: AnyView(providerQuotaBlock(
                             "Zed", quota: u.zed, tint: Theme.zed,
                             setupHint: L("请先在 Zed 中登录 GitHub，再到设置的「Provider 额度」中授权读取登录态。")))),
+            ToolCardItem(id: "kiro", name: "Kiro", visible: showKiro, active: showKiro,
+                         tint: Theme.kiro, presentation: .compactStatus,
+                         content: AnyView(providerQuotaBlock(
+                            "Kiro", quota: u.kiro, tint: Theme.kiro,
+                            setupHint: kiroQuotaHint(u.kiro.status)))),
             ToolCardItem(id: "sub2api", name: "Sub2API", visible: showSub2API, active: showSub2API,
                          tint: Theme.sub2api, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
@@ -1541,6 +1548,16 @@ struct PanelView: View {
     }
 
     // MARK: - CodexBar-compatible quota providers
+    private func kiroQuotaHint(_ status: String?) -> String {
+        switch status {
+        case "missing_cli": return L("请先安装 Kiro CLI 并登录。")
+        case "check_login": return L("请在 Kiro CLI 中检查登录状态。")
+        case "no_details": return L("Kiro 未返回月度明细，请在 CLI 中核对 /usage。")
+        case nil: return L("正在查询 Kiro 额度…")
+        default: return L("暂时无法获取 Kiro 额度，稍后会自动重试。")
+        }
+    }
+
     @ViewBuilder
     func providerQuotaBlock(
         _ title: String,
@@ -1680,7 +1697,8 @@ struct PanelView: View {
                     reset: window.reset,
                     tint: tint,
                     stale: stale,
-                    dimWhenStale: !expiresAtReset
+                    dimWhenStale: !expiresAtReset,
+                    remainingLabel: window.id == "kiro-month" ? window.remaining_label : nil
                 )
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -3726,7 +3744,7 @@ struct PanelView: View {
     /// 同一窗口内沿用正常条色。
     func quotaRow(title: String, pct: Double, detail: String? = nil, reset: Int?,
                   tint: Color, stale: Bool = false, dimWhenStale: Bool = true,
-                         belowOne: Bool = false) -> some View {
+                  belowOne: Bool = false, remainingLabel: String? = nil) -> some View {
         let low = pct <= 15 && !stale
         let dimmed = stale && dimWhenStale
         let resetSinceReading = SubscriptionQuotaPresentation.hasResetSinceReading(
@@ -3745,7 +3763,7 @@ struct PanelView: View {
                         .font(.system(size: Theme.fontSize(11), weight: .semibold))
                         .foregroundStyle(Theme.tTertiary)
                 } else {
-                    Text(belowOne ? "<1%" : SubscriptionQuotaPresentation.remainingLabel(pct))
+                    Text(remainingLabel ?? (belowOne ? "<1%" : SubscriptionQuotaPresentation.remainingLabel(pct)))
                         .font(.system(size: Theme.fontSize(12), weight: .semibold, design: .monospaced))
                         .foregroundStyle(low ? AnyShapeStyle(.red)
                                              : AnyShapeStyle(dimmed ? Theme.tTertiary : Theme.tPrimary))
@@ -4301,6 +4319,16 @@ struct PanelView: View {
                 settingsRow(L("Grok Build 账号"), tint: Theme.cursor, isOn: $showCursor, lines: 2)
                 settingsRow("Grok Build CLI", tint: Theme.grok, isOn: $showGrok, lines: 2)
                 settingsRow("Zed", tint: Theme.zed, isOn: $showZed)
+                settingsRow("Kiro", tint: Theme.kiro, isOn: Binding(
+                    get: { showKiro },
+                    set: { enabled in
+                        kiroConfigError = !SyncManager.setProviderQuotaEnabled("kiro", enabled: enabled)
+                        guard !kiroConfigError else { return }
+                        showKiro = enabled
+                        store.refresh()
+                    }
+                ))
+                .help(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
                 settingsRow("Sub2API", tint: Theme.sub2api, isOn: $showSub2API)
                 settingsRow("z.ai / GLM", tint: Theme.zai, isOn: $showZai)
                 settingsRow("Grok Bot", tint: Theme.grokBot, isOn: $showGrokBot)
@@ -4331,6 +4359,14 @@ struct PanelView: View {
                 settingsRow("GitHub Copilot", tint: Theme.copilot, isOn: $showCopilot)
                 settingsRow("Devin", tint: Theme.devin, isOn: $showDevin)
                 settingsRow("MiniMax Code", tint: Theme.minimax, isOn: $showMiniMax)
+            }
+            if kiroConfigError {
+                Text(L("无法保存 Kiro 设置，请检查本机配置文件。")).foregroundStyle(.red)
+            } else if showKiro {
+                Text(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             settingsRow("Muse", tint: Theme.muse, isOn: Binding(
                 get: { showMuse },
@@ -4877,6 +4913,7 @@ struct PanelView: View {
             ("cursor", "showCursor", false),
             ("grok_bot", "grokBotQuotaEnabled", false),
             ("zed", "showZed", false),
+            ("kiro", "showKiro", false),
             ("sub2api", "showSub2API", false),
             ("zai", "showZai", false),
         ]
@@ -5668,7 +5705,7 @@ struct PanelView: View {
         ]
 
         if let json = try? JSONSerialization.jsonObject(with: result.stdoutData) as? [String: Any] {
-            let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed",
+            let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed", "kiro",
                          "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
                          "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",

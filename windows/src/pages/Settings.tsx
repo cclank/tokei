@@ -6,7 +6,7 @@ import { CARDS } from "../cards/registry";
 import type { CardSpec } from "../cards/spec";
 import { call, inTauri } from "../lib/collector";
 import { L, LANGUAGE_KEY, selectedLanguage, setLanguage, type LangSetting } from "../lib/i18n";
-import { autostartEnabled, openExternal, setAutostart } from "../lib/native";
+import { autostartEnabled, openExternal, setAutostart, updateTokeiConfig } from "../lib/native";
 import { getPref, setPref, usePrefsVersion } from "../lib/prefs";
 import { useRefreshUsage, useUsageStore } from "../lib/store";
 import { Icon } from "../ui/Icon";
@@ -38,7 +38,7 @@ const LANGUAGE_OPTIONS: { value: LangSetting; label: () => string }[] = [
 
 /** 「显示卡片」的顺序照 Mac 版设置页（与首页卡片顺序在末尾几张上不同）。 */
 const SETTINGS_CARD_ORDER = [
-  "claude", "codex", "gemini", "zed", "cursor", "grok", "sub2api", "zai", "grok-bot", "doubaowork",
+  "claude", "codex", "gemini", "zed", "kiro", "cursor", "grok", "sub2api", "zai", "grok-bot", "doubaowork",
   "qoder", "qoderwork", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "deveco", "openclaw",
   "pi", "prime_agent", "workbuddy", "workbuddy-ai", "codebuddy", "deepseek_harness", "opencode",
   "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "devin", "minimax",
@@ -129,9 +129,19 @@ function CardVisibilityToggle({ spec, toggle }: { spec: CardSpec; toggle: (spec:
 /** 显示卡片：开关就是首页卡片的显示偏好，几张卡同时决定采集脚本要不要去查它的额度。 */
 function AgentsSection() {
   const refresh = useRefreshUsage();
+  usePrefsVersion(["showKiro"]);
+  const [kiroError, setKiroError] = useState(false);
   const toggle = (spec: CardSpec, enabled: boolean) => {
-    setPref(spec.visibleKey, enabled);
     const configKey = CARD_CONFIG_KEYS[spec.visibleKey];
+    if (spec.visibleKey === "showKiro") {
+      void updateTokeiConfig({ [configKey]: enabled }).then(() => {
+        setPref(spec.visibleKey, enabled);
+        setKiroError(false);
+        refresh();
+      }, () => setKiroError(true));
+      return;
+    }
+    setPref(spec.visibleKey, enabled);
     if (!configKey) return;
     if (spec.visibleKey === "showQoderIde") {
       void writeCollectorFlag(configKey, enabled);
@@ -151,6 +161,8 @@ function AgentsSection() {
           <CardVisibilityToggle key={spec.id} spec={spec} toggle={toggle} />
         ))}
       </ToggleGrid>
+      {kiroError ? <Note>{L("无法保存 Kiro 设置，请检查本机配置文件。")}</Note> :
+        getPref("showKiro", false) && <Note>{L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。")}</Note>}
     </SettingsSection>
   );
 }

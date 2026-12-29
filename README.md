@@ -34,6 +34,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Gemini / Antigravity CLI** | Token、思考量、成本、模型 |
 | **Grok Build 账号（原 Cursor）** | 账号 Token、请求、API 价成本和模型明细。统一订阅显示共享周额度，旧版按原套餐显示 |
 | **Zed** | Edit Predictions、订阅周期、账号与套餐 |
+| **Kiro** | 月度 Credits 已用量、剩余量、用量占比和重置日期，赠送余额单列。默认关闭 |
 | **Sub2API** | 日/周/月额度、限流窗口、余额、请求与 Token 摘要 |
 | **z.ai / GLM** | 近 30 天账号 Token、按模型统计、会话/周期/MCP 额度、BigModel CN 余额 |
 | **Grok Build CLI** | 本机 Token（输入/输出/缓存/推理）、会话、上下文、延迟和额度，可选实时查询 |
@@ -145,6 +146,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - Grok Build 账号、Zed、Sub2API、z.ai 卡片默认关闭，开启后才查询额度。Sub2API 与 z.ai API Key 保存于 macOS Keychain，不写入 `config.json` 或额度缓存
 - MiniMax Code 的 Token 统计只读本机运行时库与日志，不联网；额度查询默认关闭，只有在「设置 → Provider 额度」填入 Token Plan Key 后才调用 MiniMax 官方 remains 接口（Key 存 macOS Keychain）。Tokei 不读取、不复用 MiniMax Code 的登录态
 - Grok Build 账号卡沿用桌面端的本地登录状态和原 Cursor 开关。Zed 以禁止交互的方式读取现有 Keychain 登录态，不会弹出授权框
+- Kiro 需先安装并登录 [Kiro CLI](https://kiro.dev/docs/getting-started/installation/)，在「设置 → 显示卡片」中开启。Tokei 每 10 分钟通过本机 CLI 查询 [`/usage`](https://kiro.dev/docs/reference/slash-commands/#usage)。CLI 自行使用登录状态访问 Kiro，Tokei 不读取登录密钥。只显示套餐 Credits，不计入 Token、成本或跨设备同步
 - Grok Build 与 z.ai 的账号级统计在 Dashboard 中单独展示。Grok Bot 本地快照没有 Token 字段，因此官方模型用量直接并入“模型用量”，额度仅在 Grok Bot 主卡片展示
 - 开启多设备同步后，Grok Bot 的官方 Token、模型、费用和额度汇总会进入同步快照；界面采用时间最新的一份账号数据，不会按设备重复相加
 - Grok Bot 额度按实时状态过期；已采集的 Token、模型和费用按日期长期保留，后续成功查询只更新对应日期，不会因授权或网络暂时失效而清空
@@ -238,6 +240,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/gemini-cli/conversations/*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` |
 | Grok Build 账号（原 Cursor） | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 登录态和官方用量、额度接口（卡片默认关闭） |
 | Zed | `~/.config/zed/settings.json` + Zed Keychain 登录态 + Cloud API（卡片默认关闭） |
+| Kiro | 本机 Kiro CLI 的 `whoami` 退出状态和 `/usage` 月度明细。需要支持 `--v2` 的 CLI 版本。仅 IDE 登录不保证 CLI 已登录 |
 | Sub2API | macOS Keychain API Key + 自定义 Base URL 的 `/v1/usage`（卡片默认关闭） |
 | z.ai / GLM | macOS Keychain API Key + Global/BigModel CN quota / model-usage API（卡片默认关闭） |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`（含真实 token + billing 额度）+ `sessions/*/*/{summary,signals}.json`；可选实时账单接口（设置里默认关闭） |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=59
+# TOKEI_COLLECTOR_REVISION=61
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -52,6 +52,8 @@ import zlib
 import os
 import sys
 import glob
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from itertools import chain, groupby, islice
 from bisect import bisect_left, bisect_right
@@ -4159,10 +4161,8 @@ def _claude_backfill_routes(cache):
                    for day in (entry.get("days") or {}).values()
                    for name in (day.get("models") or {}))
 
-    if not any(pending(entry) for entry in fc.values()):
-        return False
     signature = _magpie_file_signature()
-    if signature is None:
+    if signature is None or not any(pending(entry) for entry in fc.values()):
         return False
 
     summary = fc if isinstance(fc, _ClaudeScanSummary) else None
@@ -4187,14 +4187,15 @@ def _claude_backfill_routes(cache):
     if not candidates:
         return False
 
-    groups, wanted = set(), set()
+    groups, wanted, mids = set(), set(), set()
     for entry in candidates.values():
         for event in _claude_route_events(entry):
-            digest = _claude_route_digest(event.get("mid"))
+            digest = _magpie_response_digest(event.get("mid"))
             if not digest:
                 continue
             groups.add(event["model"])
             wanted.add(digest)
+            mids.add(event["mid"])
     if not wanted:
         return False
     # 统计全量会话里共享同一响应 ID 摘要的会话数，避免无会话网关记录在跨会话时误判唯一。
@@ -4206,8 +4207,9 @@ def _claude_backfill_routes(cache):
         for event in entry.get("events") or ():
             if not isinstance(event, dict):
                 continue
-            digest = _claude_route_digest(event.get("mid"))
-            if digest and digest in wanted:
+            mid = event.get("mid")
+            if isinstance(mid, str) and mid in mids:
+                digest = _magpie_response_digest(mid)
                 sessions.setdefault(digest, set()).add(session)
 
     previous = route_sig(*next(iter(candidates.items())))
@@ -4499,7 +4501,7 @@ def _claude_session_id(path):
     return name[:-len(".jsonl")] if name.endswith(".jsonl") else name
 
 
-def _claude_route_digest(mid):
+def _magpie_response_digest(mid):
     return (hashlib.sha256(mid.encode("utf-8", "surrogatepass")).hexdigest()
             if isinstance(mid, str) and mid and len(mid) <= 1024 else None)
 
@@ -4517,7 +4519,7 @@ def _claude_backfill_entry_routes(path, entry, models, sessions):
     changed = False
     conflicted = False
     for event in _claude_route_events(entry):
-        digest = _claude_route_digest(event.get("mid"))
+        digest = _magpie_response_digest(event.get("mid"))
         answers = models.get((event["model"], digest)) if digest else None
         if not answers:
             continue  # 网关日志已轮转时保留此前确认的归属
@@ -4573,7 +4575,9 @@ def _claude_usage(line, want_dt=False):
         server_tools = {}
     searches = server_tools.get("web_search_requests")
     fetches = server_tools.get("web_fetch_requests")
-    requested = _claude_base_model(msg.get("model")) if isinstance(msg.get("model"), str) else msg.get("model")
+    requested = msg.get("model")
+    if _is_group_model(requested):
+        requested = _claude_base_model(requested)
     model = _claude_served_model(requested, msg.get("responseModel"))
     res = {"in": inp, "out": out, "cr": cr, "cw": cw, "cw5": w5, "cw1": w1,
            "ws": searches if type(searches) is int and searches > 0 else 0,
@@ -6963,26 +6967,100 @@ def _magpie_signature(info):
 
 
 def _magpie_route_model(record):
-    """从一条网关路由记录里提取可入价的真实模型；不是路由组或名字不可信时返回 None。"""
+    """Admit catalog models only. Never export an arbitrary provider or gateway label."""
+    served = record.get("served")
+    pi = record.get("agent") == "pi"
+    if not served or (pi and isinstance(served, str) and not _names_model(served)):
+        served = record.get("model")
+    if not isinstance(served, str) or len(served) > 160 or not _names_model(served):
+        return None
+    served = served.strip()
+    candidates = [served]
+    provider = record.get("provider")
+    if pi and "/" not in served and isinstance(provider, str) and provider.strip():
+        candidates.insert(0, f"{provider.strip()}/{served}")
+    for candidate in candidates:
+        if (len(candidate) > 160 or not re.fullmatch(r"[\w.-]+(?:/[\w.:-]+)*", candidate)
+                or _codex_is_reserve_model(candidate)):
+            continue
+        resolved = _exact_pricing_id(_model_identity_id(candidate))
+        if resolved:
+            # Pi stores bare names when the provider is unknown. Never preserve a
+            # prefix stripped during normalization (e.g. a gateway account name).
+            return candidate if pi and "/" not in candidate else resolved
+    return None
+
+
+# Scope to one scan, never to the persisted usage cache. Share only the validated,
+# bounded fields required by the four clients, not raw log lines or response IDs.
+_MAGPIE_WINDOW = ContextVar("magpie_window", default=None)
+
+
+@contextmanager
+def _magpie_scan_window():
+    token = _MAGPIE_WINDOW.set({})
+    try:
+        yield
+    finally:
+        _MAGPIE_WINDOW.reset(token)
+
+
+def _magpie_record(record):
     if not isinstance(record, dict):
         return None
     group = record.get("req")
-    if not _is_group_model(group) or (len(group) > 160):
+    if not _is_group_model(group) or len(group) > 160 or record.get("handed_on") or record.get("err"):
         return None
-    model = record.get("served") or record.get("model")
-    if (not isinstance(model, str) or not _names_model(model)
-            or not re.fullmatch(r"[\w.-]+(?:/[\w.:-]+)*", model)
-            or len(model) > 160 or _codex_is_reserve_model(model)):
+    status = record.get("status")
+    if status is not None and not (isinstance(status, (str, int)) and re.fullmatch(r"2[0-9]{2}", str(status))):
         return None
-    # The gateway is not a source of free-form labels for sync/export.
-    return _exact_pricing_id(_model_identity_id(model))
+    agent = record.get("agent")
+    if agent not in (None, "", "claude", "claude-code", "claude_code", "codex", "pi", "zcode"):
+        return None
+    session = record.get("native_session") or record.get("session")
+    if session is not None:
+        if not isinstance(session, str) or len(session) > 1024 or not session.strip():
+            return None
+        session = session.strip()
+    clean = {"agent": agent, "req": group, "session": session}
+    for name in ("served", "model", "provider", "t", "out", "cache_read"):
+        value = record.get(name)
+        if value is not None:
+            if not (type(value) is int or (isinstance(value, str) and len(value) <= 256)):
+                return None
+            clean[name] = value
+    digest = _magpie_response_digest(record.get("response_id"))
+    if digest:
+        clean["digest"] = digest
+    return clean
 
 
 def _magpie_scan_records(signature, previous, visit):
-    """在有界、校验一致的窗口里逐行解析网关日志并交给 visit(record)，返回 stamp（文件变化则 None）。
+    """Validate the log snapshot, then reuse matching reads in this scan only."""
+    window = _MAGPIE_WINDOW.get()
+    if (window and window["signature"] == signature and window["previous"] == previous
+            and window["path"] == _MAGPIE_USAGE_FILE):
+        for row in window["rows"]:
+            visit(row)
+        return window["stamp"]
+    rows = [] if window is not None else None
 
-    增量续读时连同上一偏移附近的少量重叠行一起读取，覆盖半行写入或网关早于客户端落盘的记录。
-    """
+    def collect(row):
+        nonlocal rows
+        if rows is not None:
+            if len(rows) < 8192:
+                rows.append(row)
+            else:
+                rows = None  # For larger windows, stream without retaining extra data.
+        visit(row)
+
+    stamp = _magpie_read_records(signature, previous, collect)
+    if stamp is not None and rows is not None:
+        window.update(signature=signature, previous=previous, path=_MAGPIE_USAGE_FILE, rows=rows, stamp=stamp)
+    return stamp
+
+
+def _magpie_read_records(signature, previous, visit):
     import stat
 
     def guard(file, size):
@@ -7001,7 +7079,8 @@ def _magpie_scan_records(signature, previous, visit):
                 return None
             size = info.st_size
             start = max(0, size - _MAGPIE_MAX_BYTES)
-            if (previous and previous[:2] == signature[:2] and previous[3] < size
+            if (isinstance(previous, list) and len(previous) == 5 and previous[:2] == signature[:2]
+                    and type(previous[3]) is int and 0 <= previous[3] < size
                     and guard(file, previous[3]) == previous[4]):
                 # Include overlap for a partially written line or a slightly earlier
                 # reply logged by the gateway before the client flushed its log.
@@ -7022,8 +7101,9 @@ def _magpie_scan_records(signature, previous, visit):
                     record = json.loads(line)
                 except (ValueError, UnicodeError, RecursionError):
                     continue
-                if isinstance(record, dict):
-                    visit(record)
+                row = _magpie_record(record)
+                if row is not None:
+                    visit(row)
             if _magpie_signature(os.fstat(file.fileno())) != signature:
                 return None
             return signature + [guard(file, size)]
@@ -7031,54 +7111,27 @@ def _magpie_scan_records(signature, previous, visit):
         return None
 
 
-def _magpie_pi_model(record):
-    """Resolve a Pi gateway answer like _pi_served_model, but only to priced models."""
-    served = record.get("served")
-    fallback = record.get("model")
-    provider = record.get("provider")
-    served = served.strip() if isinstance(served, str) else ""
-    fallback = fallback.strip() if isinstance(fallback, str) else ""
-    provider = provider.strip() if isinstance(provider, str) else ""
-    base = served if _names_model(served) else fallback
-    if not _names_model(base):
-        return None
-    candidates = []
-    if provider and "/" not in base and not base.startswith("group/"):
-        candidates.append(f"{provider}/{base}")
-    candidates.append(base)
-    for candidate in candidates:
-        if (not _names_model(candidate)
-                or not re.fullmatch(r"[\w.-]+(?:/[\w.:-]+)*", candidate)
-                or len(candidate) > 160 or _codex_is_reserve_model(candidate)):
-            continue
-        # The gateway is not a source of free-form labels for sync/export.
-        if _exact_pricing_id(_model_identity_id(candidate)):
-            return candidate
-    return None
-
-
-def _magpie_served_models(signature, previous, wanted, agent="codex"):
-    """Join one gateway agent's routing groups. A sessionless ID must be unambiguous."""
+def _magpie_served_models(signature, previous, wanted, agent="codex", groups=None):
+    """Match response digests within a client and a routing group. Reject conflicts."""
     matches = {}
 
     def visit(record):
-        if record.get("agent") != agent:
+        if agent == "claude":
+            # Older Claude logs omit agent. Explicit other clients must never win.
+            if record["agent"] not in (None, "", "claude", "claude-code", "claude_code"):
+                return
+        elif record["agent"] != agent:
             return
-        group, raw_id = record.get("req"), record.get("response_id")
-        if (not _is_group_model(group) or not isinstance(raw_id, str) or not raw_id or len(raw_id) > 1024):
+        group, digest = record["req"], record.get("digest")
+        if not digest or digest not in wanted or (groups is not None and group not in groups):
             return
-        key = (group, hashlib.sha256(raw_id.encode("utf-8", "surrogatepass")).hexdigest())
-        if key[1] not in wanted:
-            return
-        resolved = _magpie_pi_model(record) if agent == "pi" else _magpie_route_model(record)
+        resolved = _magpie_route_model(record)
         if not resolved:
             return
-        session = record.get("native_session") or record.get("session")
-        if session is not None and (not isinstance(session, str) or not session.strip()):
-            return
-        by_session = matches.setdefault(key, {})
+        session = record["session"]
+        by_session = matches.setdefault((group, digest), {})
         if session in by_session and by_session[session] != resolved:
-            resolved = None  # conflicting answers never become last-row-wins
+            resolved = None
         by_session[session] = resolved
 
     stamp = _magpie_scan_records(signature, previous, visit)
@@ -7095,41 +7148,10 @@ def _magpie_file_signature():
 
 
 def _magpie_route_groups(groups, wanted, signature=None, previous=None):
-    """按路由组名与响应 ID 摘要从网关日志查真实模型，不限客户端 agent 标签。
-
-    返回 ({(group, digest): {session_or_None: 模型}}, stamp)；网关文件不存在或读取中途变化时返回 None。
-    """
     sig = signature or _magpie_file_signature()
     if sig is None:
         return None
-    groups = set(groups)
-    matches = {}
-
-    def visit(record):
-        group = record.get("req")
-        if group not in groups:
-            return
-        raw_id = record.get("response_id")
-        if not isinstance(raw_id, str) or not raw_id or len(raw_id) > 1024:
-            return
-        digest = hashlib.sha256(raw_id.encode("utf-8", "surrogatepass")).hexdigest()
-        if digest not in wanted:
-            return
-        resolved = _magpie_route_model(record)
-        if not resolved:
-            return
-        session = record.get("native_session") or record.get("session")
-        if session is not None:
-            if not isinstance(session, str) or not session.strip():
-                return
-            session = session.strip()
-        by_session = matches.setdefault((group, digest), {})
-        if session in by_session and by_session[session] != resolved:
-            resolved = None
-        by_session[session] = resolved
-
-    stamp = _magpie_scan_records(sig, previous, visit)
-    return (matches, stamp) if stamp is not None else None
+    return _magpie_served_models(sig, previous, wanted, agent="claude", groups=set(groups))
 
 
 def _codex_route_backfill_needed(entry):
@@ -7159,15 +7181,13 @@ def _codex_tag_route(event, group, prior):
 
 
 def _codex_backfill_routed_events(cache):
-    import stat
     candidates = {p: e for p, e in cache["codex"].items() if e.get("has_routes")}
     if not candidates:
         return set()
     try:
-        info = os.stat(_MAGPIE_USAGE_FILE, follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode):
+        signature = _magpie_file_signature()
+        if signature is None:
             return set()
-        signature = _magpie_signature(info)
         pending = {p: e for p, e in candidates.items()
                    if e.get("route_pending") or (e.get("route_log_sig") or [])[:4] != signature}
         if not pending:
@@ -16739,7 +16759,6 @@ def _pi_reprice_routed_routes(cache):
 
 
 def _pi_backfill_routed_events(cache):
-    import stat
     fc = cache.get("pi") or {}
     candidates = {p: e for p, e in fc.items()
                   if isinstance(e, dict) and e.get("has_routes")
@@ -16747,10 +16766,9 @@ def _pi_backfill_routed_events(cache):
     if not candidates:
         return set()
     try:
-        info = os.stat(_MAGPIE_USAGE_FILE, follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode):
+        signature = _magpie_file_signature()
+        if signature is None:
             return set()
-        signature = _magpie_signature(info)
         pending = {p: e for p, e in candidates.items()
                    if e.get("route_pending")
                    or (e.get("route_log_sig") or [])[:4] != signature}
@@ -16785,7 +16803,8 @@ def _pi_backfill_routed_events(cache):
     for path, entry in pending.items():
         session = entry.get("sid") if entry.get("declared_sid") else None
         entry_previous = entry.get("route_log_sig")
-        grew = bool(entry_previous and entry_previous[:2] == signature[:2]
+        grew = bool(isinstance(entry_previous, list) and len(entry_previous) >= 4
+                    and entry_previous[:2] == signature[:2] and type(entry_previous[3]) is int
                     and signature[3] > entry_previous[3])
         updated = False
         for event in entry.get("routes") or ():
@@ -16927,11 +16946,7 @@ def _parse_pi_session_file(path, old_entry=None):
                 dk = dt.astimezone().date().isoformat()
                 hour = dt.astimezone().hour
                 if routed:
-                    raw_id = msg.get("responseId")
-                    digest = None
-                    if isinstance(raw_id, str) and raw_id and len(raw_id) <= 1024:
-                        digest = hashlib.sha256(
-                            raw_id.encode("utf-8", "surrogatepass")).hexdigest()
+                    digest = _magpie_response_digest(msg.get("responseId"))
                     timing = _pi_request_timing(o, msg)
                     routes.append({
                         "day": dk, "hour": hour, "group": model, "digest": digest,
@@ -19641,16 +19656,21 @@ def _scan_zcode_database(path, resolved=None, routes=None, used_resolved=None):
                 continue
             if _is_group_model(model):
                 # 已通过网关确认的模型按真实模型计费；未确认的先记路由组（不计美元）。
-                matched = (resolved or {}).get(row_id)
+                # A rebuilt database may reuse a row ID for a different call.
+                start_ms = number(started_at)
+                end_ms = number(completed_at) or start_ms
+                session = _zcode_route_session(session_id)
+                identity = (str(row_id), session, model, start_ms, end_ms, output_total, cache_read)
+                key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                matched = (resolved or {}).get(key)
                 if isinstance(matched, str) and matched and not _is_group_model(matched):
                     model = matched
                     if used_resolved is not None:
-                        used_resolved[row_id] = matched
+                        used_resolved[key] = matched
                 elif routes is not None:
-                    start_ms = number(started_at)
                     routes.append({
-                        "id": row_id, "group": model, "session": _zcode_route_session(session_id),
-                        "start": start_ms, "end": number(completed_at) or start_ms,
+                        "id": key, "group": model, "session": session,
+                        "start": start_ms, "end": end_ms,
                         "out": output_total, "cr": cache_read,
                     })
             display_model = _known_id_or_raw(model) or str(model or "unknown")
@@ -19693,40 +19713,47 @@ def _magpie_route_zcode(routes, signature, previous=None):
     buckets = {}
 
     def visit(record):
-        group = record.get("req")
-        if group not in groups:
+        group = record["req"]
+        if record["agent"] != "zcode" or group not in groups:
             return
-        if record.get("handed_on") is True or record.get("err"):
-            return
-        status = record.get("status")
-        if status is not None:
-            try:
-                if not 200 <= int(status) < 300:
-                    return
-            except (TypeError, ValueError):
-                return
-        session = _zcode_route_session(record.get("native_session") or record.get("session"))
+        session = _zcode_route_session(record["session"])
         if session not in sessions:
             return
         model = _magpie_route_model(record)
         when = parse_ts(record.get("t")) if isinstance(record.get("t"), str) else None
         if not model or when is None:
             return
-        if when.tzinfo is None:
-            when = when.astimezone()
-        at_ms = when.timestamp() * 1000
-        if not lowest <= at_ms <= highest:
-            return
         try:
-            out = int(record.get("out") or 0)
-            cache_read = int(record.get("cache_read") or 0)
-        except (TypeError, ValueError):
+            at_ms = when.timestamp() * 1000
+            out = int(record["out"])
+            cache_read = int(record["cache_read"])
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            return
+        if not lowest <= at_ms <= highest or out < 0 or cache_read < 0:
             return
         buckets.setdefault((group, session, out, cache_read), []).append((at_ms, model))
 
     stamp = _magpie_scan_records(signature, previous, visit)
     if stamp is None:
         return None
+    # One gateway response cannot identify two overlapping calls. Count
+    # matching intervals with two binary searches, even for large bursts.
+    windows = {}
+    for route in routes:
+        key = (route["group"], route["session"], route["out"], route["cr"])
+        if key in buckets:
+            starts, ends = windows.setdefault(key, ([], []))
+            starts.append(route["start"] - _ZCODE_ROUTE_WINDOW_MS)
+            ends.append(route["end"] + _ZCODE_ROUTE_WINDOW_MS)
+    for key, records in buckets.items():
+        by_model = {}
+        if key not in windows:
+            continue
+        starts, ends = map(sorted, windows[key])
+        for at_ms, model in sorted(records):
+            if bisect_right(starts, at_ms) - bisect_left(ends, at_ms) == 1:
+                by_model.setdefault(model, []).append(at_ms)
+        buckets[key] = by_model
     matches, conflicts = {}, set()
     for route in routes:
         bucket = buckets.get((route["group"], route["session"], route["out"], route["cr"]))
@@ -19734,7 +19761,8 @@ def _magpie_route_zcode(routes, signature, previous=None):
             continue
         start = route["start"] - _ZCODE_ROUTE_WINDOW_MS
         end = route["end"] + _ZCODE_ROUTE_WINDOW_MS
-        answers = {model for at_ms, model in bucket if start <= at_ms <= end}
+        answers = {model for model, times in bucket.items()
+                   if bisect_left(times, start) < bisect_right(times, end)}
         if len(answers) == 1:  # 歧义或冲突不猜
             matches[route["id"]] = answers.pop()
         elif len(answers) > 1:
@@ -23355,6 +23383,7 @@ def compute(local_only=False, *, opencode_go_quota=False):
 
 
 @_with_scan_cache_lock
+@_magpie_scan_window()
 def _scan_usage(*, local_only, opencode_go_quota=False, project_cache_only=False):
     bounds = range_bounds()
     cache = _load_scan_cache(scan_summary=True)

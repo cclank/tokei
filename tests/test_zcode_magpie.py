@@ -169,7 +169,30 @@ class ZCodeMagpieTests(unittest.TestCase):
         self.assertEqual((second["in"], second["out"], second["cr"]), (210, 60, 90))
         entry = next(iter(self.cache["zcode"].values()))
         self.assertEqual(entry["routes"], [])
-        self.assertEqual(entry["resolved"], {"req-1": "x-ai/grok-4.7", "req-2": "z-ai/glm-5.2"})
+        self.assertCountEqual(entry["resolved"].values(), ["x-ai/grok-4.7", "z-ai/glm-5.2"])
+        self.assertNotIn("req-1", entry["resolved"])
+
+    def test_overlapping_calls_cannot_share_one_gateway_answer(self):
+        self.insert_row("req-2", out=20, cr=30, offset_ms=500)
+        self.write_gateway(self.gateway_record())
+        result = self.scan()
+        self.assertEqual(set(result["models"]), {"group/smart-split"})
+        self.assertEqual((result["in"], result["out"], result["cr"]), (240, 40, 60))
+        self.assertEqual(result["cost"], 0)
+
+    def test_recycled_row_id_cannot_inherit_model(self):
+        self.write_gateway(self.gateway_record())
+        self.assertEqual(set(self.scan()["models"]), {"x-ai/grok-4.7"})
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE model_usage SET session_id='sess_other_account'")
+        db.close()
+        self.assertEqual(set(self.scan()["models"]), {"group/smart-split"})
+
+    def test_incomplete_or_unrelated_answers_do_not_identify_a_call(self):
+        good = self.gateway_record()
+        self.write_gateway(dict(good, agent="pi"), dict(good, req=[]),
+                           dict(good, out=float("inf")), dict(good, session=[], native_session=None))
+        self.assertEqual(set(self.scan()["models"]), {"group/smart-split"})
 
     def test_db_update_after_gateway_rotation_preserves_confirmed_rows(self):
         self.write_gateway(self.gateway_record(model="grok-4.7"))

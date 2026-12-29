@@ -14,6 +14,46 @@ except ImportError:
 
 
 class DashboardCacheTests(unittest.TestCase):
+    def test_heatmap_uses_the_same_retained_day_as_the_total_after_log_cleanup(self):
+        dk = "2026-12-01"
+        tools = {
+            "claude": {dk: {"in": 10, "out": 5, "cr": 30, "cw": 2, "cost": 1.0}},
+            "pi": {dk: {"in": 2, "out": 3, "cr": 5, "cw": 7, "reason": 11, "cost": 2.0}},
+        }
+        # A partially retained session is already included in the ledger.
+        cache = {"pi": {"remaining": {"days": {dk: {"in": 1, "cr": 4, "cost": 0.5}}}}}
+        with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": tools}):
+            for period in ("all", "2026"):
+                row, = USAGE.build_daily_costs(period, refresh=False, _cache=cache)["daily"]
+                self.assertEqual((row["tokens"], row["total"]), (75, 3.0))
+                self.assertEqual([row[k] for k in ("c_in", "c_out", "c_cr", "c_cw")], [10, 5, 30, 2])
+                self.assertEqual([row[k] for k in ("p_in", "p_out", "p_cr", "p_cw", "p_reason")],
+                                 [2, 3, 5, 7, 11])
+
+    def test_heatmap_keeps_live_components_when_ledger_is_older_or_inconsistent(self):
+        dk = "2026-12-01"
+        cache = {"claude": {"file": {"days": {dk: {"in": 12, "out": 3}}}}}
+        for retained in ({"in": 10}, {"cr": 15}, {"in": 10, "thoughts": 20}, {"in": -1, "out": 42}):
+            with self.subTest(retained=retained), mock.patch.object(
+                    USAGE, "_load_ledger", return_value={"tools": {"claude": {dk: retained}}}):
+                row, = USAGE.build_daily_costs("all", refresh=False, _cache=cache)["daily"]
+                self.assertEqual([row[k] for k in ("c_in", "c_out", "c_cr", "c_cw")], [12, 3, 0, 0])
+
+    def test_heatmap_only_restores_existing_tool_columns_and_preserves_credits(self):
+        dk = "2026-12-01"
+        tools = {"prime_agent": "pa", "grok": "g", "workbuddy": "w", "workbuddy_ai": "wa",
+                 "codebuddy": "cb", "deepseek_harness": "d", "qwencode": "q"}
+        days = {key: {dk: {"in": 2, "out": 3, "cr": 4}} for key in tools}
+        days["codebuddy"][dk]["credits"] = 1.25
+        days["zcode"] = {dk: {"in": 100}}
+        with mock.patch.object(USAGE, "_load_ledger", return_value={"tools": days}):
+            row, = USAGE.build_daily_costs("all", refresh=False, _cache={})["daily"]
+        self.assertEqual(row["tokens"], 163)
+        self.assertEqual(row["cb_credits"], 1.25)
+        for prefix in tools.values():
+            self.assertEqual([row[f"{prefix}_{key}"] for key in ("in", "out", "cr")], [2, 3, 4])
+        self.assertNotIn("zcode_in", row)
+
     @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
     def test_merged_achievements_follow_device_and_period_scope(self):
         root = Path(__file__).resolve().parents[1]

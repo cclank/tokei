@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=61
+# TOKEI_COLLECTOR_REVISION=62
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -25382,6 +25382,26 @@ def _cursor_receipt_days(cache, cutoff, years=None):
     return selected
 
 
+# Per-tool fields read by the native and web heatmaps. Codex already uses its
+# reconciled main/reserve pools and counts reasoning as part of output.
+_HEATMAP_PREFIX = {
+    "claude": "c", "pi": "p", "prime_agent": "pa", "grok": "g",
+    "workbuddy": "w", "workbuddy_ai": "wa", "codebuddy": "cb",
+    "deepseek_harness": "d", "qwencode": "q",
+}
+
+
+def _restore_heatmap_tokens(row, tool, day, tokens):
+    prefix = _HEATMAP_PREFIX.get(tool)
+    if not prefix:
+        return
+    # The ledger includes any surviving sessions. Replace the entire breakdown
+    # only when its components explain the retained total without guessing.
+    counts = {f"{prefix}_{k}": day.get(k, 0) for k in TOKEN_FIELDS if f"{prefix}_{k}" in row}
+    if all(type(n) is int and n >= 0 for n in counts.values()) and sum(counts.values()) == tokens:
+        row.update(counts)
+
+
 def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None, _years=None, _summaries=None):
     """按天+按模型的成本 JSON 数据,从扫描缓存聚合。"""
     cutoff = _period_cutoff(period)
@@ -25836,6 +25856,7 @@ def build_daily_costs(period="all", refresh=True, _cache=None, _codex_days=None,
                 price_days.setdefault(tool, {})[dk] = [day]
             if ledger_tok > live_tok:
                 _add_day_tokens(d, dk, tool, ledger_tok - live_tok)
+                _restore_heatmap_tokens(d, tool, day, ledger_tok)
             if column and ledger_cost > d[column]:
                 d[column] = ledger_cost
             if tool == "codebuddy" and ledger_credits > d["cb_credits"]:

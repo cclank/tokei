@@ -12,6 +12,14 @@ import { fill, fs, rgba, T, type RGB } from "./theme";
 
 const MONO = "var(--mono)";
 
+export function UnresolvedRouteNote() {
+  return (
+    <span style={{ fontSize: fs(9), color: T.tertiary }}>
+      {L("已统计未识别路由的 Token，未估算其模型费用。")}
+    </span>
+  );
+}
+
 export interface ModelRow {
   id: string;
   name: string;
@@ -260,7 +268,7 @@ const ModelListRow = memo(function ModelListRow({row, tint, alwaysShowCost, isEx
           )}
           {alwaysShowCost ? (
             <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>
-              ${row.cost.toFixed(2)}
+              {Fmt.routedCost(row.cost, Fmt.unresolvedRoute(row.name))}
             </span>
           ) : (row.cost > 0 || (row.costCny ?? 0) > 0) && (
             <span style={{ fontSize: fs(11.5), fontWeight: 600, fontFamily: MONO, color: T.primary }}>

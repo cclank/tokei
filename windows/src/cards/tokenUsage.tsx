@@ -18,7 +18,7 @@ import {
   VStack,
   type Metric,
 } from "../ui/kit";
-import { ModelDisclosure, tokenModelRows } from "../ui/models";
+import { ModelDisclosure, tokenModelRows, UnresolvedRouteNote } from "../ui/models";
 import { fs, T, Theme, type RGB } from "../ui/theme";
 import { recentUsageHint } from "./shared";
 import type { CardContext, CardSpec } from "./spec";
@@ -63,6 +63,7 @@ export function estimatedCostLabel(r: TokenUsageRange): string {
 export function UnpricedModelsNote({ models }: { models: TokenModelStat[] }) {
   const unpriced = unpricedModels(models);
   if (!unpriced.length) return null;
+  if (unpriced.every((m) => Fmt.unresolvedRoute(m.name))) return <UnresolvedRouteNote />;
   return (
     <span style={{ fontSize: fs(9), color: T.tertiary }}>
       {L("≈成本未计入没有公开价的模型：%@", unpriced.map((m) => data(m.name)).join(" · "))}

@@ -2008,6 +2008,18 @@ enum Fmt {
     }
 }
 
+enum RoutedEstimate {
+    // Compare the collector's stable wire label before applying display localization.
+    static func unresolved(_ name: String) -> Bool {
+        name == "路由模型未识别" || name.hasPrefix("group/") // l10n-ignore
+    }
+
+    static func label(_ cost: Double, unresolved: Bool) -> String {
+        // A separately priced search or another known model can still have a cost.
+        cost == 0 && unresolved ? "—" : nativeMoney(cost)
+    }
+}
+
 /// Cost fields retain native currencies; no exchange-rate conversion or mixed sum.
 func nativeMoney(_ usd: Double, _ cny: Double? = nil) -> String {
     // 不到 1 分的写「<$0.01」：$0.00 看着像没算钱，其实是算了、只是很少

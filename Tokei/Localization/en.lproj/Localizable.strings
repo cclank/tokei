@@ -1101,6 +1101,7 @@
 "分享时隐藏费用" = "Hide costs on share";
 /* Codex Magpie routing */
 "路由模型未识别" = "Routed model unidentified";
+"已统计未识别路由的 Token，未估算其模型费用。" = "Tokens from unidentified routes are counted. Their model costs are excluded.";
 /* Antigravity multi-account monitor */
 "%@ · %@ 重置" = "%@ · resets %@";
 "%@ 到点通知" = "Alert at %@";

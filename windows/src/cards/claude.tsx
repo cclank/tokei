@@ -18,7 +18,7 @@ import {
   UsageEmptyHint,
   VStack,
 } from "../ui/kit";
-import { ModelDisclosure, type ModelRow } from "../ui/models";
+import { ModelDisclosure, UnresolvedRouteNote, type ModelRow } from "../ui/models";
 import { fs, T, Theme } from "../ui/theme";
 import type { CardContext, CardSpec } from "./spec";
 import { quotaState, recentUsageHint } from "./shared";
@@ -55,6 +55,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
   const c = ctx.usage.claude;
   const cliQuota = ctx.pref("claudeCLIQuotaEnabled", false);
   const r = getRange(c.ranges, ctx.range, EMPTY_CLAUDE_RANGE);
+  const unresolved = (r.models ?? []).some((m) => Fmt.unresolvedRoute(m.name));
   const sessions = r.sessions ?? 0;
   const state = quotaState([
     [c.q5, c.q5_stale],
@@ -91,7 +92,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
         <>
           <CostHeadline value={Fmt.human(r.in + r.out + r.cr + r.cw)} caption={L("%@ 总量", ctx.rangeLabel)} />
           <MetricGrid
-            top={[metric("dollarsign.circle", L("≈成本"), Fmt.dollars(r.cost))]}
+            top={[metric("dollarsign.circle", L("≈成本"), Fmt.routedCost(r.cost, unresolved))]}
             hit={r.hit}
             extra={[
               metric("arrow.down", L("输入"), Fmt.human(r.in)),
@@ -102,6 +103,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
             ]}
             tint={Theme.claude}
           />
+          {unresolved && <UnresolvedRouteNote />}
           {rows.length > 0 && <ModelDisclosure rows={rows} tint={Theme.claude} periodLabel={ctx.rangeLabel} alwaysShowCost />}
         </>
       ) : (

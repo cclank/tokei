@@ -976,6 +976,7 @@
 "分享时隐藏费用" = "Masquer les coûts";
 /* Codex Magpie routing */
 "路由模型未识别" = "Modèle de routage non identifié";
+"已统计未识别路由的 Token，未估算其模型费用。" = "Les tokens des routes non identifiées sont comptés. Le coût des modèles correspondants est exclu.";
 /* Antigravity multi-account monitor */
 "%@ · %@ 重置" = "%@ · réinit. %@";
 "%@ 到点通知" = "Alerte à %@";

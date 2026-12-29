@@ -23,7 +23,7 @@ import {
   VStack,
   type Metric,
 } from "../ui/kit";
-import { ModelDisclosure, tokenModelRows } from "../ui/models";
+import { ModelDisclosure, tokenModelRows, UnresolvedRouteNote } from "../ui/models";
 import { fill, fs, rgba, T, Theme } from "../ui/theme";
 import { recentUsageHint } from "./shared";
 import type { CardContext, CardSpec } from "./spec";
@@ -105,6 +105,7 @@ function ResetCardsRow({ cards }: { cards: CodexResetCards }) {
 function CodexCard({ ctx }: { ctx: CardContext }) {
   const x = ctx.usage.codex;
   const r = getRange(x.ranges, ctx.range, EMPTY_CODEX_RANGE);
+  const unresolved = (r.models ?? []).some((m) => Fmt.unresolvedRoute(m.name));
   const sessions = r.sessions ?? 0;
   const hasUsage = hasCodexUsage(r);
   const hasQuota = hasCodexQuota(x);
@@ -151,7 +152,8 @@ function CodexCard({ ctx }: { ctx: CardContext }) {
           <div title={L("按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。")}>
             <CostHeadline value={Fmt.human(r.in + r.cached + r.out)} caption={L("%@ 总量 · 本机会话", ctx.rangeLabel)} />
           </div>
-          <MetricGrid top={[metric("dollarsign.circle", L("≈成本"), Fmt.dollars(r.cost))]} hit={r.hit} extra={extra} tint={Theme.codex} />
+          <MetricGrid top={[metric("dollarsign.circle", L("≈成本"), Fmt.routedCost(r.cost, unresolved))]} hit={r.hit} extra={extra} tint={Theme.codex} />
+          {unresolved && <UnresolvedRouteNote />}
           {(r.models?.length ?? 0) > 0 && (
             <ModelDisclosure
               rows={{ count: r.models?.length ?? 0, build: () => tokenModelRows(r.models ?? [], { reasonIncludedInOutput: true, perf: r.perf }) }}

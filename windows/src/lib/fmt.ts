@@ -146,4 +146,11 @@ export function nativeMoney(usd: number, cny?: number | null): string {
 
 export const dollars = (value: number) => `$${(Number(value) || 0).toFixed(2)}`;
 
+// Check the wire label before display localization.
+export const unresolvedRoute = (name: string) =>
+  name === "路由模型未识别" || name?.startsWith("group/"); // l10n-ignore
+
+export const routedCost = (cost: number, unresolved: boolean) =>
+  cost === 0 && unresolved ? "—" : nativeMoney(cost);
+
 export const percent0 = (value: number) => `${Math.round(value)}%`;

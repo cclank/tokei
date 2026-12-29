@@ -11,6 +11,13 @@ private func expect(_ condition: @autoclosure () -> Bool, _ message: String) thr
 @main
 struct FmtTimeCheck {
     static func checkLabels(benchmark: Bool) throws {
+        try expect(RoutedEstimate.unresolved("路由模型未识别"), "collector label is recognized before translation")
+        try expect(RoutedEstimate.unresolved("group/auto"), "unresolved group")
+        try expect(!RoutedEstimate.unresolved("GPT-6 Astra"), "priced model")
+        try expect(RoutedEstimate.label(0, unresolved: true) == "—", "unknown routes are not free")
+        try expect(RoutedEstimate.label(0, unresolved: false) == "$0.00", "known zero is retained")
+        try expect(RoutedEstimate.label(0.01, unresolved: true) == "$0.01", "independent search fee")
+        try expect(RoutedEstimate.label(0.001, unresolved: true) == "<$0.01", "known sub-cent fee")
         func reference(_ date: Int, _ pattern: String) -> String {
             let formatter = DateFormatter()
             formatter.dateFormat = pattern

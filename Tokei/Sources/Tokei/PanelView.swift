@@ -1014,15 +1014,17 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Claude Code", tint: Theme.claude, sessions: r.sessions, toolID: "claude")
             if r.hasUsage {
+                let unresolved = r.models.contains { RoutedEstimate.unresolved($0.name) }
                 CostHeadline(value: Fmt.human(r.in + r.out + r.cr + r.cw), caption: L("%@ 总量", sel.label), tint: Theme.claude)
                 metricGrid([
-                    .init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost)),
+                    .init("dollarsign.circle", L("≈成本"), RoutedEstimate.label(r.cost, unresolved: unresolved)),
                 ], hit: r.hit, extra: [
                     .init("arrow.down", L("输入"), Fmt.human(r.in)),
                     .init("arrow.up", L("输出"), Fmt.human(r.out)),
                     .init("bolt.fill", L("缓存读"), Fmt.human(r.cr)),
                     .init("square.stack.3d.up.fill", L("缓存写"), Fmt.human(r.cw)),
                 ] + perfMetrics(r.perf), tint: Theme.claude)
+                if unresolved { unresolvedRouteNote }
                 let models = r.models.filter { $0.name != "合成" } // l10n-ignore
                 if !models.isEmpty {
                     modelDisclosure(models, open: $claudeModelsOpen, tint: Theme.claude) { m in
@@ -1086,13 +1088,14 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Codex", tint: Theme.codex, sessions: r.sessions, toolID: "codex")
             if r.hasUsage {
+                let unresolved = r.models.contains { RoutedEstimate.unresolved($0.name) }
                 let combined = store.syncEnabled && store.showAllDevices
                     && r.tokens > (store.localUsage?.codex.ranges.get(sel).tokens ?? r.tokens)
                 CostHeadline(value: Fmt.human(r.tokens),
                              caption: combined ? L("%@ 总量 · 多设备会话", sel.label) : L("%@ 总量 · 本机会话", sel.label),
                              tint: Theme.codex)
                     .help(L("按所选日期汇总设备上的会话和已保存历史，可能与 Codex 账号累计不同。"))
-                metricGrid([.init("dollarsign.circle", L("≈成本"), String(format: "$%.2f", r.cost))],
+                metricGrid([.init("dollarsign.circle", L("≈成本"), RoutedEstimate.label(r.cost, unresolved: unresolved))],
                     hit: r.hit, extra: {
                     var items: [Metric] = [
                         .init("arrow.down", L("输入"), Fmt.human(r.in)),
@@ -1102,6 +1105,7 @@ struct PanelView: View {
                     if r.reason > 0 { items.append(.init("brain", L("推理"), Fmt.human(r.reason))) }
                     return items + perfMetrics(r.perf)
                 }(), tint: Theme.codex)
+                if unresolved { unresolvedRouteNote }
                 if !r.models.isEmpty {
                     tokenModelDisclosure(r.models, open: $codexModelsOpen, tint: Theme.codex,
                                          reasonIncludedInOutput: true, perf: r.perf)
@@ -3080,11 +3084,20 @@ struct PanelView: View {
         return nativeMoney(r.cost, r.cost_cny)
     }
 
+    private var unresolvedRouteNote: some View {
+        Text(L("已统计未识别路由的 Token，未估算其模型费用。"))
+            .font(.system(size: Theme.fontSize(9)))
+            .foregroundStyle(Theme.tTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     /// 写明哪些模型没算进「≈成本」，免得把部分成本当成全部花费。
     @ViewBuilder
     func unpricedModelsNote(_ models: [TokenModelStat]) -> some View {
         let unpriced = unpricedModels(models)
-        if !unpriced.isEmpty {
+        if !unpriced.isEmpty && unpriced.allSatisfy({ RoutedEstimate.unresolved($0.name) }) {
+            unresolvedRouteNote
+        } else if !unpriced.isEmpty {
             Text(L("≈成本未计入没有公开价的模型：%@",
                    unpriced.map { L10n.data($0.name) }.joined(separator: " · ")))
                 .font(.system(size: Theme.fontSize(9)))
@@ -3563,7 +3576,7 @@ struct PanelView: View {
                                             .padding(.horizontal, 4).padding(.vertical, 1)
                                             .background(Capsule().fill(Color.primary.opacity(0.06)))
                                     }
-                                    Text(String(format: "$%.2f", m.cost))
+                                    Text(RoutedEstimate.label(m.cost, unresolved: RoutedEstimate.unresolved(m.name)))
                                         .font(.system(size: Theme.fontSize(11.5), weight: .semibold, design: .monospaced))
                                         .foregroundStyle(Theme.tPrimary)
                                 }

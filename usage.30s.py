@@ -45,6 +45,7 @@
 
 import base64
 import calendar
+import copy
 from bisect import bisect_right
 
 import zlib
@@ -7030,12 +7031,38 @@ def _magpie_scan_records(signature, previous, visit):
         return None
 
 
-def _magpie_served_models(signature, previous, wanted):
-    """Join Codex routing groups. A sessionless ID must be unambiguous."""
+def _magpie_pi_model(record):
+    """Resolve a Pi gateway answer like _pi_served_model, but only to priced models."""
+    served = record.get("served")
+    fallback = record.get("model")
+    provider = record.get("provider")
+    served = served.strip() if isinstance(served, str) else ""
+    fallback = fallback.strip() if isinstance(fallback, str) else ""
+    provider = provider.strip() if isinstance(provider, str) else ""
+    base = served if _names_model(served) else fallback
+    if not _names_model(base):
+        return None
+    candidates = []
+    if provider and "/" not in base and not base.startswith("group/"):
+        candidates.append(f"{provider}/{base}")
+    candidates.append(base)
+    for candidate in candidates:
+        if (not _names_model(candidate)
+                or not re.fullmatch(r"[\w.-]+(?:/[\w.:-]+)*", candidate)
+                or len(candidate) > 160 or _codex_is_reserve_model(candidate)):
+            continue
+        # The gateway is not a source of free-form labels for sync/export.
+        if _exact_pricing_id(_model_identity_id(candidate)):
+            return candidate
+    return None
+
+
+def _magpie_served_models(signature, previous, wanted, agent="codex"):
+    """Join one gateway agent's routing groups. A sessionless ID must be unambiguous."""
     matches = {}
 
     def visit(record):
-        if record.get("agent") != "codex":
+        if record.get("agent") != agent:
             return
         group, raw_id = record.get("req"), record.get("response_id")
         if (not _is_group_model(group) or not isinstance(raw_id, str) or not raw_id or len(raw_id) > 1024):
@@ -7043,7 +7070,7 @@ def _magpie_served_models(signature, previous, wanted):
         key = (group, hashlib.sha256(raw_id.encode("utf-8", "surrogatepass")).hexdigest())
         if key[1] not in wanted:
             return
-        resolved = _magpie_route_model(record)
+        resolved = _magpie_pi_model(record) if agent == "pi" else _magpie_route_model(record)
         if not resolved:
             return
         session = record.get("native_session") or record.get("session")
@@ -16615,7 +16642,192 @@ def _pi_usage_cost(u, model):
 # 4：附上每条回复的端到端耗时。
 # 5：经网关选路由组时按回包里真正作答的模型归因（responseModel）。
 # 6：优先读取 duration/ttft；标准 Pi 的时间戳差标为含首字等待的端到端速率。
-_PI_PARSER_VERSION = 6
+# 7：路由组按 responseId 摘要核对 Magpie 网关 agent=pi 的实际回包模型。
+_PI_PARSER_VERSION = 7
+_PI_ROUTING_VERSION = 1
+
+
+def _pi_routed_cost(event, model=None):
+    """Price a routed Pi reply from the resolved model, never the group name."""
+    model = event.get("model") if model is None else model
+    if not isinstance(model, str) or not _names_model(model):
+        return 0.0
+    if not _exact_pricing_id(_model_identity_id(model)):
+        return 0.0
+    price_id = _pricing_id(model)
+    if not price_id:
+        return 0.0
+    p = _raw_price(price_id)
+    inp = int(event.get("in", 0) or 0)
+    out = int(event.get("out", 0) or 0)
+    cr = int(event.get("cr", 0) or 0)
+    cw = int(event.get("cw", 0) or 0)
+    return (inp / 1e6 * p["in"] + out / 1e6 * p["out"]
+            + cr / 1e6 * p["cache_read"] + cw / 1e6 * p["cache_write"])
+
+
+def _pi_rebuild_routed_days(base_days, routes):
+    days = copy.deepcopy(base_days) if isinstance(base_days, dict) else {}
+    for event in routes or ():
+        if not isinstance(event, dict):
+            continue
+        day = days.setdefault(event.get("day") or "", _empty_token_day())
+        inp = int(event.get("in", 0) or 0)
+        out = int(event.get("out", 0) or 0)
+        cr = int(event.get("cr", 0) or 0)
+        cw = int(event.get("cw", 0) or 0)
+        reason = int(event.get("reason", 0) or 0)
+        model = event.get("model") or event.get("group") or "unknown"
+        cost = float(event.get("cost", 0.0) or 0.0)
+        _add_token_usage(day, inp, out, cr, cw, reason, cost, model)
+        hour = event.get("hour")
+        if isinstance(hour, int) and 0 <= hour < 24:
+            if not isinstance(day.get("hours"), list) or len(day["hours"]) < 24:
+                day["hours"] = [0] * 24
+            day["hours"][hour] += inp + out + cr + cw + reason
+        timing = event.get("timing")
+        if isinstance(timing, (list, tuple)) and len(timing) >= 3:
+            _perf_add(day.setdefault("perf", {}), model, out, timing[0], timing[1],
+                      includes_wait=bool(timing[2]))
+    return days
+
+
+def _pi_days_have_group(entry):
+    if not isinstance(entry, dict):
+        return False
+    return any(
+        isinstance(model, str) and model.startswith("group/")
+        for day in (entry.get("days") or {}).values()
+        if isinstance(day, dict)
+        for model in (day.get("models") or {})
+    )
+
+
+def _pi_route_backfill_needed(entry):
+    if not isinstance(entry, dict):
+        return False
+    routes = entry.get("routes")
+    if entry.get("routing_v") == _PI_ROUTING_VERSION and isinstance(routes, list):
+        if routes or not _pi_days_have_group(entry):
+            return False
+    if entry.get("has_routes"):
+        return True
+    return _pi_days_have_group(entry)
+
+
+def _pi_reprice_routed_routes(cache):
+    changed = set()
+    for path, entry in (cache.get("pi") or {}).items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("routes"), list):
+            continue
+        updated = False
+        for event in entry["routes"]:
+            if not isinstance(event, dict):
+                continue
+            model = event.get("model")
+            cost = (_pi_routed_cost(event, model)
+                    if isinstance(model, str) and not model.startswith("group/")
+                    else 0.0)
+            if event.get("cost") != cost:
+                event["cost"] = cost
+                updated = True
+        if updated:
+            entry["days"] = _pi_rebuild_routed_days(
+                entry.get("base_days") or {}, entry["routes"])
+            changed.add(path)
+    return changed
+
+
+def _pi_backfill_routed_events(cache):
+    import stat
+    fc = cache.get("pi") or {}
+    candidates = {p: e for p, e in fc.items()
+                  if isinstance(e, dict) and e.get("has_routes")
+                  and isinstance(e.get("routes"), list)}
+    if not candidates:
+        return set()
+    try:
+        info = os.stat(_MAGPIE_USAGE_FILE, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            return set()
+        signature = _magpie_signature(info)
+        pending = {p: e for p, e in candidates.items()
+                   if e.get("route_pending")
+                   or (e.get("route_log_sig") or [])[:4] != signature}
+        if not pending:
+            return set()
+        wanted = {}
+        for entry in candidates.values():
+            session = entry.get("sid") if entry.get("declared_sid") else None
+            for event in entry.get("routes") or ():
+                digest = event.get("digest") if isinstance(event, dict) else None
+                if isinstance(digest, str) and digest:
+                    wanted.setdefault(digest, set()).add(session)
+        if not wanted:
+            cleared = False
+            for entry in pending.values():
+                if entry.pop("route_pending", None) is not None:
+                    cleared = True
+            if cleared:
+                cache["_dirty"] = True
+            return set()
+        previous = next(iter(pending.values())).get("route_log_sig")
+        if any(e.get("route_log_sig") != previous for e in pending.values()):
+            previous = None
+        result = _magpie_served_models(signature, previous, wanted, agent="pi")
+        if result is None:
+            return set()
+        models, stamp = result
+    except OSError:
+        return set()
+
+    changed = set()
+    for path, entry in pending.items():
+        session = entry.get("sid") if entry.get("declared_sid") else None
+        entry_previous = entry.get("route_log_sig")
+        grew = bool(entry_previous and entry_previous[:2] == signature[:2]
+                    and signature[3] > entry_previous[3])
+        updated = False
+        for event in entry.get("routes") or ():
+            if not isinstance(event, dict):
+                continue
+            digest = event.get("digest")
+            group = event.get("group")
+            if not isinstance(digest, str) or not digest or not isinstance(group, str):
+                continue
+            answers = models.get((group, digest))
+            if not answers:
+                continue  # preserve earlier confirmed attribution after rotation
+            if session and session in answers:
+                resolved = answers[session]
+            elif None in answers and len(answers) == 1 and len(wanted.get(digest, ())) == 1:
+                resolved = answers[None]
+            else:
+                continue
+            old = event.get("model") or group
+            if resolved is None:
+                target = group
+            else:
+                target = resolved
+                if old != target and _names_model(old) and not old.startswith("group/"):
+                    if grew:
+                        target = group  # a conflicting append cannot become the answer
+                    else:
+                        # Rotation or a rewritten tail must not erase confirmed history.
+                        continue
+            cost = (_pi_routed_cost(event, target)
+                    if isinstance(target, str) and not target.startswith("group/") else 0.0)
+            if old != target or event.get("cost") != cost:
+                event["model"] = target
+                event["cost"] = cost
+                updated = True
+        if updated:
+            entry["days"] = _pi_rebuild_routed_days(entry.get("base_days") or {}, entry["routes"])
+            changed.add(path)
+        entry["route_log_sig"] = stamp
+        entry.pop("route_pending", None)
+        cache["_dirty"] = True
+    return changed
 
 
 def _pi_same_prefix(short, long):
@@ -16659,6 +16871,112 @@ def _pi_primary_files(files):
             if isinstance(entry, dict) and not entry.get("mirror")}
 
 
+def _parse_pi_session_file(path, old_entry=None):
+    days = {}
+    routes = []
+    proj = None
+    sid = os.path.basename(path)
+    declared_sid = False
+    first_record = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if '"usage"' not in line and '"type":"session"' not in line and '"type": "session"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(o, dict):
+                    continue
+                if o.get("type") == "session":
+                    if isinstance(o.get("id"), str) and o["id"]:
+                        sid = o["id"]
+                        declared_sid = True
+                    if isinstance(o.get("cwd"), str):
+                        proj = o["cwd"] or proj
+                    continue
+                if o.get("type") != "message":
+                    continue
+                msg = o.get("message") or {}
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                u = msg.get("usage") or {}
+                if not isinstance(u, dict) or not u:
+                    continue
+                dt = parse_ts(o.get("timestamp") or msg.get("timestamp") or "")
+                if dt is None:
+                    continue
+                try:
+                    inp = _pi_usage_int(u, "input")
+                    out = _pi_usage_int(u, "output")
+                    cr = _pi_usage_int(u, "cacheRead", "cache_read")
+                    cw = _pi_usage_int(u, "cacheWrite", "cache_write")
+                    reason = _pi_usage_int(u, "reasoning", "reason", "reasoningTokens")
+                    model = _served_identity(_pi_served_model(msg), _pi_model_id(msg))
+                    routed = model.startswith("group/")
+                    cost = 0.0 if routed else _pi_usage_cost(u, model)
+                except (ValueError, TypeError, OverflowError, AttributeError):
+                    continue
+                if min(inp, out, cr, cw, reason) < 0 or not math.isfinite(cost) or cost < 0:
+                    continue
+                if inp + out + cr + cw + reason == 0 and cost <= 0:
+                    continue
+                if not first_record:
+                    first_record = f"{dt.timestamp()}:{inp}:{out}:{cr}:{cw}:{reason}"
+                dk = dt.astimezone().date().isoformat()
+                hour = dt.astimezone().hour
+                if routed:
+                    raw_id = msg.get("responseId")
+                    digest = None
+                    if isinstance(raw_id, str) and raw_id and len(raw_id) <= 1024:
+                        digest = hashlib.sha256(
+                            raw_id.encode("utf-8", "surrogatepass")).hexdigest()
+                    timing = _pi_request_timing(o, msg)
+                    routes.append({
+                        "day": dk, "hour": hour, "group": model, "digest": digest,
+                        "in": inp, "out": out, "cr": cr, "cw": cw, "reason": reason,
+                        "timing": list(timing) if timing else None,
+                        "model": model, "cost": 0.0,
+                    })
+                    continue
+                day = days.setdefault(dk, _empty_token_day())
+                _add_token_usage(day, inp, out, cr, cw, reason, cost, model)
+                timing = _pi_request_timing(o, msg)
+                if timing:
+                    seconds, ttft, includes_wait = timing
+                    _perf_add(day.setdefault("perf", {}), model, out, seconds, ttft,
+                              includes_wait=includes_wait)
+                day["hours"][hour] += inp + out + cr + cw + reason
+    except OSError:
+        return None
+    if (routes and isinstance(old_entry, dict) and old_entry.get("sid") == sid
+            and old_entry.get("declared_sid") == declared_sid):
+        prior = {}
+        for old in old_entry.get("routes") or ():
+            if not isinstance(old, dict):
+                continue
+            digest, group, old_model = old.get("digest"), old.get("group"), old.get("model")
+            if (digest and group and isinstance(old_model, str)
+                    and _names_model(old_model) and not old_model.startswith("group/")):
+                prior[(group, digest)] = old_model
+        for event in routes:
+            prior_model = prior.get((event["group"], event["digest"])) if event["digest"] else None
+            if prior_model:
+                event["model"] = prior_model
+                event["cost"] = _pi_routed_cost(event, prior_model)
+    base_days = days if routes else {}
+    final_days = _pi_rebuild_routed_days(days, routes) if routes else days
+    pending = any(event["digest"] and str(event["model"]).startswith("group/")
+                  for event in routes)
+    return {
+        "days": final_days, "base_days": base_days, "routes": routes,
+        "has_routes": bool(routes), "routing_v": _PI_ROUTING_VERSION,
+        "route_pending": pending, "proj": proj, "sid": sid,
+        "declared_sid": declared_sid, "first_record": first_record,
+    }
+
+
 def scan_pi(bounds, cache):
     _prepare_unpriced_cost_ledger("pi")
     ledger_touch("pi")
@@ -16677,71 +16995,19 @@ def scan_pi(bounds, cache):
             continue
         sig = f"{st.st_mtime}:{st.st_size}"
         entry = fc.get(f)
-        if not entry or entry.get("sig") != sig or entry.get("parser") != _PI_PARSER_VERSION:
-            days = {}
-            proj = None
-            sid = os.path.basename(f)
-            declared_sid = False
-            first_record = None
-            try:
-                with open(f, "r", encoding="utf-8", errors="ignore") as fh:
-                    for line in fh:
-                        if '"usage"' not in line and '"type":"session"' not in line and '"type": "session"' not in line:
-                            continue
-                        try:
-                            o = json.loads(line)
-                        except Exception:
-                            continue
-                        if not isinstance(o, dict):
-                            continue
-                        if o.get("type") == "session":
-                            if isinstance(o.get("id"), str) and o["id"]:
-                                sid = o["id"]
-                                declared_sid = True
-                            if isinstance(o.get("cwd"), str):
-                                proj = o["cwd"] or proj
-                            continue
-                        if o.get("type") != "message":
-                            continue
-                        msg = o.get("message") or {}
-                        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-                            continue
-                        u = msg.get("usage") or {}
-                        if not isinstance(u, dict) or not u:
-                            continue
-                        dt = parse_ts(o.get("timestamp") or msg.get("timestamp") or "")
-                        if dt is None:
-                            continue
-                        try:
-                            inp = _pi_usage_int(u, "input")
-                            out = _pi_usage_int(u, "output")
-                            cr = _pi_usage_int(u, "cacheRead", "cache_read")
-                            cw = _pi_usage_int(u, "cacheWrite", "cache_write")
-                            reason = _pi_usage_int(u, "reasoning", "reason", "reasoningTokens")
-                            model = _served_identity(_pi_served_model(msg), _pi_model_id(msg))
-                            cost = _pi_usage_cost(u, model)
-                        except (ValueError, TypeError, OverflowError, AttributeError):
-                            continue
-                        if min(inp, out, cr, cw, reason) < 0 or not math.isfinite(cost) or cost < 0:
-                            continue
-                        if inp + out + cr + cw + reason == 0 and cost <= 0:
-                            continue
-                        if not first_record:
-                            first_record = f"{dt.timestamp()}:{inp}:{out}:{cr}:{cw}:{reason}"
-                        dk = dt.astimezone().date().isoformat()
-                        day = days.setdefault(dk, _empty_token_day())
-                        _add_token_usage(day, inp, out, cr, cw, reason, cost, model)
-                        timing = _pi_request_timing(o, msg)
-                        if timing:
-                            seconds, ttft, includes_wait = timing
-                            _perf_add(day.setdefault("perf", {}), model, out, seconds, ttft,
-                                      includes_wait=includes_wait)
-                        day["hours"][dt.astimezone().hour] += inp + out + cr + cw + reason
-            except OSError:
+        route_backfill = _pi_route_backfill_needed(entry)
+        if (not entry or entry.get("sig") != sig
+                or entry.get("parser") != _PI_PARSER_VERSION or route_backfill):
+            parsed = _parse_pi_session_file(f, entry)
+            if parsed is None:
                 continue
-            fc[f] = {"sig": sig, "parser": _PI_PARSER_VERSION,
-                     "days": days, "proj": proj, "sid": sid,
-                     "declared_sid": declared_sid, "first_record": first_record}
+            parsed["sig"] = sig
+            parsed["parser"] = _PI_PARSER_VERSION
+            if (isinstance(entry, dict) and entry.get("sid") == parsed["sid"]
+                    and entry.get("declared_sid") == parsed["declared_sid"]
+                    and entry.get("route_log_sig")):
+                parsed["route_log_sig"] = entry["route_log_sig"]
+            fc[f] = parsed
             changed = True
 
     for p in stale:
@@ -16750,6 +17016,10 @@ def scan_pi(bounds, cache):
 
     if changed:
         _pi_mark_mirrors(fc)
+    if _pi_backfill_routed_events(cache):
+        cache["_dirty"] = True
+    if cache.get("_pricing_changed") and _pi_reprice_routed_routes(cache):
+        cache["_dirty"] = True
     primary = _pi_primary_files(fc)
     live_days = {}
     for f, entry in primary.items():

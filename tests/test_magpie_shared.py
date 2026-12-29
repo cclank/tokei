@@ -51,11 +51,13 @@ class SharedMagpieTests(unittest.TestCase):
                 sig = self.write(*(dict(base, **change) for change in (
                     {"req": []}, {"req": {}}, {"status": 404}, {"status": 200.1},
                     {"err": "failed"}, {"handed_on": True}, {"agent": "zcode"},
+                    {"rejected": True}, {"err_type": "blocked"}, {"source": "mcp"},
+                    {"source": "probe"}, {"source": "search"},
                     {"agent": []}, {"session": ["s"]}, {"response_id": {}},
                     {"served": "private/model"}, {"served": "bad model\nx"})))
                 self.assertIsNone(self.lookup(sig, agent))
 
-    def test_same_size_rewrite_and_previous_window_are_not_reused(self):
+    def test_rewrite_and_previous_window_are_not_reused(self):
         sig = self.write(self.row)
         with USAGE._magpie_scan_window():
             self.assertEqual(self.lookup(sig, "claude"), "z-ai/glm-5.2")

@@ -7009,13 +7009,19 @@ def _magpie_record(record):
     if not isinstance(record, dict):
         return None
     group = record.get("req")
-    if not _is_group_model(group) or len(group) > 160 or record.get("handed_on") or record.get("err"):
+    if (not _is_group_model(group) or len(group) > 160 or record.get("handed_on")
+            or record.get("rejected") or record.get("err") or record.get("err_type")
+            or record.get("source") in ("probe", "mcp", "search")):
         return None
     status = record.get("status")
     if status is not None and not (isinstance(status, (str, int)) and re.fullmatch(r"2[0-9]{2}", str(status))):
         return None
     agent = record.get("agent")
-    if agent not in (None, "", "claude", "claude-code", "claude_code", "codex", "pi", "zcode"):
+    if not isinstance(agent, (str, type(None))):
+        return None
+    agent = {"claude-code": "claude", "claude_code": "claude", "cc": "claude",
+             "z-code": "zcode"}.get(agent, agent)
+    if agent not in (None, "", "claude", "codex", "pi", "zcode"):
         return None
     session = record.get("native_session") or record.get("session")
     if session is not None:
@@ -7118,7 +7124,7 @@ def _magpie_served_models(signature, previous, wanted, agent="codex", groups=Non
     def visit(record):
         if agent == "claude":
             # Older Claude logs omit agent. Explicit other clients must never win.
-            if record["agent"] not in (None, "", "claude", "claude-code", "claude_code"):
+            if record["agent"] not in (None, "", "claude"):
                 return
         elif record["agent"] != agent:
             return

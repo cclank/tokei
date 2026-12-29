@@ -98,6 +98,16 @@ struct ProviderQuotaModelCheck {
         """.utf8))
         try expect(grokBot.quota.usage_fetch?.gapLabel?.contains("226 / 287") == true,
                    "Grok Bot counts unique records in this fetch only")
+        let partialBill = try JSONDecoder().decode(GrokBotUsageFetch.self, from: Data("""
+            {"status":"partial","reported_events":638,"accepted_events":0,
+             "latest_day":"2026-12-26","billing_latest":"2026-12-26 09:18"}
+            """.utf8))
+        try expect(partialBill.billingLabel?.contains("2026-12-26 09:18") == true,
+                   "Latest billing entry has its own date, independent of the quota meter")
+        try expect(partialBill.gapLabel != nil && partialBill.gapLabel?.contains("0 / 638") == false,
+                   "An empty metered response does not count as 638 missing requests")
+        try expect(grokBot.quota.usage_fetch?.billingLabel == nil,
+                   "Old snapshots should not invent a billing record")
         try expect(grokBot.ranges.today.calls == 2, "Grok Bot response count")
         try expect(grokBot.ranges.today.tools == 1, "Grok Bot tool count")
         try expect(grokBot.quota.windows.first?.used_pct == 12.5, "Grok Bot quota")

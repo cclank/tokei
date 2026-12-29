@@ -1008,6 +1008,10 @@
 "%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ a peut-être été réinitialisé. Vérifiez dans ce compte.";
 "模型未提供" = "Modèle non fourni";
 "本次明细 %@ / %@ 条" = "Relevé · %@ sur %@ évènements";
+"计量记录" = "Évènements mesurés";
+"接口明细不全 · 最新账单 %@" = "API partielle · Dernière écriture %@";
+"最新账单记录 · %@" = "Dernière écriture · %@";
+"本次未获取到可计量的 Token 明细" = "Aucun décompte de tokens reçu";
 "自定义日志目录" = "Dossiers de journaux personnalisés";
 "添加目录" = "Ajouter un dossier";
 "移除目录" = "Retirer le dossier";

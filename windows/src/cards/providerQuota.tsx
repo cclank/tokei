@@ -63,6 +63,7 @@ export interface ProviderQuotaStat {
     accepted_events?: number;
     latest_day?: string;
     latest_usage?: TokenUsageRange;
+    billing_latest?: string;
     complete_from_day?: string;
   };
   source?: string | null;
@@ -185,6 +186,7 @@ export function ProviderTokenUsageContent({
   tint,
   ctx,
   periodLabel,
+  requestLabel = L("请求"),
   note,
   showModels = true,
 }: {
@@ -192,13 +194,14 @@ export function ProviderTokenUsageContent({
   tint: RGB;
   ctx: CardContext;
   periodLabel?: string;
+  requestLabel?: string;
   note?: string;
   showModels?: boolean;
 }) {
   const r = tokenRange(raw);
   const top: Metric[] = [];
   if (r.cost > 0) top.push(metric("dollarsign.circle", L("API 价"), Fmt.dollars(r.cost)));
-  if (r.requests > 0) top.push(metric("arrow.triangle.2.circlepath", L("请求"), Fmt.human(r.requests)));
+  if (r.requests > 0) top.push(metric("arrow.triangle.2.circlepath", requestLabel, Fmt.human(r.requests)));
   const details: Metric[] = [];
   if (r.in + r.out + r.cr + r.cw + r.reason > 0) {
     details.push(metric("arrow.down", L("输入"), Fmt.human(r.in)), metric("arrow.up", L("输出"), Fmt.human(r.out)));

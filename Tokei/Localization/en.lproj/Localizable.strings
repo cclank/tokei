@@ -1133,6 +1133,10 @@
 "%@ 的 %@ 已到预计重置时间，请切回账号确认。" = "%@ · %@ may have reset. Switch back to confirm.";
 "模型未提供" = "Model not reported";
 "本次明细 %@ / %@ 条" = "This fetch · %@ of %@ events";
+"计量记录" = "Metered events";
+"接口明细不全 · 最新账单 %@" = "Partial API data · Last billing entry %@";
+"最新账单记录 · %@" = "Last billing entry · %@";
+"本次未获取到可计量的 Token 明细" = "No metered token details in this response";
 "自定义日志目录" = "Custom log folders";
 "添加目录" = "Add folder";
 "移除目录" = "Remove folder";

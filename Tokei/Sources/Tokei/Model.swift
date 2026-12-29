@@ -1235,12 +1235,22 @@ struct GrokBotUsageFetch: Codable {
     let latest_day: String?
     let latest_usage: TokenUsageRange?
     let complete_from_day: String?
+    let billing_latest: String?
+
+    var billingLabel: String? {
+        guard let latest = billing_latest, !latest.isEmpty else { return nil }
+        return status == "partial"
+            ? L("接口明细不全 · 最新账单 %@", latest)
+            : L("最新账单记录 · %@", latest)
+    }
 
     var gapLabel: String? {
         guard status == "partial", let reported = reported_events,
               let accepted = accepted_events ?? received_events,
               accepted >= 0, reported > accepted else { return nil }
-        return L("本次明细 %@ / %@ 条", accepted, reported)
+        return accepted == 0
+            ? L("本次未获取到可计量的 Token 明细")
+            : L("本次明细 %@ / %@ 条", accepted, reported)
     }
 }
 

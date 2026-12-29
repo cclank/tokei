@@ -310,12 +310,120 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
         self.assertEqual([c["used_pct"] for c in rows], [4, 25, 39])
         self.assertEqual([c["current"] for c in rows], [True, False, False])
 
+    def test_sustained_overnight_refill_keeps_the_deadline_and_counts_only_post_refill_events(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="A", account_id="a" * 64)
+        window = quota["windows"][0]
+        window["reset"] = self.now + 5 * 86400
+        at = self.now - 5 * 3600
+        def record(stamp, used):
+            quota["updated"] = stamp
+            window["used_pct"] = used
+            USAGE._record_local_quota_readings(payload, stamp)
+        record(at - 37000, 14.29)
+        record(at - 36240, 14.10)
+        record(at, 0)
+        # The same successful probe can back several refreshes after wake.
+        USAGE._record_local_quota_readings(payload, at + 100)
+        record(at + 300, 0)
+        self.assertNotIn("cuts", USAGE._load_quota_anchors()[window["id"]][0]["_refill"])
+        record(at + 610, 0)
+        record(at + 1200, 1.28)
+        record(self.now, 2.74)
+        cache = self.cache([self.event("overnight", amount=300, offset=at - self.now - 1),
+                            self.event("first", amount=200, offset=at - self.now),
+                            self.event("last", amount=100)])
+        current, past = [c for c in self.all_cycles(payload, cache) if c["window_id"] == window["id"]]
+        self.assertEqual((current["start"], current["end"], current["tokens"]), (at, window["reset"], 350))
+        self.assertTrue(current["inferred_refill"] and current["projection_available"])
+        self.assertEqual((past["end"], past["used_pct"], past["tokens"]), (at, 14.29, 325))
+        self.assertEqual(current["used_pct"], 2.74)
+        self.assertTrue(current["approx"] and past["approx"])
+
+    def test_sleep_confirmation_timeout_matches_minute_history_despite_poll_jitter(self):
+        # 06:02:03 -> 06:17:29 -> 06:22:36. A poll a few seconds late
+        # should produce the same cut in the live collector and after restart.
+        for second, third, expected in [(929, 1236, True), (960, 1260, False),
+                                        (305, 1236, True), (305, 1260, False)]:
+            for history in (False, True):
+                with self.subTest(second=second, third=third, history=history):
+                    state = {"scope": "a" * 64}
+                    for offset, used in [(-36240, 14), (3, 0), (second, 0), (third, 1)]:
+                        stamp = self.now + (offset // 60 * 60 if history else offset)
+                        USAGE._observe_antigravity_week(state, stamp, used, minute_history=history)
+                    self.assertEqual(bool(state.get("cuts")), expected)
+                    self.assertNotIn("pending", state)
+
+    def test_upgrade_repairs_missed_overnight_refill_once_even_with_the_same_cached_probe(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        quota.update(account="A", account_id="a" * 64, updated=self.now)
+        key = quota["windows"][0]["id"]
+        reset = self.now + 5 * 86400
+        quota["windows"] = [dict(quota["windows"][0], used_pct=2.74, reset=reset)]
+        at = self.now - 5 * 3600
+        anchors = {}
+        USAGE._record_quota_anchor(anchors, key, reset, 14.29, at - 42000)
+        row = anchors[key][0]
+        row.update(last_seen=self.now, _refill={"scope": quota["account_id"], "at": self.now,
+                                               "used": 2.74, "peak": 14.29})
+        USAGE._save_quota_anchors(anchors)
+        # A brief wake recorded 06:02. The next full probe wasn't until 06:17.
+        series = [(-40000, 85.71), (-36240, 85.90), (0, 100), (900, 100), (960, 100),
+                  (1200, 98.72), (3600, 96.75), (7200, 97.26)]
+        points = [{"timestamp": at + offset, "antigravityRemaining": {quota["account_id"] + ":" + key: v}}
+                  for offset, v in reversed(series)]
+        Path(USAGE._QUOTA_HISTORY_FILE).write_text(json.dumps({"version": 1, "points": points}))
+        USAGE._record_local_quota_readings(payload, self.now)
+        state = USAGE._load_quota_anchors()[key][0]["_refill"]
+        self.assertEqual(len(state["cuts"]), 1)
+        self.assertEqual(state["cuts"][0][0], at)
+        self.assertAlmostEqual(state["cuts"][0][1], 14.29)
+        self.assertAlmostEqual(state["peak"], 3.25)
+        with mock.patch.object(USAGE, "_load_quota_history_points", side_effect=AssertionError("hot path")):
+            USAGE._record_local_quota_readings(payload, self.now)
+            current, past = self.all_cycles(payload, {})
+        self.assertEqual((current["start"], past["end"]), (at, at))
+        self.assertEqual(current["end"], reset)
+
+    def test_upgrade_uses_final_probe_once_and_never_crosses_an_account_switch(self):
+        payload = self.payload()
+        quota = payload["antigravity"]
+        scope = "a" * 64
+        key = quota["windows"][0]["id"]
+        reset = self.now + 5 * 86400
+        quota.update(account="A", account_id=scope, updated=self.now,
+                     windows=[{"id": key, "reset": reset, "used_pct": 1}])
+        for switched in (False, True):
+            with self.subTest(switched=switched):
+                anchors = {}
+                USAGE._record_quota_anchor(anchors, key, reset, 28, self.now - 45000)
+                old_cut = [self.now - 44000, 28]
+                anchors[key][0].update(last_seen=self.now, _refill={
+                    "scope": scope, "at": self.now, "used": 1, "peak": 14, "cuts": [old_cut]})
+                points = [{"timestamp": self.now + offset, "antigravityRemaining": {scope + ":" + key: value}}
+                          for offset, value in [(-43000, 86), (-1200, 100), (-300, 100)]]
+                if switched:
+                    points.append({"timestamp": self.now - 4000,
+                                   "antigravityRemaining": {"b" * 64 + ":" + key: 76}})
+                with mock.patch.object(USAGE, "_load_quota_history_points", return_value=points):
+                    USAGE._record_antigravity_weekly_readings(anchors, payload, self.now)
+                state = anchors[key][0]["_refill"]
+                expected = [old_cut] if switched else [old_cut, [self.now - 1200, 14]]
+                self.assertEqual(state["cuts"], expected)
+                self.assertNotIn("pending", state)
+
     def test_spikes_drift_gaps_and_account_switches_do_not_split_the_week(self):
         for name, values in [
                 ("temporary", [(-900, 38, "a"), (-600, 0, "a"), (-300, 39, "a")]),
                 ("drift", [(-900, 3, "a"), (-600, 1, "a"), (-300, 1.2, "a")]),
                 ("partial", [(-900, 38, "a"), (-600, 15, "a"), (-300, 16, "a")]),
                 ("offline", [(-3000, 38, "a"), (-600, 0, "a"), (-300, 1, "a")]),
+                ("anonymous", [(-3000, 38, None), (-900, 0, None), (-600, 0, None), (-300, 0, None)]),
+                ("rebound", [(-3000, 38, "a"), (-900, 0, "a"), (-600, 0, "a"), (-300, 38, "a")]),
+                ("not-full", [(-3000, 38, "a"), (-900, 0.3, "a"), (-600, 0.4, "a"), (-300, 1, "a")]),
+                ("other-account", [(-3000, 38, "a"), (-900, 0, "b"), (-600, 0, "b"), (-300, 0, "b")]),
                 ("switch", [(-900, 38, "a"), (-600, 0, "b"), (-300, 1, "b")])]:
             with self.subTest(name=name):
                 USAGE._save_quota_anchors({})
@@ -323,7 +431,7 @@ class AntigravityQuotaCycleTests(unittest.TestCase):
                 quota = payload["antigravity"]
                 window = quota["windows"][0]
                 for offset, value, account in values:
-                    quota.update(updated=self.now + offset, account=account, account_id=account * 64)
+                    quota.update(updated=self.now + offset, account=account, account_id=account * 64 if account else None)
                     window["used_pct"] = value
                     USAGE._record_local_quota_readings(payload, self.now + offset)
                 only, = [c for c in self.all_cycles(payload, {}) if c["window_id"] == window["id"]]

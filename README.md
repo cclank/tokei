@@ -139,7 +139,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - Codex 用量来自设备会话与已保存历史，账号累计可另行[按日期对账](CALCULATION.md#codex-账号对账)。默认离线，不会自动查询账号累计
 - Kimi 桌面端只提供本机的会话用量。额度查询使用 Kimi Code CLI 已有的登录态，只读有效的 `access_token`，不代为刷新，也不读取桌面端密钥。可用 `TOKEI_KIMI_LIVE_QUOTA=0` 关闭
 - Grok 实时额度默认关闭，可选择只读本地日志
-- Grok Bot 本地活动直接读取会话快照，快照不含 Token、模型和成本，Tokei 不按文本量估算。官方用量查询默认关闭；用户明确授权后，Tokei 临时解密 Grok Bot 当前登录态，只查询 `sand` 客户端的官方 Token、模型、成本和额度。登录 Token 只在内存中使用
+- Grok Bot 本地活动读取会话快照，不按文本量估算 Token。官方用量查询默认关闭。授权后只查询 `sand` 客户端的官方 Token、模型、成本和额度，登录 Token 只在内存中使用。额度和用量明细独立更新。明细不全时可[用官方账单离线核对并补录](CALCULATION.md#用官方账单核对-grok-bot-用量)，无需重新授权
 - Doubao Work 会话统计默认只读 IndexedDB。按 Agent 会话的创建时间统计“新建会话”，普通聊天不计入；仅覆盖客户端已缓存的会话。Tokei 缓存及账本仅保留哈希会话标识和时间信息，清理源缓存后已采集的统计仍保留；多设备同步按标识去重。可选的“豆包工作额度查询”默认关闭：主动连接并登录豆包官网后，Tokei 在自己的持久网站会话中每 5 分钟静默刷新当前账号额度，不导入其他应用的 Cookie 或登录凭据，失效时不自动打开登录窗口。额度只保存百分比和时间，不参与多设备相加；当前没有可核对的 Token、成本和生成耗时
 - 千问办公额度默认关闭；开启后仅调用官方桌面端的 `127.0.0.1` MCP，由已运行并登录的千问办公查询官方额度
 - Tokei 不读取或解密千问办公的 `auth-v2.dat`、浏览器 Cookie 或 `.status.json` 账号资料；仅用 `.status.json` 文件元数据使切换账号后的额度缓存失效，也不会自动启动千问办公
@@ -244,7 +244,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Sub2API | macOS Keychain API Key + 自定义 Base URL 的 `/v1/usage`（卡片默认关闭） |
 | z.ai / GLM | macOS Keychain API Key + Global/BigModel CN quota / model-usage API（卡片默认关闭） |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`（含真实 token + billing 额度）+ `sessions/*/*/{summary,signals}.json`；可选实时账单接口（设置里默认关闭） |
-| Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob`（本地活动）；可选 Sand 官方 usage-events / 额度接口（首次需授权 Grok Bot 钥匙串，设置里默认关闭） |
+| Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.{blob,kblob}`（本地活动），可选 Sand 官方明细与额度查询（默认关闭），支持离线导入 Grok Dashboard 账单 |
 | Doubao Work | macOS：`~/Library/Application Support/DoubaoWork/Default/IndexedDB/chrome_doubaowork-{chat,launcher}_0.indexeddb.leveldb`；Windows：自动发现 `%APPDATA%/DoubaoWork`、`%LOCALAPPDATA%/DoubaoWork` 及其 `User Data` / `Default` / `Profile *` 目录；可用 `TOKEI_DOUBAOWORK_DIR` 指定数据根目录、profile 或单个 LevelDB 目录 |
 | Hermes | `~/.hermes/state.db` + `~/.hermes/profiles/*/state.db` |
 | OpenClaw | `~/.openclaw/state/openclaw.sqlite` 动态发现 agent SQLite；`transcript_events` 正文兼容 `event_json` 与 `event_zstd`（Python 3.14+ 标准库或已安装的 zstandard 解码）两种存储；兼容旧版 `agents/*/sessions/*.jsonl` |

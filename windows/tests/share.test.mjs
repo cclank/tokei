@@ -143,6 +143,15 @@ test("Grok Bot shows missing usage separately from authorization and quota", () 
     /本次官方用量明细可能不全/);
   assert.match(render({ ...quota, usage_fetch: { status: "unavailable" }, usage: { ranges: { today: r } } }),
     /官方用量暂未更新 · 显示已保存的记录/);
+  const missing = { status: "partial", received_events: 0, accepted_events: 0, reported_events: 638 };
+  assert.match(render({ ...quota, usage_fetch: missing }), /本次未获取到可计量的 Token 明细/);
+  for (const stale of [false, true]) {
+    const supplemented = render({ ...quota, stale, usage: { ranges: { today: r } },
+      usage_fetch: { ...missing, latest_day: "2026-12-26", billing_latest: "2026-12-26 09:18" } });
+    assert.equal(supplemented.match(/接口明细不全 · 最新账单 2026-12-26 09:18/g)?.length, 1);
+    assert.match(supplemented, /计量记录/);
+    assert.doesNotMatch(supplemented, /0 \/ 638|本次未获取|本次官方用量明细可能不全/);
+  }
   assert.match(render({}), /授权后显示官方 Token/);
 });
 

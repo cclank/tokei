@@ -526,6 +526,11 @@ struct PanelView: View {
                                  measuring: measuring, antigravity: store.usage?.antigravity,
                                  mergeAntigravityWeeks: store.syncEnabled && store.showAllDevices &&
                                      store.syncManager.config?.sync_antigravity_weekly == true)
+                    .onChange(of: store.usage?.antigravity.updated) { _ in
+                        // A confirmed refill can keep the same weekly deadline.
+                        guard !measuring, store.popoverVisible else { return }
+                        store.loadQuotaDetail()
+                    }
             } else if mode == .dashboard {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
             } else if mode == .projects {
@@ -1604,6 +1609,7 @@ struct PanelView: View {
         modelsOpen: Binding<Bool>?,
         tint: Color,
         periodLabel: String? = nil,
+        requestLabel: String = L("请求"),
         note: String? = nil
     ) -> some View {
         var top: [Metric] = []
@@ -1611,7 +1617,7 @@ struct PanelView: View {
             top.append(.init("dollarsign.circle", L("API 价"), String(format: "$%.2f", r.cost)))
         }
         if r.requests > 0 {
-            top.append(.init("arrow.triangle.2.circlepath", L("请求"), Fmt.human(r.requests)))
+            top.append(.init("arrow.triangle.2.circlepath", requestLabel, Fmt.human(r.requests)))
         }
         var details: [Metric] = []
         if r.hasComponents {
@@ -2241,6 +2247,7 @@ struct PanelView: View {
         let hasActivity = r.sessions > 0 || r.calls > 0 || r.turns > 0
         let hasSelectedUsage = usage.totalTokens > 0 || usage.requests > 0
         let usageStatus = stat.quota.usage_fetch?.status
+        let billingLabel = stat.quota.usage_fetch?.billingLabel
         let gapLabel = stat.quota.stale ? nil : stat.quota.usage_fetch?.gapLabel
         let quotaUpdated = stat.quota.available && !stat.quota.stale && stat.quota.source == "grok-bot-api"
         let recentUsage: TokenUsageRange? = {
@@ -2266,10 +2273,15 @@ struct PanelView: View {
                     recentUsage ?? usage,
                     modelsOpen: $grokBotModelsOpen,
                     tint: Theme.grokBot,
-                    periodLabel: periodLabel
+                    periodLabel: periodLabel,
+                    requestLabel: L("计量记录")
                 )
                 if recentUsage != nil {
                     Text(L("今日 Token 明细待更新"))
+                        .font(.system(size: Theme.fontSize(8.5)))
+                        .foregroundStyle(Theme.tTertiary)
+                } else if let billingLabel {
+                    Text(billingLabel)
                         .font(.system(size: Theme.fontSize(8.5)))
                         .foregroundStyle(Theme.tTertiary)
                 } else if usageStatus == "unavailable" {
@@ -2320,8 +2332,8 @@ struct PanelView: View {
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
             }
-            if let gapLabel, !hasUsage || recentUsage != nil {
-                Text(gapLabel)
+            if let detail = billingLabel ?? gapLabel, !hasUsage || recentUsage != nil {
+                Text(detail)
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
             }

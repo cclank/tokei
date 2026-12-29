@@ -11,7 +11,7 @@ Tokei 主要读取本地 AI 工具日志，统计 token 用量与成本。额度
 | Claude Code | `~/.claude/projects/**/*.jsonl`，以及 [Claude Desktop](#claude-desktop) | 有日期和用量计数的助手回复 |
 | Gemini / Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`、`~/.gemini/*/chats/session-*.json`、`${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/antigravity-acp/conversations/*.db`、Orca 应用数据目录下的 `agy-sessions/*/conversations/*.db` | SQLite (`gen_metadata` 与 `steps.metadata` protobuf) / JSON (`messages[].tokens`) |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`、`sessions/*/*/{summary,signals,usage}.json`、`agent-host*/sessions/*/usage.json` | 逐调用事件、会话指标和逐轮用量 |
-| Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob` | JSON 快照；会话、消息、响应、工具调用、时间 |
+| Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.{blob,kblob}` | 会话快照，统计消息、响应、工具调用和时间 |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` | SQLite, `chat_message.token_info` / `model_info` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` | SQLite, `messages.metadata` |
 | Qoder CLI | `~/.qoder/projects/**/*.jsonl` | JSONL，按请求读取 Token、Credits 和耗时，文本量估算单列 |
@@ -712,9 +712,35 @@ Keychain 查询，授权失效时静默降级。成功结果缓存 5 分钟，�
 同等条件下选更新时间最新的一份。本地会话活动按设备累加。
 额度过期不会删除已采集的用量。Token、模型和费用按日期持久化。只有本次查询的总数与收到的有效事件数一致，才覆盖查询范围内的完整日期；明细有缺口时只补入已收到的事件，保留历史。额度和明细的状态分别显示，`usage_fetch` 记录本次查询状态、事件数量及已保存明细的最新日期。
 额度接口暂时失败而明细成功时，保留同一授权的最近额度和原读取时间。
-官方接口漏报时可离线导入已登录账号的 Grok Dashboard 用量 CSV。导入按账单记录 ID 去重，
-仅保存当前授权账号的日期、模型和用量汇总。同一天的导出和接口数据采用 Token 较完整的一份，
-相同总量优先采用接口数据。订阅内用量未列明费用时，卡片仅展示用量。
+接口报告的总条数可能包含无法计量的记录。卡片上的「部分返回」反映本次明细查询的状态，
+不能用总条数与可用条数的差值推算漏掉的 Token。一次响应可能对应多笔账单，
+「计量记录」只统计用量大于零的记录。本地消息和响应次数单独计算。
+
+优先按事件 ID 去重。旧助手有时会为同一事件生成不同的摘要。合并两批不完整的明细时，
+只有两条记录都没有明确的事件 ID，且毫秒时间、模型、四项 Token 和费用一致，
+才按一对一匹配。保留单批内具有不同标识的多条记录。
+
+#### 用官方账单核对 Grok Bot 用量
+
+在 [Grok Dashboard](https://grok.com/dashboard/usage) 导出当前账号的 Grok Bot 用量明细 CSV。
+选择明细表的导出，按周汇总的图表文件仅适合核对总量。已有授权时可在项目根目录离线导入，
+无需重新授权。下面的命令从本地日期 2026-11-01 起合并两份账单，第二份文件可以省略。
+
+```sh
+TOKEI_GROK_BOT_QUOTA=1 python3 usage.30s.py --import-grok-bot-usage november.csv 2026-11-01 december.csv
+```
+
+- 只处理指定文件内产品为 `grok-bot`、类别为 `usage` 的记录。首次导入请确认导出账号与当前授权账号一致。
+  同一批导入中有多个账号、同一账单 ID 内容冲突或后续导入账号不一致时，保留原账本并停止导入。
+- 同批文件按账单 ID 去重。先按当地日期和 UTC 日期分别汇总，再合并本地跨日部分。
+  重复导入同一个 UTC 日期的同一部分时取较完整的一份。请导出包含完整日期的明细。
+- 每天分别比较接口和账单的 Token 合计，保留较高值，相同时优先采用接口数据。
+  总量相同但模型归类不同的日期保留接口的模型和费用明细。仅在旧存档有两整段相同记录、
+  账单能逐笔匹配其中多条记录且覆盖去重后的各项用量时，
+  允许用账单更正虚高总量。原始存档保留，后续新读数会重新参与比较。
+- 只在本机保存分日和模型汇总、最后计量时间、账号校验摘要及必要的去重信息。原始 CSV、
+  邮箱和账单 ID 不会复制到同步快照。订阅内用量未列明费用时仅展示用量。
+  卡片的「最新账单」指采用的账单中最后一笔有 Token 的记录时间。额度刷新不会自动下载新账单。
 
 ### 千问办公（QwenWork）
 
@@ -809,6 +835,8 @@ session_total = input + output + cache_read + cache_write
 ### Antigravity 额度周期和容量估算
 
 - 当前周优先匹配 Antigravity 返回的重置时刻。同一个有消耗的窗口在一次短暂的零用量读数前后都被观测到时，历史统计仍把这段用量计入同一周。
+- 周额度提前回满时，官方下次重置时间可能不变。剩余额度上升至少 10 个百分点且达到 98% 时，等待下一次独立读数确认。相邻读数相隔超过 15 分钟时，只有同一可识别账号、同一周额度池先后两次读到 100%，第三次仍有至少 95%，才确认提前回满。三次确认读数各隔至少一个 5 分钟缓存周期，按分钟记录计算的间隔不超过 15 分钟。
+- 提前回满的实际时刻可能落在采集空档内。轨迹以首次观测到回满的时间为近似分界，之前的用量留在上一段，新一段单独估算容量，官方下次重置时间保持不变。升级时只对当前周尚未分段的部分回看一次本机历史，不跨账号补算。
 - 临时刷新失败时，同一窗口最近一小时的缓存可以带「上次读到」时间展示额度条。有效的新读数到达后恢复容量估算。
 - 周期统计、预测和额度轨迹与现有周额度口径保持一致，仅记录 Gemini、Claude/GPT 的周额度；官方单列 Argon 周额度时，Argon 用量从共享 Gemini 池中分离。
 - 每台设备的周期 Token 与 API 成本只统计该设备上 Antigravity conversation DB 的生成事件，排除 Gemini CLI JSON/JSONL。优先使用 `ModelUsageStats` 中的消息或响应标识（字段 7、11、12）摘要对生成、压缩、重试和分叉会话去重。缺失标识时按会话与事件位置去重，以秒级时间戳精确截取 `[周期开始, min(周期结束, 当前秒 + 1))`。

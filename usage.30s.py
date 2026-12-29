@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=62
+# TOKEI_COLLECTOR_REVISION=63
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -24,7 +24,7 @@
 #   Qoder CLI:   ~/.qoder/projects/**/*.jsonl (Agent transcript,按 request_id 跨文件去重)
 #   Qoder CN:    ~/.qoder-cn/projects/**/*.jsonl (国内版,同结构独立统计 qodercli_cn)
 #   CodeBuddy:   ~/.codebuddy/projects/**/*.jsonl (逐次模型调用 message.usage)
-#   Grok Bot:    ~/Library/Application Support/Grok Bot/sand-client-persistence/*.blob
+#   Grok Bot:    ~/Library/Application Support/Grok Bot/sand-client-persistence/*.{blob,kblob}
 #                (本地会话活动；当前快照不含 Token / 模型 / 成本)
 #                额度默认关闭；授权后由 Tokei 原生 helper 临时读取 Keychain 登录态
 #   Doubao Work: Application Support / APPDATA / DoubaoWork 的 IndexedDB 缓存
@@ -11331,90 +11331,204 @@ def _grok_bot_export_path():
     return os.path.join(_USER_DIR, "grok_bot_exports", scope + ".json")
 
 
-def _grok_bot_export_days(path, from_day):
+def _grok_bot_billing_rows(path):
     import csv
-    fields = {"in": "prompt-text-tokens", "out": "completion-text-tokens",
-              "cr": "cached-prompt-text-tokens", "cw": "cache-write-text-tokens"}
-    days = {}
-    identities = set()
-    seen = set()
+    if not os.path.isfile(path) or os.path.getsize(path) > 64 * 1024 * 1024:
+        raise ValueError("Choose a Grok dashboard CSV up to 64 MiB")
     with open(path, newline="", encoding="utf-8-sig") as handle:
         rows = csv.DictReader(handle)
         required = {"Billing Item ID", "Event Time", "Product", "Charge Category",
                     "Principal ID", "Usage", "Model"}
-        if not required.issubset(rows.fieldnames or ()):
+        if not required.issubset(rows.fieldnames or ()) or len(set(rows.fieldnames)) != len(rows.fieldnames):
             raise ValueError("Unrecognized Grok dashboard usage export")
-        for row in rows:
-            if row["Product"] != "grok-bot" or row["Charge Category"] != "usage":
-                continue
-            dt = parse_ts(row["Event Time"] or "")
-            key = row["Billing Item ID"]
-            if dt is None or dt.tzinfo is None or not key or not row["Principal ID"]:
-                raise ValueError("Missing billing event timestamp or identity")
-            identities.add(row["Principal ID"])
-            if len(identities) > 1:
-                raise ValueError("Choose an export for one Grok Bot account")
-            day = dt.astimezone().date()
-            if day < from_day or day > date.today() or key in seen:
-                continue
-            seen.add(key)
-            usage = json.loads(row["Usage"] or "null")
-            if not isinstance(usage, dict):
-                raise ValueError("Unrecognized token fields in a Grok Bot billing event")
-            counters = {name: _provider_usage_int(usage.get(field)) for name, field in fields.items()}
-            tokens = sum(counters.values())
-            if not tokens:
-                continue
-            model = _grok_bot_model_name(row["Model"])
-            target = days.setdefault(day.isoformat(), dict.fromkeys(TOKEN_FIELDS, 0))
-            target.setdefault("cost", 0.0)
-            target.setdefault("models", {})
-            _add_token_usage(target, counters["in"], counters["out"],
-                             counters["cr"], counters["cw"], model=model)
-            target["tokens"] = target.get("tokens", 0) + tokens
-            target["requests"] = target.get("requests", 0) + 1
-    return days
+        yield from rows
 
 
-def _grok_bot_usage_days_with_exports(days):
+def _grok_bot_billing_parts(files, from_day, path):
+    # The dashboard exports UTC dates. Two consecutive files can each contain
+    # a different part of the same *local* day. Preserve those parts separately.
+    fields = ("prompt-text-tokens", "completion-text-tokens",
+              "cached-prompt-text-tokens", "cache-write-text-tokens")
+    parts, seen = {}, {}
+    principal = None
+    today = date.today()
+    for row in chain.from_iterable(_grok_bot_billing_rows(filename) for filename in files):
+        if row["Product"] != "grok-bot" or row["Charge Category"] != "usage":
+            continue
+        dt = parse_ts(row["Event Time"] or "")
+        key = row["Billing Item ID"]
+        if dt is None or dt.tzinfo is None or not key or not row["Principal ID"]:
+            raise ValueError("Missing billing event timestamp or identity")
+        if principal is None:
+            principal = row["Principal ID"]
+        elif row["Principal ID"] != principal:
+            raise ValueError("Choose exports for one Grok Bot account")
+        day = dt.astimezone().date()
+        if day < from_day or day > today:
+            continue
+        usage = json.loads(row["Usage"] or "null")
+        if not isinstance(usage, dict):
+            raise ValueError("Unrecognized token fields in a Grok Bot billing event")
+        counters = tuple(_provider_integer(usage.get(field, 0)) for field in fields)
+        if any(n is None or n < 0 for n in counters):
+            raise ValueError("Invalid Grok Bot token count")
+        model = _grok_bot_model_name(row["Model"])
+        receipt = (dt, model, counters)
+        if key in seen:
+            if seen[key] != receipt:
+                raise ValueError("Conflicting Grok Bot billing events")
+            continue
+        seen[key] = receipt
+        tokens = sum(counters)
+        if not tokens:
+            continue
+        utc = dt.astimezone(timezone.utc).date().isoformat()
+        group = parts.setdefault(day.isoformat(), {})
+        if utc not in group:
+            group[utc] = dict.fromkeys(TOKEN_FIELDS, 0)
+            group[utc].update(cost=0.0, models={}, tokens=0, requests=0)
+        target = group[utc]
+        _add_token_usage(target, *counters, model=model)
+        target["tokens"] += tokens
+        target["requests"] += 1
+        target["last_time"] = max(target.get("last_time", ""), dt.astimezone().strftime("%H:%M"))
+    if not parts:
+        raise ValueError("The export has no Grok Bot token records in this date range")
+    # This binding stays in the local import archive. Never include it in the
+    # provider's daily rows, the card JSON, or a sync snapshot.
+    binding = _provider_credential_marker("grok-bot-billing-v1", os.path.basename(path), principal)
+    # Only for matching archived requests during this import. Never persist
+    # event timestamps, individual receipts, or billing IDs in the totals file.
+    receipts = {(round(dt.timestamp() * 1000), model, counts)
+                for dt, model, counts in seen.values() if any(counts)}
+    return parts, binding, receipts
+
+
+def _grok_bot_billing_day(parts):
+    day = dict.fromkeys(TOKEN_FIELDS, 0)
+    day.update(cost=0.0, models={}, tokens=0, requests=0)
+    for row in parts.values():
+        _merge_token_day(day, row)
+        day["tokens"] += row["tokens"]
+        day["requests"] += row["requests"]
+    return day
+
+
+def _grok_bot_replayed_totals(path, receipts):
+    """Recognize two full copies saved by older partial merges. Never change
+    the original archive or infer duplicates from a high token count alone."""
+    rows = _load_json(path, None)
+    if not isinstance(rows, list) or len(rows) < 4 or len(rows) % 2:
+        return None
+    half = len(rows) // 2
+    stamps, keys = set(), set()
+    matches = 0
+    totals = dict.fromkeys(("in", "out", "cr", "cw"), 0)
+    for first, second in zip(rows[:half], rows[half:]):
+        if not isinstance(first, dict) or not isinstance(second, dict):
+            return None
+        receipt = _grok_bot_receipt(first)
+        if not receipt or receipt[0] in stamps or receipt != _grok_bot_receipt(second):
+            return None
+        if first["tokenUsage"] != second["tokenUsage"]:
+            return None
+        if receipt[:3] in receipts:
+            matches += 1
+        stamps.add(receipt[0])
+        keys.update((first["eventKey"], second["eventKey"]))
+        for field, n in zip(totals, receipt[2]):
+            totals[field] += 2 * n
+    # A similarly sized statement alone cannot override history. Require
+    # independent, millisecond-exact matches to the duplicated sequence.
+    if len(keys) != len(rows) or matches < 2:
+        return None
+    return dict(totals, tokens=sum(totals.values()), requests=len(rows))
+
+
+def _grok_bot_usage_days_with_exports(days, *, billing_days=None):
     merged = dict(days) if isinstance(days, dict) else {}
     path = _grok_bot_export_path()
     exported = _load_json(path, {}) if path else {}
-    for day, row in (exported.items() if isinstance(exported, dict) else ()):
-        if not isinstance(row, dict):
+    if not isinstance(exported, dict):
+        return merged
+    meta = exported.get("_billing")
+    replays = meta.get("replays") if isinstance(meta, dict) else None
+    parts = meta.get("parts") if isinstance(meta, dict) else None
+    for day, row in exported.items():
+        if day == "_billing" or not isinstance(row, dict):
             continue
         current = merged.get(day)
         current_tokens = _provider_usage_int(current.get("tokens")) if isinstance(current, dict) else 0
-        if _provider_usage_int(row.get("tokens")) > current_tokens:
+        replay = replays.get(day) if isinstance(replays, dict) else None
+        # A later corrected or fuller API response invalidates the exception.
+        if _provider_usage_int(row.get("tokens")) > current_tokens or (
+                isinstance(replay, dict) and replay and isinstance(current, dict)
+                and all(current.get(k) == v for k, v in replay.items())):
             merged[day] = row
+            if billing_days is not None:
+                pieces = parts.get(day) if isinstance(parts, dict) else None
+                # Legacy imports only know a day. Never use the import time or
+                # the last quota refresh as the time of the last billed event.
+                latest = ""
+                if isinstance(pieces, dict) and all(isinstance(v, dict) for v in pieces.values()):
+                    if sum(_provider_usage_int(v.get("tokens")) for v in pieces.values()) == row["tokens"]:
+                        latest = max((str(v.get("last_time") or "") for v in pieces.values()), default="")
+                billing_days[day] = day + " " + latest if re.fullmatch(r"\d\d:\d\d", latest) else day
     return merged
 
 
 def import_grok_bot_export():
+    import csv
     index = sys.argv.index("--import-grok-bot-usage")
     try:
-        filename, start = sys.argv[index + 1:index + 3]
+        filename, start, *additional = sys.argv[index + 1:]
         from_day = date.fromisoformat(start)
         path = _grok_bot_export_path()
         if path is None:
             raise ValueError("An active Grok Bot authorization is required")
-        rows = _grok_bot_export_days(filename, from_day)
-        if not rows:
-            raise ValueError("The export has no Grok Bot token records in this date range")
+        incoming, binding, receipts = _grok_bot_billing_parts([filename, *additional], from_day, path)
+        rows = {day: _grok_bot_billing_day(parts) for day, parts in incoming.items()}
+        stored = _grok_bot_stored_days()
         directory = os.path.dirname(path)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         with open(path + ".lock", "a+b") as lock:
             _lock_file(lock.fileno())
             try:
-                saved = _load_json(path, {})
-                saved = dict(saved) if isinstance(saved, dict) else {}
-                for day, row in rows.items():
-                    if _provider_usage_int(row.get("tokens")) >= _provider_usage_int((saved.get(day) or {}).get("tokens")):
-                        saved[day] = row
+                saved = _load_json(path, None) if os.path.exists(path) else {}
+                if not isinstance(saved, dict):
+                    raise ValueError("Could not read previous Grok Bot billing totals")
+                meta = saved.setdefault("_billing", {"binding": binding, "parts": {}})
+                if not isinstance(meta, dict) or meta.get("binding") != binding:
+                    raise ValueError("This statement belongs to another Grok Bot account")
+                if not isinstance(meta.get("parts"), dict) or not isinstance(meta.get("replays", {}), dict):
+                    raise ValueError("Could not read previous Grok Bot billing details")
+                for day, parts in incoming.items():
+                    prior = meta["parts"].setdefault(day, {})
+                    if not isinstance(prior, dict) or not isinstance(saved.get(day, {}), dict):
+                        raise ValueError("Could not read previous Grok Bot billing day")
+                    for part in prior.values():
+                        if (not isinstance(part, dict) or not isinstance(part.get("models"), dict)
+                                or not all(isinstance(part.get(k), int) and part[k] >= 0
+                                           for k in ("in", "out", "cr", "cw", "tokens", "requests"))
+                                or part["tokens"] != sum(part[k] for k in ("in", "out", "cr", "cw"))):
+                            raise ValueError("Invalid saved Grok Bot billing totals")
+                    for utc, row in parts.items():
+                        if row["tokens"] >= prior.get(utc, {}).get("tokens", 0):
+                            prior[utc] = row
+                    combined = _grok_bot_billing_day(prior)
+                    # Older files have no UTC split. Never add an unknown overlap.
+                    if combined["tokens"] >= _provider_usage_int((saved.get(day) or {}).get("tokens")):
+                        saved[day] = combined
+                    if day in stored:
+                        replay = _grok_bot_replayed_totals(stored[day], receipts)
+                        if replay and all(2 * combined[k] >= n for k, n in replay.items()):
+                            meta.setdefault("replays", {})[day] = replay
+                if _grok_bot_export_path() != path:
+                    raise ValueError("Grok Bot account changed during import")
                 _atomic_write_json(path, saved)
             finally:
                 _unlock_file(lock.fileno())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, csv.Error, OverflowError, RecursionError) as error:
         print(f"Grok Bot import: {error}", file=sys.stderr)
         return 1
     print(json.dumps({
@@ -11441,7 +11555,8 @@ def _merge_grok_bot_provider_days(cache, provider_quotas, cache_key):
                     if (complete_from and not quota.get("stale") and day >= complete_from)
                     or not _grok_bot_day_has_more_usage(saved.get(day), row)}
     _merge_dashboard_days(cache, cache_key, incoming)
-    days = _grok_bot_usage_days_with_exports(cache.get(cache_key))
+    billing_days = {}
+    days = _grok_bot_usage_days_with_exports(cache.get(cache_key), billing_days=billing_days)
     if not days:
         return
     if not quota:
@@ -11457,6 +11572,10 @@ def _merge_grok_bot_provider_days(cache, provider_quotas, cache_key):
     latest_usage = _provider_usage_from_days(
         {latest_day: days[latest_day]}, bounds=bounds, unknown_label="模型未提供")["ranges"]["all"]
     quota["usage_fetch"] = dict(usage_fetch, latest_day=latest_day, latest_usage=latest_usage)
+    if latest_day in billing_days:
+        quota["usage_fetch"]["billing_latest"] = billing_days[latest_day]
+    else:
+        quota["usage_fetch"].pop("billing_latest", None)
     provider_quotas["grok_bot"] = quota
 
 
@@ -11748,13 +11867,8 @@ def _grok_bot_merge_events(payload, *, expected_identity=None):
             for day, day_events in by_day.items():
                 path = os.path.join(directory, f"{day}.json")
                 if not complete or day < first_full_day_key:
-                    for event in _load_json(path, []) if day in stored else []:
-                        if not isinstance(event, dict):
-                            continue
-                        key = _grok_bot_event_key(event)
-                        if key not in seen:
-                            seen.add(key)
-                            day_events.append(event)
+                    if day in stored:
+                        _grok_bot_keep_missing_events(day_events, _load_json(path, []), seen)
                 # 和 _atomic_write_json 写出来的一模一样，内容没变就不重写
                 content = json.dumps(day_events, ensure_ascii=False, separators=(",", ":"))
                 try:
@@ -11800,6 +11914,53 @@ def _grok_bot_event_key(event):
         return "usage-id:" + event_id
     key = event.get("eventKey")
     return key if isinstance(key, str) and key else json.dumps(event, sort_keys=True, separators=(",", ":"))
+
+
+def _grok_bot_receipt(event):
+    # Older helpers hash the entire server object. A change to an unrelated
+    # field changes eventKey even when the metered request is the same.
+    if (event.get("usageEventId") or event.get("clientType") != "sand"
+            or not isinstance(event.get("eventKey"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", event["eventKey"])):
+        return None
+    stamp = _provider_integer(event.get("timestamp"))
+    usage = event.get("tokenUsage")
+    if not stamp or stamp < 100_000_000_000 or not isinstance(usage, dict):
+        return None
+    counters = tuple(_provider_integer(usage.get(k, 0)) for k in
+                     ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))
+    if any(n is None or n < 0 for n in counters) or not any(counters):
+        return None
+    return stamp, _grok_bot_model_name(event.get("model")), counters, _provider_number(usage.get("totalCents"))
+
+
+def _grok_bot_keep_missing_events(incoming, stored, seen):
+    """Match exact IDs first. Match rotated helper hashes one-to-one across
+    snapshots only. Two identical requests in one response must both survive."""
+    if not isinstance(stored, list) or not stored:
+        return
+    from collections import Counter
+    unmatched = {}
+    common = set()
+    for event in stored:
+        if not isinstance(event, dict):
+            continue
+        key = _grok_bot_event_key(event)
+        if key in seen:
+            common.add(key)
+        else:
+            unmatched.setdefault(key, event)
+    if not unmatched:
+        return
+    available = Counter(_grok_bot_receipt(row) for row in incoming
+                        if _grok_bot_event_key(row) not in common)
+    for key, event in unmatched.items():
+        receipt = _grok_bot_receipt(event)
+        if receipt and available[receipt]:
+            available[receipt] -= 1
+            continue
+        seen.add(key)
+        incoming.append(event)
 
 
 def _grok_bot_helper_start(marker, *, quota_only=False):
@@ -17850,16 +18011,29 @@ def scan_codebuddy(bounds, cache):
 # scanner activity-only so text length can never be mistaken for token usage.
 _GROK_BOT_MAX_BLOB_BYTES = 64 * 1024 * 1024
 _GROK_BOT_ACTIVE_GAP_SECONDS = 5 * 60
+_GROK_BOT_BLOB_VERSION = 2
 
 
 def _grok_bot_parse_blob(path):
+    session = None
     try:
         size = os.path.getsize(path)
         if size <= 0 or size > _GROK_BOT_MAX_BLOB_BYTES:
             return {"kind": "ignored"}
         with open(path, "r", encoding="utf-8") as handle:
+            if str(path).endswith(".kblob"):
+                # The first JSON line is an account-scoped key, not part of
+                # the snapshot. Skip unrelated account/setting blobs entirely.
+                header = handle.readline(2048)
+                if not header.endswith("\n"):
+                    return {"kind": "ignored"}
+                key = json.loads(header)
+                if not isinstance(key, str) or not re.fullmatch(
+                        r"sand\.client\.slice\.account\..+\.transcript\.replicas\.[\w-]+", key):
+                    return {"kind": "ignored"}
+                session = hashlib.sha256(key.encode("utf-8")).hexdigest()
             root = json.load(handle)
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return {"kind": "ignored"}
     value = root.get("value") if isinstance(root, dict) else None
     if not isinstance(value, dict):
@@ -17893,6 +18067,7 @@ def _grok_bot_parse_blob(path):
         return {"kind": "ignored"}
     days = {}
     entry_ids = []
+    first_timestamp = last_timestamp = None
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -17914,6 +18089,9 @@ def _grok_bot_parse_blob(path):
             else f"{path}:{len(entry_ids)}:{int(timestamp * 1000)}"
         if isinstance(entry_id, str) and entry_id:
             entry_ids.append(entry_id)
+        if first_timestamp is None:
+            first_timestamp = timestamp
+        last_timestamp = timestamp
         day["timestamps"].append(timestamp)
         kind = entry.get("kind")
         if kind == "message" and entry.get("role") == "user":
@@ -17940,10 +18118,12 @@ def _grok_bot_parse_blob(path):
             "tools": len(day["tool_ids"]),
             "duration": duration,
         }
-    marker_ids = entry_ids[:4] + entry_ids[-64:]
+    marker_ids = [] if session else entry_ids[:4] + entry_ids[-64:]
+    # Entry IDs can be local counters reused in another conversation.
     fingerprint_material = "\0".join([
         str(len(entry_ids)), entry_ids[0] if entry_ids else "",
         entry_ids[-1] if entry_ids else "",
+        str(first_timestamp), str(last_timestamp),
     ])
     fingerprint = hashlib.sha256(fingerprint_material.encode("utf-8")).hexdigest()
     return {
@@ -17951,6 +18131,7 @@ def _grok_bot_parse_blob(path):
         "days": clean_days,
         "markers": sorted(set(marker_ids)),
         "fingerprint": fingerprint,
+        **({"snapshot_session": session} if session else {}),
     }
 
 
@@ -17961,7 +18142,7 @@ def scan_grok_bot(bounds, cache):
     seen = set()
     for root in roots:
         real_root = os.path.realpath(root)
-        for path in glob.glob(os.path.join(root, "*.blob")):
+        for path in glob.glob(os.path.join(root, "*.blob")) + glob.glob(os.path.join(root, "*.kblob")):
             try:
                 real_path = os.path.realpath(path)
                 if os.path.commonpath((real_root, real_path)) != real_root:
@@ -17972,10 +18153,12 @@ def scan_grok_bot(bounds, cache):
             seen.add(real_path)
             signature = (stat.st_mtime_ns, stat.st_size)
             old = file_cache.get(real_path)
-            if isinstance(old, dict) and old.get("sig") == list(signature):
+            if (isinstance(old, dict) and old.get("parser") == _GROK_BOT_BLOB_VERSION
+                    and old.get("sig") == list(signature)):
                 continue
             parsed = _grok_bot_parse_blob(real_path)
             parsed["sig"] = list(signature)
+            parsed["parser"] = _GROK_BOT_BLOB_VERSION
             file_cache[real_path] = parsed
             cache["_dirty"] = True
     for path in list(file_cache):
@@ -18006,6 +18189,8 @@ def scan_grok_bot(bounds, cache):
     unused_rows = set(range(len(roster_rows)))
     assigned = {}
     for path, entry in transcripts:
+        if entry.get("snapshot_session"):
+            continue
         markers = set(entry.get("markers") or [])
         match = next((index for index in unused_rows
                       if markers.intersection(roster_rows[index].get("markers") or [])), None)
@@ -18018,7 +18203,7 @@ def scan_grok_bot(bounds, cache):
     ranges = _empty_grok_bot()["ranges"]
     for path, entry in transcripts:
         row = assigned.get(path) or {}
-        sid = row.get("id") or entry.get("fingerprint") or path
+        sid = entry.get("snapshot_session") or row.get("id") or entry.get("fingerprint") or path
         if entry.get("sid") != sid or "project" in entry:
             entry["sid"] = sid
             entry.pop("project", None)
@@ -26704,7 +26889,10 @@ def _quota_antigravity_readings(payload, now, *, allow_cached=False):
     return readings
 
 
-def _observe_antigravity_week(state, stamp, used, *, minute_history=False):
+_ANTIGRAVITY_REFILL_VERSION = 2
+
+
+def _observe_antigravity_week(state, stamp, used, *, minute_history=False, gaps_only=False):
     """Detect a refill that leaves the scheduled weekly deadline unchanged."""
     last = state.get("at", 0)
     if stamp <= last:
@@ -26714,18 +26902,36 @@ def _observe_antigravity_week(state, stamp, used, *, minute_history=False):
     pending = state.get("pending")
     if pending:
         elapsed = stamp - pending["at"]
-        if elapsed > 3 * _PROVIDER_QUOTA_TTL or used > 5:
+        if pending.get("after_gap"):
+            # Bound each confirmation independently. Compare the timeout at
+            # history precision so 06:02:03 -> 06:17:29 survives live as well.
+            probe = pending.get("full_at", pending["at"])
+            expired = (stamp // 60 - probe // 60) * 60 > 3 * _PROVIDER_QUOTA_TTL
+            # After sleep, require full quota again after one cache interval
+            # and a third near-full reading another interval later. A single
+            # cached sample copied into minute history cannot establish a cut.
+            if used == 0 and elapsed >= _PROVIDER_QUOTA_TTL:
+                pending.setdefault("full_at", stamp)
+            confirmed = "full_at" in pending and stamp - pending["full_at"] >= _PROVIDER_QUOTA_TTL
+            expired = expired or (used != 0 and not confirmed)
+        else:
+            expired = elapsed > 3 * _PROVIDER_QUOTA_TTL
+            confirmed = elapsed >= 60 and (not minute_history or used != pending["used"]
+                                           or elapsed > _PROVIDER_QUOTA_TTL)
+        if expired or used > 5:
             state.pop("pending")
-        elif elapsed >= 60 and (not minute_history or used != pending["used"]
-                                or elapsed > _PROVIDER_QUOTA_TTL):
+        elif confirmed:
             state.setdefault("cuts", []).append([pending["at"], state["peak"]])
             state["peak"] = pending["used"]
             state.pop("pending")
-    # Match the chart's 10-point recovery threshold, but only cut the week
-    # near full and never across a long gap in observations.
-    elif (last and stamp - last <= 3 * _PROVIDER_QUOTA_TTL
-          and used <= 2 and state["used"] - used >= 10):
-        state["pending"] = {"at": stamp, "used": used}
+    elif last and used <= 2 and state["used"] - used >= 10:
+        if stamp - last <= 3 * _PROVIDER_QUOTA_TTL:
+            if not gaps_only:
+                state["pending"] = {"at": stamp, "used": used}
+        elif state.get("scope") and used == 0:
+            # Same identified account, pool and official week. Use the first
+            # observed full reading, never guess a timestamp inside the gap.
+            state["pending"] = {"at": stamp, "used": used, "after_gap": True}
     state.update(at=stamp, used=used, peak=max(used, state.get("peak", 0)))
 
 
@@ -26733,6 +26939,8 @@ def _antigravity_week_history(points, key, start, stop):
     # Use only the selected account and pool. Never stitch the legacy anonymous
     # series to a named account, or infer boundaries from another device.
     samples = {}
+    pool = key.rsplit(":", 1)[-1]
+    uninterrupted_from = start
     for point in points:
         if not isinstance(point, dict):
             continue
@@ -26740,10 +26948,15 @@ def _antigravity_week_history(points, key, start, stop):
         if (type(stamp) not in (int, float) or not start <= stamp < stop
                 or not isinstance(readings, dict)):
             continue
+        # Filtering out B alone would make a switch A -> B -> A look like sleep.
+        if any(k != key and isinstance(k, str) and k.rsplit(":", 1)[-1] == pool
+               for k in readings):
+            uninterrupted_from = max(uninterrupted_from, int(stamp) + 1)
+            continue
         remaining = readings.get(key)
         if type(remaining) in (int, float) and 0 <= remaining <= 100:
             samples[int(stamp)] = 100 - remaining
-    return sorted(samples.items())
+    return sorted((ts, v) for ts, v in samples.items() if ts >= uninterrupted_from)
 
 
 def _record_antigravity_weekly_readings(anchors, payload, now):
@@ -26769,18 +26982,37 @@ def _record_antigravity_weekly_readings(anchors, payload, now):
         if observed < row["last_seen"]:
             continue
         state = row.get("_refill")
-        if not state or state.get("scope") != scope:
-            # Only migrated, already-active weeks need a replay. New anchors
-            # track changes even if the history tab is never opened.
-            state = {"scope": scope}
-            if "_refill" not in row and row.get("first_seen", observed) < observed:
+        if state and state.get("scope") != scope:
+            # Do not replay across an account switch.
+            state = row["_refill"] = {"scope": scope, "version": _ANTIGRAVITY_REFILL_VERSION}
+        if not state or state.get("version", 1) < _ANTIGRAVITY_REFILL_VERSION:
+            # v1 already tracked short refills. Replay its unsplit tail once,
+            # even if this probe was already recorded by the previous release.
+            replay = {"scope": scope, "version": _ANTIGRAVITY_REFILL_VERSION}
+            start = max(row.get("first_seen", observed), _quota_cycle_start(row["reset"]))
+            if state and state.get("cuts"):
+                start = max(start, state["cuts"][-1][0])
+            if start < observed and (not state or scoped):
                 if points is None:
                     points = _load_quota_history_points()
                 history_key = scope + ":" + key if scope else key
-                start = max(row["first_seen"], _quota_cycle_start(row["reset"]))
-                for ts, value in _antigravity_week_history(points, history_key, start, observed):
-                    _observe_antigravity_week(state, ts, value, minute_history=True)
-            row["_refill"] = state
+                stop = state["at"] if state else observed
+                for ts, value in _antigravity_week_history(points, history_key, start, stop):
+                    _observe_antigravity_week(replay, ts, value, minute_history=True, gaps_only=bool(state))
+                if state:
+                    # The original collector may have saved its final probe
+                    # before the app wrote the corresponding minute snapshot.
+                    _observe_antigravity_week(replay, stop, state["used"], gaps_only=True)
+            if state:
+                if replay.get("cuts"):
+                    state.setdefault("cuts", []).extend(replay["cuts"])
+                    state["peak"] = max(replay["peak"], state["used"])
+                if replay.get("pending") and "pending" not in state:
+                    state["pending"] = replay["pending"]
+                state["version"] = _ANTIGRAVITY_REFILL_VERSION
+            else:
+                state = row["_refill"] = replay
+            dirty = True
         if observed > state.get("at", 0):
             _observe_antigravity_week(state, observed, used, minute_history=updated is None)
             if not state.get("cuts"):

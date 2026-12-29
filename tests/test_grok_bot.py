@@ -4,8 +4,9 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -19,6 +20,38 @@ except ImportError:
 class GrokBotTests(unittest.TestCase):
     def _write_blob(self, path, value):
         path.write_text(json.dumps({"schemaVersion": 1, "value": value}), encoding="utf-8")
+
+    def test_keyed_transcripts_count_activity_without_copying_the_header_or_message(self):
+        now = int(datetime.now().replace(hour=9).timestamp() * 1000)
+        entries = [
+            {"id": "1", "timestampMs": now, "kind": "message", "role": "user", "content": "secret-body"},
+            {"id": "2", "timestampMs": now + 8000, "kind": "send-message", "requestId": "r1"},
+        ]
+        def keyed(path, suffix, items):
+            key = "sand.client.slice.account.private%7Cuser." + suffix
+            path.write_text(json.dumps(key) + "\n" + json.dumps({"schemaVersion": 1,
+                "value": {"entries": items, "usage": {"tokens": 9999}}}), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_blob(root / "old.blob", {"entries": entries})
+            keyed(root / "a.kblob", "transcript.replicas.first", entries)
+            keyed(root / "b.kblob", "transcript.replicas.second",
+                  [dict(e, timestampMs=e["timestampMs"] + 100000) for e in entries])
+            keyed(root / "ignored.kblob", "other.cache", [dict(entries[0], id="3")])
+            (root / "malformed.kblob").write_text('"{bad"', encoding="utf-8")
+            cache = {}
+            with mock.patch.object(USAGE, "GROK_BOT_DIRS", [tmp]), \
+                    mock.patch.object(USAGE, "_grok_bot_active_account_id", side_effect=AssertionError), \
+                    mock.patch.object(USAGE, "_grok_bot_helper_path", side_effect=AssertionError):
+                today = USAGE.scan_grok_bot(USAGE.range_bounds(), cache)["ranges"]["today"]
+                with mock.patch.object(USAGE, "_grok_bot_parse_blob", side_effect=AssertionError):
+                    self.assertEqual(USAGE.scan_grok_bot(USAGE.range_bounds(), cache)["ranges"]["today"], today)
+        self.assertEqual((len(today["sessions"]), today["turns"], today["calls"], today["duration"]),
+                         (2, 2, 2, 16))
+        self.assertNotIn("tokens", today)
+        for value in ("private%7Cuser", "secret-body", "transcript.replicas", '"tokens"'):
+            self.assertNotIn(value, json.dumps(cache["grok_bot"]))
 
     def test_local_snapshots_count_activity_without_inventing_tokens(self):
         now = datetime.now().astimezone().replace(hour=10, minute=0, second=0, microsecond=0)
@@ -545,6 +578,8 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
                 "from": today, "through": today, "days": 1, "tokens": 100, "events": 1,
             })
             self.assertEqual(quotas["grok_bot"]["usage_fetch"]["latest_day"], today)
+            self.assertTrue(quotas["grok_bot"]["usage_fetch"]["billing_latest"].startswith(today))
+            self.assertNotIn("_billing", quotas["grok_bot"]["usage"]["days"])
             day = quotas["grok_bot"]["usage"]["ranges"]["today"]
             self.assertEqual(quotas["grok_bot"]["usage_fetch"]["latest_usage"], day)
             self.assertEqual((day["tokens"], day["in"], day["out"], day["cr"], day["cw"], day["requests"]),
@@ -559,6 +594,138 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
         content = archive.read_text(encoding="utf-8")
         for private_value in ("bill-1", "fixture-principal", "fixture@example.invalid"):
             self.assertNotIn(private_value, content)
+
+    def _bill(self, filename, items, principal="fixture-account"):
+        path = Path(self.tmp.name) / filename
+        with path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Billing Item ID", "Event Time", "Product", "Charge Category",
+                             "Principal ID", "Usage", "Model"])
+            for key, stamp, n in items:
+                writer.writerow([key, stamp, "grok-bot", "usage", principal,
+                                 json.dumps({"prompt-text-tokens": str(n)}), "grok-bot-default"])
+        return str(path)
+
+    def _import(self, archive, first, *more):
+        argv = ["usage.30s.py", "--import-grok-bot-usage", first,
+                (self.today - timedelta(days=7)).isoformat(), *more]
+        with mock.patch.object(USAGE, "_grok_bot_export_path", return_value=str(archive)), \
+                mock.patch.object(USAGE, "_grok_bot_helper_path", side_effect=AssertionError), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return USAGE.import_grok_bot_export()
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires POSIX TZ override")
+    def test_local_day_spans_consecutive_utc_statements_in_both_import_orders(self):
+        self.addCleanup(time.tzset)
+        with mock.patch.dict(os.environ, TZ="Asia/Shanghai"):
+            time.tzset()
+            late = datetime.now().date() - timedelta(days=2)
+            early = late - timedelta(days=1)
+            key = late.isoformat()
+            a = self._bill("a.csv", [("1", f"{early}T20:00:00Z", 9)])
+            b = self._bill("b.csv", [("2", f"{late}T01:15:00Z", 16),
+                                     ("3", f"{late}T01:45:00Z", 0)])
+            c = self._bill("c.csv", [("2", f"{late}T01:15:00Z", 16),
+                                     ("4", f"{late}T02:45:00Z", 30)])
+            for n, files in enumerate(((a, b), (b, a))):
+                archive = Path(self.tmp.name) / f"billing{n}.json"
+                for f in files:
+                    self.assertEqual(self._import(archive, f), 0)
+                self.assertEqual(json.loads(archive.read_text())[key]["tokens"], 25)
+                self.assertEqual(self._import(archive, c, b, a, c), 0)
+                self.assertEqual(self._import(archive, b), 0)
+                quotas = {"grok_bot": {"usage_fetch": {"status": "partial", "reported_events": 638,
+                                                        "accepted_events": 0, "received_events": 0}}}
+                with mock.patch.object(USAGE, "_grok_bot_export_path", return_value=str(archive)):
+                    USAGE._merge_grok_bot_provider_days({}, quotas, USAGE._grok_bot_provider_days_cache_key())
+                data = quotas["grok_bot"]
+                day = data["usage"]["days"][key]
+                self.assertEqual((day["tokens"], day["requests"], day["models"]["grok-bot-default"]["in"]),
+                                 (55, 3, 55))
+                self.assertEqual(data["usage_fetch"]["status"], "partial")
+                self.assertEqual(data["usage_fetch"]["billing_latest"], f"{key} 10:45")
+                for value in ("fixture-account", "binding", "last_time", "_billing"):
+                    self.assertNotIn(value, json.dumps(data))
+
+    def test_billing_account_switch_conflicting_ids_and_invalid_counts_leave_archive_untouched(self):
+        path = Path(self.tmp.name) / "billing.json"
+        t = datetime.now().astimezone().isoformat()
+        a = self._bill("ok.csv", [("entry", t, 90)])
+        b = self._bill("other.csv", [("new", t, 900)], principal="other")
+        bad = self._bill("bad.csv", [("entry", t, 800)])
+        negative = self._bill("negative.csv", [("bad", t, -1)])
+        self.assertEqual(self._import(path, a), 0)
+        original = path.read_bytes()
+        for files in ((b,), (a, b), (a, bad), (negative,)):
+            self.assertEqual(self._import(path, *files), 1)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_damaged_billing_parts_do_not_get_overwritten(self):
+        path = Path(self.tmp.name) / "billing.json"
+        first = self._bill("usage.csv", [("entry", datetime.now().astimezone().isoformat(), 90)])
+        self.assertEqual(self._import(path, first), 0)
+        stored = json.loads(path.read_text())
+        for value in ([], {"junk": None}, {"junk": {"tokens": 100}}):
+            stored["_billing"]["parts"][self.today.isoformat()] = value
+            path.write_text(json.dumps(stored))
+            before = path.read_bytes()
+            self.assertEqual(self._import(path, first), 1)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_rotated_hash_across_partial_replies_preserves_same_batch_multiplicity(self):
+        def row(letter):
+            return dict(self.event(self.today, 40), clientType="sand", eventKey=letter * 64)
+        a, b, c = (row(x) for x in "abc")
+        self.merge(self.payload(self.today, [a, b]))
+        for batch in ([a, c], [c], [a, c], [b, c]):
+            result = self.merge(dict(self.payload(self.today, batch), totalUsageEventsCount=9))
+            self.assertEqual(result["usageFetch"]["accepted_events"], len(batch))
+            self.assertEqual(result["usageFetch"]["status"], "partial")
+            self.assertEqual(len(result["usageEventsDisplay"]), 2)
+        # The same counters on explicitly different real usage IDs are distinct.
+        x, y = (dict(row(v), usageEventId=v) for v in "de")
+        self.merge(self.payload(self.today, [x]))
+        events = self.merge(dict(self.payload(self.today, [y]), totalUsageEventsCount=2))
+        self.assertEqual(len(events["usageEventsDisplay"]), 2)
+
+    def test_similar_usage_at_different_prices_is_not_a_rotated_hash(self):
+        def event(letter, cents):
+            return dict(self.event(self.today, 18), clientType="sand", eventKey=letter * 64,
+                        tokenUsage={"inputTokens": 18, "totalCents": cents})
+        self.merge(self.payload(self.today, [event("a", 1)]))
+        partial = dict(self.payload(self.today, [event("b", 2)]), totalUsageEventsCount=2)
+        self.assertEqual(len(self.merge(partial)["usageEventsDisplay"]), 2)
+
+    def test_statement_corrects_only_a_proven_whole_day_replay_without_deleting_history(self):
+        today = self.today.isoformat()
+        path = Path(self.tmp.name) / "billing.json"
+        def event(hour, letter):
+            return dict(self.event(self.today, 40, hour), clientType="sand", eventKey=letter * 64)
+        events = [event(9, "a"), event(10, "b"), event(9, "c"), event(10, "d")]
+        full = self.merge(self.payload(self.today, events))
+        days = USAGE._grok_bot_provider_data(full)["usage"]["days"]
+        raw = Path(USAGE._grok_bot_stored_days()[today])
+        before = raw.read_bytes()
+        def iso(hour):
+            return datetime.fromtimestamp(self.ms(self.today, hour) / 1000).astimezone().isoformat()
+        a = self._bill("partial.csv", [("a", iso(9), 40)])
+        b = self._bill("full.csv", [("a", iso(9), 40), ("b", iso(10), 40), ("e", iso(11), 20)])
+        def total():
+            with mock.patch.object(USAGE, "_grok_bot_export_path", return_value=str(path)):
+                return USAGE._grok_bot_usage_days_with_exports(days)[today]["tokens"]
+        self.assertEqual(self._import(path, a), 0)
+        self.assertEqual(total(), 160)
+        # A higher count alone is insufficient, even with one matching receipt.
+        unrelated = self._bill("other.csv", [("a", iso(9), 40), ("z", iso(11), 44)])
+        unrelated_path = Path(self.tmp.name) / "other.json"
+        self.assertEqual(self._import(unrelated_path, unrelated), 0)
+        with mock.patch.object(USAGE, "_grok_bot_export_path", return_value=str(unrelated_path)):
+            self.assertEqual(USAGE._grok_bot_usage_days_with_exports(days)[today]["tokens"], 160)
+        self.assertEqual(self._import(path, b), 0)
+        self.assertEqual(total(), 100)
+        self.assertEqual(raw.read_bytes(), before)
+        days[today].update(tokens=180, requests=5, **{"in": 180})
+        self.assertEqual(total(), 180)
 
     def test_partial_success_preserves_days_and_adds_new_rows_without_double_counting(self):
         previous = self.today - timedelta(days=1)

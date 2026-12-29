@@ -1,6 +1,6 @@
 // 额度曲线页（Mac 版 QuotaHistoryView，按已提交的版本移植）：
 // 周额度周期 → 额度轨迹（剩余额度阶梯线 / 长跨度每日 token 柱状图）→ 每天用了多少额度 → 最近额度变化 → 模型活动标记。
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { L } from "../lib/i18n";
 import { usePrefsVersion } from "../lib/prefs";
 import type { ProviderQuotaStat } from "../cards/providerQuota";
@@ -166,9 +166,20 @@ export default function QuotaHistoryPage() {
     ...detail, payload: { ...detail.payload, cycles: detail.payload.cycles.filter(
       cycle => cycle.tool !== "antigravity" || !cycle.current) }
   }, [mixed, detail]);
+  // An early refill may change the cycle start without moving the weekly deadline.
+  const readingAt = quota?.updated;
+  const lastReading = useRef(readingAt);
   useEffect(() => {
-    loadQuotaDetail();
-  }, []);
+    const refreshVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      const changed = lastReading.current !== readingAt;
+      lastReading.current = readingAt;
+      loadQuotaDetail(changed);
+    };
+    refreshVisible();
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => document.removeEventListener("visibilitychange", refreshVisible);
+  }, [readingAt]);
 
   return (
     <VStack gap={13}>

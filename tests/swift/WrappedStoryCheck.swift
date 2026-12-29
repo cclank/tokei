@@ -70,6 +70,18 @@ func L(_ key: String, _ args: Any...) -> String {
     }
 
     static func main() throws {
+        var receipt = WrappedReceiptPage(slide: .cover, label: "A", hero: "B", footer: "C")
+        precondition(receipt.allText == ["A", "B", "C"])
+        receipt.estimate = AnnualEstimate(usd: 4)
+        receipt.rows = [.init(name: "D", value: "1")]
+        receipt.extra = [.init(name: "E", value: "2")]
+        receipt.caveats = ["F"]
+        receipt.chart = .init(bars: [0, 1], marked: nil, ticks: [1: "H", 0: "G"])
+        var expected = ["A", "B", "C"]
+        expected.append(contentsOf: receipt.estimate!.lines)
+        expected.append(contentsOf: ["D", "1", "E", "2", "F", "G", "H"])
+        precondition(receipt.allText == expected)
+
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
         let hidden = WrappedStoryOptions()

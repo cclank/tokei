@@ -495,8 +495,16 @@ struct WrappedReceiptPage: Equatable {
     var coffeeRing = false
 
     var allText: [String] {
-        [label, hero, heroSuffix, caption, note, stamp, footer].compactMap { $0 }
-            + (estimate?.lines ?? []) + (rows + extra).flatMap { [$0.name, $0.value] } + caveats + (chart?.tickLabels ?? [])
+        let headings: [String?] = [label, hero, heroSuffix, caption, note, stamp, footer]
+        var lines = headings.compactMap { $0 }
+        if let estimate { lines.append(contentsOf: estimate.lines) }
+        for row in rows + extra {
+            lines.append(row.name)
+            lines.append(row.value)
+        }
+        lines.append(contentsOf: caveats)
+        if let chart { lines.append(contentsOf: chart.tickLabels) }
+        return lines
     }
 }
 
@@ -834,8 +842,9 @@ struct WrappedStoryData {
         guard total > 0 else { return nil }
         var leaders: [Int: String] = [:]
         for month in 0..<12 {
-            let ranked = toolMonths.map { ($0.key, $0.value[month]) }.filter { $0.1 > 0 }
-                .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
+            let counts: [(String, Int)] = toolMonths.map { ($0.key, $0.value[month]) }
+            var ranked = counts.filter { $0.1 > 0 }
+            ranked.sort { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
             let monthTotal = ranked.reduce(0) { $0 + $1.1 }
             guard Self.percent(monthTotal, of: total) >= Self.minimumMonthShare, let first = ranked.first else { continue }
             if ranked.count > 1, ranked[1].1 == first.1 { continue }  // a tie has no leader

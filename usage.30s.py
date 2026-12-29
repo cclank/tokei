@@ -1976,6 +1976,10 @@ def _load_ledger_from_disk():
         if isinstance(ledger, dict) and ledger.get("v") == _LEDGER_VERSION:
             if not _valid_usage_calendar(ledger.get("_usage_calendar")):
                 ledger.pop("_usage_calendar", None)
+            if ledger.get("_codex_page_gaps"):
+                # Compact expired sources before a partial live page can replace them.
+                pools = {t: ledger["tools"].get(t, {}) for t in ("codex", "codex_reserve")}
+                _prune_ledger_sources({"tools": pools})
             return ledger
     except (OSError, json.JSONDecodeError, ValueError):
         pass
@@ -2021,6 +2025,10 @@ def ledger_flush():
     try:
         fresh = _load_ledger_from_disk()
         memo = _LEDGER_CACHE["data"]
+        if memo.get("_codex_page_gaps"):
+            fresh["_codex_page_gaps"] = memo["_codex_page_gaps"]
+        elif "_codex_page_gaps" in memo:
+            fresh.pop("_codex_page_gaps", None)
         calendar = memo.get("_usage_calendar")
         if calendar and calendar["through"] >= fresh.get("_usage_calendar", {}).get("through", 0):
             fresh["_usage_calendar"] = calendar
@@ -6115,6 +6123,14 @@ def _codex_merge_split_day(previous, row):
     return _ledger_values(previous or {}, row)
 
 
+def _codex_add_source_day(sources, identity, dk, row):
+    source_days = sources.setdefault(identity, {})
+    snapshot = _codex_merge_split_day(source_days.get(dk), row)
+    snapshot["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
+    snapshot["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
+    source_days[dk] = snapshot
+
+
 def _codex_split_sources(file_cache):
     main_sources, reserve_sources = {}, {}
     main_sessions, reserve_sessions = {}, {}
@@ -6129,11 +6145,7 @@ def _codex_split_sources(file_cache):
                 if not _codex_day_has_usage(row):
                     continue
                 sessions.setdefault(dk, set()).add(identity)
-                source_days = sources.setdefault(identity, {})
-                snapshot = _codex_merge_split_day(source_days.get(dk), row)
-                snapshot["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
-                snapshot["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
-                source_days[dk] = snapshot
+                _codex_add_source_day(sources, identity, dk, row)
         # If the only event on this day was inherited, a previously counted
         # source needs an explicit zero. Missing sources are otherwise retained.
         dk = entry.get("review_replay_day")
@@ -6151,9 +6163,132 @@ def _codex_split_sources(file_cache):
     return main_sources, reserve_sources, main_sessions, reserve_sessions
 
 
+def _codex_gap_key(sid):
+    return hashlib.sha256(str(sid).encode()).hexdigest()
+
+
+def _codex_pending_page(removed, day, path, entry):
+    # Only the last completed, deduplicated day. Do not revive quota or session state.
+    if (not isinstance(day, str) or not entry.get("canonical") or not entry.get("session_id")
+            or entry.get("accounting_version") != _CODEX_ACCOUNTING_VERSION
+            or entry.get("parser_version") != _CODEX_PARSER_VERSION):
+        return
+    snapshot = (entry.get("days") or {}).get(day)
+    if snapshot and not (entry.get("forked_from_id") and "codex-auto-review" in snapshot.get("models", {})):
+        removed[path] = {"session_id": entry["session_id"], "days": {day: snapshot}}
+
+
+def _codex_displaced_events(displaced, path, entry, remaining=()):
+    """Read the previous sidecar before a page is removed or rewritten."""
+    if (not entry or not entry.get("canonical") or not entry.get("session_id")
+            or entry.get("parser_version") != _CODEX_PARSER_VERSION
+            or entry.get("accounting_version") != _CODEX_ACCOUNTING_VERSION
+            or not entry.get("response_ids")):
+        return
+    lost = set(entry["response_ids"]).difference(remaining)
+    if not lost:
+        return
+    cutoff = (date.today() - timedelta(days=_LEDGER_SOURCES_RETAIN_DAYS)).isoformat()
+    days = {dk for dk in (entry.get("days") or {}) if dk >= cutoff}
+    if not days:
+        return
+    skip = entry.get("drop_count", 0)
+    try:
+        # The deduper has already removed inherited prefixes and review replays.
+        events = _iter_codex_cached_events(path, skip, entry["event_count"] - skip)
+        rows = [e[:16] for e in events if len(e) > 12 and e[12] in lost and e[1] in days]
+    except (OSError, KeyError, TypeError, ValueError):
+        return  # A broken sidecar must not prevent a clean reparse.
+    if rows:
+        displaced[path] = (entry["session_id"], rows)
+
+
+def _codex_missing_page_days(rows, paths, files):
+    """Prefer live responses, including mirrors with no ID in the file index."""
+    present = set()
+    mirrors = set()
+    for path in paths:
+        entry = files[path]
+        ids = entry.get("response_ids") or ()
+        if entry.get("all_responses_indexed"):
+            present.update(ids)
+            continue
+        # response_ids may include a filtered parent response, or omit a legacy
+        # mirror linked later. Equal counts alone cannot prove full coverage.
+        try:
+            for event in _iter_codex_cached_events(path, limit=entry.get("event_count")):
+                if len(event) > 12 and event[12]:
+                    present.add(event[12])
+                else:
+                    key = _codex_event_key(event)
+                    if key is not None:
+                        mirrors.add(key)
+        except OSError:
+            return {}  # Do not add an unverified duplicate or discard the evidence.
+    days = {}
+    for rid, event in list(rows.items()):
+        try:
+            if rid in present or _codex_event_key(event) in mirrors:
+                del rows[rid]
+            else:
+                _codex_add_event(days, event)
+        except (IndexError, KeyError, OverflowError, TypeError, ValueError):
+            del rows[rid]  # One malformed optional record must not hide a live session.
+    return days
+
+
+def _codex_restore_pages(displaced, groups, files, removed, pending_day, main, reserve):
+    """Only fill gaps within a session. A whole missing session already has a ledger source."""
+    ledger = _load_ledger()
+    prior = ledger.get("_codex_page_gaps", {})
+    if not prior and not displaced:
+        return
+    cutoff = (date.today() - timedelta(days=_LEDGER_SOURCES_RETAIN_DAYS)).isoformat()
+    gaps = {}
+    if isinstance(prior, dict):
+        for key, rows in prior.items():
+            if not isinstance(rows, dict):
+                continue
+            recent = {r: e for r, e in rows.items()
+                      if isinstance(e, list) and len(e) >= 13 and e[12] == r
+                      and isinstance(e[1], str) and e[1] >= cutoff}
+            if recent:
+                gaps[key] = recent
+
+    # Recover previous gaps separately. Today's newly removed pages already
+    # contribute their deduplicated totals through _codex_recover_pending_day.
+    for sid in {row["session_id"] for row in removed.values()} - groups.keys():
+        rows = gaps.get(_codex_gap_key(sid))
+        if rows:
+            days = _codex_missing_page_days(rows, (), files)
+            if pending_day in days:
+                removed[("gap", sid)] = {"session_id": sid, "days": {pending_day: days[pending_day]}}
+
+    # Match the scanner's sorted path order when several overlapping pages disappear together.
+    for path in sorted(displaced):
+        sid, events = displaced[path]
+        rows = gaps.setdefault(_codex_gap_key(sid), {})
+        for event in events:
+            rows.setdefault(event[12], event)
+    for sid, paths in groups.items():
+        key = _codex_gap_key(sid)
+        if key not in gaps:
+            continue
+        days = _codex_missing_page_days(gaps[key], paths, files)
+        if not gaps[key]:
+            del gaps[key]
+        for dk, day in days.items():
+            for pool, row in zip((main, reserve), _codex_split_day(day)):
+                if _codex_day_has_usage(row):
+                    _codex_add_source_day(pool, sid, dk, row)
+    if gaps != prior:
+        ledger["_codex_page_gaps"] = gaps
+        _ledger_mark_dirty()  # Persist the last copy even inside the normal write interval.
+
+
 def _codex_recover_pending_day(removed, day, active, main_sources, reserve_sources):
     """Keep already observed totals when a rollout vanishes during the ledger write delay."""
-    # Never resurrect an archived copy or add deleted pages to a live session.
+    # Partial sessions have already been reconciled by response ID.
     missing = {p: row for p, row in removed.items() if row["session_id"] not in active}
     if not missing:
         return
@@ -7458,6 +7593,9 @@ def scan_codex(bounds, cache, local_only=False):
 
     cur_file, cur_mtime = None, -1.0
     stale = set(fc.keys())
+    displaced = {}
+    pending_day = cache.get("_codex_pending_day")
+    removed = {}
     dedupe_paths = set()
     active_root = os.path.realpath(CODEX_DIR) if os.path.isdir(CODEX_DIR) else None
     next_checkpoint = _time.monotonic() + _CODEX_SCAN_CHECKPOINT_INTERVAL
@@ -7504,7 +7642,8 @@ def scan_codex(bounds, cache, local_only=False):
                     and entry.get("parser_version") == _CODEX_PARSER_VERSION
                     and entry.get("accounting_version") == _CODEX_ACCOUNTING_VERSION):
                 old_offset = int(entry.get("parsed_size", 0) or 0)
-                if (entry.get("file_id") == file_id and old_offset <= complete_offset
+                # A new header after a truncated file must establish the session again.
+                if (entry.get("file_id") == file_id and 0 < old_offset <= complete_offset
                         and entry.get("parsed_guard") == _codex_offset_guard(f, old_offset)
                         and event_cache_ready):
                     append_from = old_offset
@@ -7743,6 +7882,12 @@ def scan_codex(bounds, cache, local_only=False):
                 continue
 
             if append_from is None:
+                if entry:
+                    if entry.get("session_id") != session_id:
+                        _codex_pending_page(removed, pending_day, f, entry)
+                        _codex_displaced_events(displaced, f, entry)
+                    else:
+                        _codex_displaced_events(displaced, f, entry, response_ids)
                 metadata = _codex_event_metadata(events)
                 event_cache_size = _codex_write_event_cache(f, events, index_entry=metadata)
                 deduped_days = {}
@@ -7795,6 +7940,9 @@ def scan_codex(bounds, cache, local_only=False):
                 "accounting_version": _CODEX_ACCOUNTING_VERSION,
                 "routing_v": 2, "has_routes": has_routes,
                 "response_ids": sorted(response_ids), "pending_responses": pending_responses,
+                "all_responses_indexed": (len(response_ids) == metadata["event_count"]
+                                          and (append_from is None or entry.get("all_responses_indexed", False))
+                                          and all(event[12] for event in events)),
                 "last_legacy_snapshot": last_legacy_snapshot,
                 "perf_state": [perf_trigger, perf_first],
                 # 整份解析过的才带全了计时；只续读过新增部分的，旧事件还没有
@@ -7829,18 +7977,20 @@ def scan_codex(bounds, cache, local_only=False):
                 _save_scan_cache(cache)
                 next_checkpoint = _time.monotonic() + _CODEX_SCAN_CHECKPOINT_INTERVAL
 
-    pending_day = cache.get("_codex_pending_day")
-    removed = {}
-    for p in stale:
-        old = fc.pop(p, None)
-        if (isinstance(pending_day, str) and isinstance(old, dict) and old.get("canonical")
-                and old.get("session_id") and old.get("accounting_version") == _CODEX_ACCOUNTING_VERSION
-                and old.get("parser_version") == _CODEX_PARSER_VERSION):
-            # Only the last completed, deduplicated day. Do not revive quota or session state.
-            day = (old.get("days") or {}).get(pending_day)
-            if day and not (old.get("forked_from_id") and "codex-auto-review" in (day.get("models") or {})):
-                removed[p] = {"session_id": old["session_id"], "days": {pending_day: day}}
-        _codex_remove_event_cache(p)
+    if stale:
+        active = {row.get("session_id") for p, row in fc.items()
+                  if p not in stale and isinstance(row, dict)}
+        gaps = _load_ledger().get("_codex_page_gaps")
+        for p in stale:
+            old = fc.pop(p)
+            if isinstance(old, dict):
+                _codex_pending_page(removed, pending_day, p, old)
+                sid = old.get("session_id")
+                # Avoid opening every sidecar when entire single-file sessions disappear.
+                if (sid in active or len(old.get("dedupe_peers") or ()) > 1
+                        or (isinstance(gaps, dict) and _codex_gap_key(sid) in gaps)):
+                    _codex_displaced_events(displaced, p, old)
+            _codex_remove_event_cache(p)
         cache["_dirty"] = True
 
     linked_paths = _codex_link_segment_mirrors(fc)
@@ -7954,6 +8104,8 @@ def scan_codex(bounds, cache, local_only=False):
         return ks
 
     main_sources, reserve_sources, main_sessions, reserve_sessions = _codex_split_sources(canonical_fc)
+    _codex_restore_pages(displaced, session_groups, canonical_fc, removed, pending_day,
+                         main_sources, reserve_sources)
     _codex_migrate_mixed_ledger(main_sources, reserve_sources)
     if removed:
         _codex_recover_pending_day(removed, pending_day, session_groups, main_sources, reserve_sources)
@@ -24422,8 +24574,9 @@ def write_sync_snapshot():
     # 账本随快照进同步仓:异地备份,本地账本丢失时可自愈恢复
     ledger = _load_ledger()
     if ledger.get("tools"):
-        # Travel history is local to this device.
-        d["_ledger"] = {k: v for k, v in ledger.items() if k != "_usage_calendar"}
+        # Travel history and missing-page evidence are local to this device.
+        d["_ledger"] = {k: v for k, v in ledger.items()
+                        if k not in ("_usage_calendar", "_codex_page_gaps")}
     # 周期边界推不出来,只有观测到的那台机器知道 —— 不发布,别的机器就永远补不齐历史。
     anchors = _load_quota_anchors()
     if anchors:

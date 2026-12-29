@@ -170,6 +170,158 @@ class CodexLunaReserveTests(unittest.TestCase):
             _write_rollout(path, rows)
             refresh(latest)
 
+    def _refresh_pages(self, root, main, reserve=0, *, cold=False):
+        with mock.patch.object(USAGE, "_LEDGER_FILE", str(root / "ledger.json")), \
+                mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(root / "scan-cache.json")):
+            USAGE._LEDGER_CACHE.update(data=None, dirty=False, urgent=False)
+            if cold:
+                USAGE._remove_scan_cache_files()
+                USAGE._remove_codex_event_cache_dir()
+            result, cache = self._scan(root, USAGE._load_scan_cache())
+            USAGE._save_scan_cache(cache)
+            USAGE.ledger_flush()
+            for key, expected in (("ranges", main), ("reserve_ranges", reserve)):
+                usage = result[key]["all"]
+                self.assertEqual(usage["in"] + usage["out"], expected, key)
+            self.assertEqual(USAGE.build_wrapped("all", refresh=False, _cache=cache)["total_tokens"],
+                             main + reserve)
+
+    def test_partial_session_survives_page_loss_and_respects_restored_responses(self):
+        ts = _ts(datetime.now().astimezone().replace(microsecond=0))
+        header = [_session_meta_line(ts, "pages"), _turn_context_line(ts, "gpt-5.4")]
+        shared = _token_usage_record_line(ts, "shared", _usage(8, 3, 2))
+        first = _token_usage_record_line(ts, "first", _usage(45, 30, 5))
+        last = _token_usage_record_line(ts, "last", _usage(35, 20, 5))
+        for action in ("delete", "truncate"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                a = root / "sessions" / "rollout-a.jsonl"
+                b = root / "sessions" / "rollout-b.jsonl"
+                _write_rollout(a, header + [first, shared])
+                _write_rollout(b, header + [shared, last])
+                self._refresh_pages(root, 100)
+                if action == "delete":
+                    a.unlink()
+                else:
+                    a.write_bytes(b"")  # Even the session header is gone.
+                self._refresh_pages(root, 100)
+                extra = _token_usage_record_line(ts, "extra", _usage(5, 2, 2))
+                _write_rollout(b, header + [shared, last, extra])
+                self._refresh_pages(root, 107, cold=True)
+                archive = root / "archive" / a.name
+                _write_rollout(archive, header + [first, shared])
+                self._refresh_pages(root, 107)
+                archive.replace(a)
+                self._refresh_pages(root, 107)
+                # An authoritative correction must still be allowed to lower the total.
+                corrected = _token_usage_record_line(ts, "first", _usage(15, 10, 5))
+                _write_rollout(a, header + [corrected, shared])
+                self._refresh_pages(root, 77)
+
+    def test_unflushed_pages_disappear_in_sequence_without_losing_either_pool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self._refresh_pages(root, 0)
+            saved = (root / "ledger.json").read_bytes()
+            ts = _ts(datetime.now().astimezone().replace(microsecond=0))
+            a = root / "sessions" / "rollout-a.jsonl"
+            b = root / "sessions" / "rollout-b.jsonl"
+            for path, key, n in ((a, "a", 60), (b, "b", 40)):
+                _write_rollout(path, [
+                    _session_meta_line(ts, "pending"),
+                    _turn_context_line(ts, "gpt-5.4"),
+                    _token_usage_record_line(ts, key, _usage(n - 5, 5, 5)),
+                    _turn_context_line(ts, "gpt-reserve"),
+                    _token_usage_record_line(ts, key + "-reserve", _usage(n, 10, 10)),
+                ])
+            self._refresh_pages(root, 100, 120)
+            self.assertEqual((root / "ledger.json").read_bytes(), saved)
+            a.unlink()
+            self._refresh_pages(root, 100, 120)
+            b.unlink()
+            self._refresh_pages(root, 100, 120)
+            self._refresh_pages(root, 100, 120, cold=True)
+
+    def test_same_file_header_is_read_again_after_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ts = _ts(datetime.now().astimezone())
+            a = root / "sessions" / "rollout-a.jsonl"
+            header = [_session_meta_line(ts, "rewrite"), _turn_context_line(ts, "gpt-5.4")]
+            first = _token_usage_record_line(ts, "first", _usage(55, 10, 5))
+            second = _token_usage_record_line(ts, "second", _usage(35, 10, 5))
+            _write_rollout(a, header + [first, second])
+            self._refresh_pages(root, 100)
+            a.write_bytes(b"")
+            self._refresh_pages(root, 100)
+            _write_rollout(a, header + [second, _token_usage_record_line(ts, "new", _usage(5, 0, 2))])
+            self._refresh_pages(root, 107)
+
+    def test_lost_pages_use_the_original_winner_and_never_sync_response_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ts = _ts(datetime.now().astimezone())
+            a, b, c = (root / "sessions" / f"rollout-{key}.jsonl" for key in "abc")
+            header = [_session_meta_line(ts, "partial-session"), _turn_context_line(ts, "gpt-5.4")]
+
+            def event(key, total):
+                return _token_usage_record_line(ts, key, _usage(total - 2, 0, 2))
+
+            _write_rollout(a, header + [event("common-response", 60), event("a", 30)])
+            _write_rollout(b, header + [event("common-response", 222), event("b", 40)])
+            _write_rollout(c, header + [event("c", 7)])
+            self._refresh_pages(root, 137)
+            a.unlink()
+            b.unlink()
+            self._refresh_pages(root, 137)
+            ledger = USAGE._load_ledger()
+            gaps = json.dumps(ledger["_codex_page_gaps"])
+            for raw in ("partial-session", "common-response", "rollout-a.jsonl"):
+                self.assertNotIn(raw, gaps)
+            with mock.patch.object(USAGE, "compute", return_value={}), \
+                    mock.patch.object(USAGE, "_load_quota_anchors", return_value={}), \
+                    mock.patch.object(USAGE, "_write_configured_sync_snapshot", return_value=True) as writer:
+                self.assertEqual(USAGE.write_sync_snapshot(), 0)
+                self.assertNotIn("_codex_page_gaps", writer.call_args.args[0]["_ledger"])
+            c.unlink()
+            self._refresh_pages(root, 137)
+            _write_rollout(a, header + [event("common-response", 60), event("a", 30), event("new", 8)])
+            self._refresh_pages(root, 145, cold=True)
+
+    def test_missing_response_is_not_added_to_an_unindexed_legacy_mirror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ts = _ts(datetime.now().astimezone())
+            a, b = (root / "sessions" / f"rollout-{key}.jsonl" for key in "ab")
+            header = [_session_meta_line(ts, "mirror"), _turn_context_line(ts, "gpt-5.4")]
+            usage = _usage(55, 10, 5)
+            _write_rollout(a, header + [_token_usage_record_line(ts, "first", usage)])
+            # A filtered parent ID makes the number of indexed IDs equal the event count.
+            _write_rollout(b, header + [
+                _token_usage_record_line(ts, "parent", _usage(20, 8, 5), thread_id="other"),
+                _token_usage_record_line(ts, "second", _usage(35, 10, 5)),
+                _token_count_line(ts, usage, usage)])
+            self._refresh_pages(root, 100)
+            a.unlink()
+            self._refresh_pages(root, 100)
+            self._refresh_pages(root, 100, cold=True)
+
+    def test_expiring_missing_response_preserves_day_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ts = _ts(datetime.now().astimezone() - timedelta(days=1))
+            a, b = (root / "sessions" / f"rollout-{key}.jsonl" for key in "ab")
+            for path, key, n in ((a, "a", 60), (b, "b", 40)):
+                _write_rollout(path, [_session_meta_line(ts, "expiry"), _turn_context_line(ts, "gpt-5.4"),
+                                      _token_usage_record_line(ts, key, _usage(n - 5, 10, 5))])
+            self._refresh_pages(root, 100)
+            a.unlink()
+            self._refresh_pages(root, 100)
+            with mock.patch.object(USAGE, "_LEDGER_SOURCES_RETAIN_DAYS", 0):
+                self._refresh_pages(root, 100)
+                self._refresh_pages(root, 100, cold=True)
+                self.assertNotIn("_codex_page_gaps", json.loads((root / "ledger.json").read_bytes()))
+
     def test_pending_main_and_reserve_are_not_merged_or_counted_twice(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):

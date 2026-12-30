@@ -522,8 +522,20 @@ final class DataLoader {
 
     /// Keep only the local ledger totals needed by the reminder across a cold launch.
     /// Shared snapshots and unrelated collector metadata never supply this hint.
-    static func usageObject(from data: Data, local: Bool) throws -> [String: Any]? {
+    static func usageObject(from data: Data, local: Bool,
+                            liveBill: ((QoderIdeBilling) -> Void)? = nil) throws -> [String: Any]? {
         guard var raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        // A cold launch may follow an account switch or opt-out. Keep member
+        // bills out of the startup preview and decode them separately so that
+        // a malformed optional bill cannot hide the device's token counts.
+        if var qoder = raw["qoder"] as? [String: Any], let billing = qoder.removeValue(forKey: "billing") {
+            raw["qoder"] = qoder
+            if local, let liveBill, let object = billing as? [String: Any],
+               let bytes = try? JSONSerialization.data(withJSONObject: object),
+               let bill = try? JSONDecoder().decode(QoderIdeBilling.self, from: bytes) {
+                liveBill(bill)
+            }
+        }
         let estimate = raw.removeValue(forKey: "_annual_estimate") as? [String: Any]
         for key in raw.keys where key.hasPrefix("_") { raw.removeValue(forKey: key) }
         if local, let estimate {
@@ -602,7 +614,9 @@ final class DataLoader {
         }
         let data = result.stdoutData
         do {
-            guard var raw = try usageObject(from: data, local: args.contains("--no-sync-snapshot")) else { return nil }
+            var bill: QoderIdeBilling?
+            guard var raw = try usageObject(from: data, local: args.contains("--no-sync-snapshot"),
+                                            liveBill: { bill = $0 }) else { return nil }
             if var claude = raw["claude"] as? [String: Any] {
                 let scriptHasQuota = numberValue(claude["q5"]) != nil ||
                     numberValue(claude["q7"]) != nil ||
@@ -630,7 +644,8 @@ final class DataLoader {
                 raw["claude"] = claude
             }
             let cleaned = try JSONSerialization.data(withJSONObject: raw)
-            let usage = try Usage.decode(from: cleaned)
+            var usage = try Usage.decode(from: cleaned)
+            if let bill { usage.qoder.billing = bill }
             persistCachedUsage(cleaned)
             return usage
         } catch {

@@ -758,8 +758,8 @@ struct QoderIdeRanges: Codable {
 }
 
 /// A member's charges across devices are separate from the device token ranges.
-struct QoderIdeBilling: Codable {
-    struct Bill: Codable {
+struct QoderIdeBilling: Decodable {
+    struct Bill: Decodable {
         var credits: Double
         var partial: Bool
     }
@@ -769,6 +769,8 @@ struct QoderIdeBilling: Codable {
 }
 
 struct QoderIdeStat: Codable {
+    // Only the live collector can verify which member is configured.
+    private enum CodingKeys: String, CodingKey { case ranges, model }
     var ranges: QoderIdeRanges
     var model: String?
     var billing: QoderIdeBilling? = nil

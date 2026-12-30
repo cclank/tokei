@@ -5095,7 +5095,10 @@ def _codex_verified_get(url, auth, maximum):
                 raise ValueError("unexpected Codex quota redirect")
             raw = response.read(maximum + 1)
     except urllib.error.HTTPError as error:
-        error.close()
+        # On Apple's Python 3.9 an HTTPError without a response stream cannot
+        # be closed. Preserve the original 401/429 for the retry policy.
+        if error.fp is not None:
+            error.close()
         raise
     except urllib.error.URLError as error:
         # #189: only OpenSSL X509_V_ERR_CA_CERT_MISSING_KEY_USAGE on macOS.
@@ -5122,7 +5125,8 @@ def _codex_verified_get(url, auth, maximum):
         if result.returncode or not sep or not re.fullmatch(rb"[1-5]\d\d", status):
             raise ValueError("Codex system TLS request failed")
         if status != b"200":
-            error = urllib.error.HTTPError(url, int(status), "Codex quota request failed", {}, None)
+            import io
+            error = urllib.error.HTTPError(url, int(status), "Codex quota request failed", {}, io.BytesIO())
             error.close()
             raise error
     if len(raw) > maximum:

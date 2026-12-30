@@ -76,6 +76,47 @@ class ClaudeWorkflowAccountingTests(unittest.TestCase):
                 self.assertEqual(ranges["all"]["in"], 137)
                 self.assertEqual(quota, [10, 20, 100])
 
+    def test_late_and_removed_workflow_keeps_one_charge_on_the_original_day(self):
+        self.write("s.jsonl", assistant("main", self.now, inp=10), cost_state("s", {OPUS: {"in": 130}}))
+        self.assertEqual(self.scan()[0]["all"]["in"], 130)
+        for cycle in range(2):
+            path = self.write("s/subagents/workflows/w/agent-a.jsonl",
+                              assistant("child", self.now - timedelta(days=1), inp=100))
+            for action in ("present", "removed", "cold"):
+                with self.subTest(cycle=cycle, action=action):
+                    if action == "removed":
+                        path.unlink()
+                    if action == "cold":
+                        USAGE._remove_scan_cache_files()
+                    ranges, quota = self.scan()
+                    self.assertEqual((ranges["yesterday"]["in"], ranges["today"]["in"],
+                                      ranges["all"]["in"]), (100, 30, 130))
+                    self.assertEqual(sum(quota), 130)
+                    self.assertAlmostEqual(ranges["all"]["cost"],
+                                           USAGE._claude_event_cost({"model": OPUS, "in": 130}))
+        self.write("s.jsonl", assistant("later", self.now + timedelta(seconds=1), inp=15),
+                   cost_state("s", {OPUS: {"in": 160}}), append=True)
+        ranges, quota = self.scan()
+        self.assertEqual((ranges["today"]["in"], ranges["all"]["in"], sum(quota)), (60, 160, 160))
+        ledger = Path(USAGE._LEDGER_FILE).read_text(encoding="utf-8")
+        self.assertNotIn("agent-a.jsonl", ledger)
+        self.assertNotIn("workflows/w", ledger)
+        days = json.loads(ledger)["tools"]["claude"]
+        self.assertNotIn("_claude_settled", json.dumps(USAGE._claude_sync_days(days)))
+        self.assertIn("_claude_settled", json.dumps(days))
+
+    def test_exactly_covered_child_does_not_reappear_in_parent_after_cleanup(self):
+        self.write("s.jsonl", assistant("main", self.now, inp=10), cost_state(
+            "s", {OPUS: {"in": 10}, HAIKU: {"in": 80, "cw": 25, "cw1": 25, "ws": 1}}))
+        child = self.write("s/subagents/agent-a.jsonl", assistant(
+            "sub", self.now, model=HAIKU, inp=80, cw=25, cw5=0, cw1=25, searches=1))
+        before = self.scan()[0]["all"]
+        child.unlink()
+        after = self.scan()[0]["all"]
+        self.assertEqual((after["in"], after["cw"]), (90, 25))
+        self.assertEqual(after["models"][HAIKU]["ws"], 1)
+        self.assertAlmostEqual(after["cost"], before["cost"])
+
     def test_missing_model_keeps_baseline_and_intervening_messages(self):
         self.write("s.jsonl", assistant("main", self.now, inp=100),
                    cost_state("s", {OPUS: {"in": 100}, HAIKU: {"in": 50}}),

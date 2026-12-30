@@ -4885,12 +4885,17 @@ def _codex_auth_context(auth):
     nested = auth.get("tokens")
     tokens = nested if isinstance(nested, dict) else {}
 
+    # Keep one credential layer together. Account managers can leave a stale
+    # top-level account_id beside fresh nested tokens (or vice versa); mixing
+    # them sends one account's token with another account's header.
+    source = tokens if any(isinstance(tokens.get(name), str) and tokens.get(name)
+                           for name in ("access_token", "accessToken")) else auth
+
     def value(*names):
-        for source in (tokens, auth):
-            for name in names:
-                item = source.get(name)
-                if isinstance(item, str) and item:
-                    return item
+        for name in names:
+            item = source.get(name)
+            if isinstance(item, str) and item:
+                return item
         return None
 
     access_token = value("access_token", "accessToken")
@@ -4903,9 +4908,9 @@ def _codex_auth_context(auth):
     id_auth_claim = id_claims.get("https://api.openai.com/auth")
     auth_claim = auth_claim if isinstance(auth_claim, dict) else {}
     id_auth_claim = id_auth_claim if isinstance(id_auth_claim, dict) else {}
-    account_id = value("account_id", "accountId")
-    account_id = account_id or auth_claim.get("chatgpt_account_id")
-    account_id = account_id or id_auth_claim.get("chatgpt_account_id")
+    # The token itself is authoritative for which account it belongs to.
+    account_id = auth_claim.get("chatgpt_account_id") or id_auth_claim.get("chatgpt_account_id")
+    account_id = account_id or value("account_id", "accountId")
     identity = account_id or claims.get("sub") or id_claims.get("sub") or access_token
     return {
         "access_token": access_token,
@@ -10486,6 +10491,9 @@ def scan_qwenwork_quota():
 _PROVIDER_QUOTA_TTL = 300
 _PROVIDER_QUOTA_FALLBACK_TTL = 3600
 _PROVIDER_QUOTA_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+# A slow provider must not hold the whole 30s refresh (and its scan lock)
+# hostage: quota probes get one shared deadline, then cached/empty results win.
+_PROVIDER_QUOTA_SCAN_DEADLINE = 12
 _PROVIDER_QUOTA_CACHE_LOCK = threading.Lock()
 _PROVIDER_QUOTA_ENV = {
     "cursor": "TOKEI_CURSOR_QUOTA",
@@ -10875,16 +10883,38 @@ def _provider_json_request(url, *, headers=None, method="GET", body=None, timeou
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     opener = _no_redirect_opener(*handlers)
+
+    def read_bounded(response, deadline):
+        # socket timeouts restart on every drip-fed chunk, so enforce one
+        # total deadline for the body as well as the connect.
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            if _time.monotonic() >= deadline:
+                raise TimeoutError("provider response timed out")
+            streaming = type(response).__module__ == "http.client"
+            read_chunk = response.read1 if streaming else response.read
+            wanted = min(65536, max_bytes + 1 - total)
+            chunk = read_chunk(wanted)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if not streaming and len(chunk) < wanted:
+                break
+        return b"".join(chunks)
+
+    deadline = _time.monotonic() + timeout
     try:
         with opener.open(request, timeout=timeout) as response:
             status = response.status if include_http_status else None
-            data = response.read(max_bytes + 1)
+            data = read_bounded(response, deadline)
     except urllib.error.HTTPError as error:
         with error:
             if not include_http_status:
                 raise RuntimeError(f"HTTP {error.code}") from error
             status = error.code
-            data = error.read(max_bytes + 1)
+            data = read_bounded(error, deadline)
     if len(data) > max_bytes:
         raise ValueError("provider response too large")
     try:
@@ -14178,7 +14208,8 @@ def fetch_antigravity_quota(on_update=None, force=False):
     completed = [None] * len(processes)
     errors = []
     if processes:
-        with ThreadPoolExecutor(max_workers=min(4, len(processes))) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(4, len(processes)))
+        try:
             futures = {
                 pool.submit(
                     _antigravity_instance_quota,
@@ -14190,28 +14221,37 @@ def fetch_antigravity_quota(on_update=None, force=False):
                 ): i
                 for i, proc in enumerate(processes)
             }
-            for future in as_completed(futures):
-                position = futures[future]
-                process = processes[position]
-                try:
-                    item, error = future.result()
-                except Exception as exc:
-                    errors.append(exc)
-                    continue
-                quota = item["quota"]
-                key = quota["account_id"]
-                if item.get("retry"):
-                    retries[item["marker"]] = item["retry"]
-                if error is not None:
-                    errors.append(error)
-                    if _antigravity_error_priority(error) >= 3:
-                        _antigravity_drop_credentials(process.get("pid"))
-                if quota["available"] and not quota.get("stale"):
-                    saved[item["marker"], key] = item
-                completed[position] = quota
-                if on_update and len(processes) > 1 and quota["available"] and not quota.get("stale"):
-                    rows = _antigravity_account_list(filter(None, completed), (saved[k] for k in sorted(saved)))
-                    on_update(dict(rows[0], accounts=rows))
+            try:
+                done = as_completed(futures, timeout=_PROVIDER_QUOTA_SCAN_DEADLINE)
+                for future in done:
+                    position = futures[future]
+                    process = processes[position]
+                    try:
+                        item, error = future.result()
+                    except Exception as exc:
+                        errors.append(exc)
+                        continue
+                    quota = item["quota"]
+                    key = quota["account_id"]
+                    if item.get("retry"):
+                        retries[item["marker"]] = item["retry"]
+                    if error is not None:
+                        errors.append(error)
+                        if _antigravity_error_priority(error) >= 3:
+                            _antigravity_drop_credentials(process.get("pid"))
+                    if quota["available"] and not quota.get("stale"):
+                        saved[item["marker"], key] = item
+                    completed[position] = quota
+                    if on_update and len(processes) > 1 and quota["available"] and not quota.get("stale"):
+                        rows = _antigravity_account_list(filter(None, completed), (saved[k] for k in sorted(saved)))
+                        on_update(dict(rows[0], accounts=rows))
+
+            except TimeoutError:
+                # One wedged instance must not stall the whole refresh; the
+                # saved accounts below still give a usable (stale) answer.
+                errors.append(TimeoutError("antigravity quota probe timed out"))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     entries = [saved[key] for key in sorted(saved)]
     accounts = _antigravity_account_list(filter(None, completed), entries)
@@ -14985,18 +15025,31 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False, kiro_quota=Fal
     scans = {name: scan for name, scan in all_scans.items()
              if (name != "opencode_go" or opencode_go_quota) and _provider_quota_enabled(name)}
     scans["grok"] = scan_grok_quota
-    with ThreadPoolExecutor(max_workers=len(scans), thread_name_prefix="tokei-quota") as pool:
+    pool = ThreadPoolExecutor(max_workers=len(scans), thread_name_prefix="tokei-quota")
+    try:
         futures = {pool.submit(scan): name for name, scan in scans.items()}
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                value = future.result()
-                result[name] = value if isinstance(value, dict) else {}
-            except Exception as error:
-                if errors is not None:
-                    errors[f"{name}_quota"] = f"{type(error).__name__}: {error}"
-                if name == "antigravity":
-                    result[name] = {"available": False, "status": "unavailable"}
+        try:
+            for future in as_completed(futures, timeout=_PROVIDER_QUOTA_SCAN_DEADLINE):
+                name = futures[future]
+                try:
+                    value = future.result()
+                    result[name] = value if isinstance(value, dict) else {}
+                except Exception as error:
+                    if errors is not None:
+                        errors[f"{name}_quota"] = f"{type(error).__name__}: {error}"
+                    if name == "antigravity":
+                        result[name] = {"available": False, "status": "unavailable"}
+        except TimeoutError:
+            # Return what finished. A hanging probe previously kept the whole
+            # collector (and its scan lock) from ever publishing fresh usage.
+            for future, name in futures.items():
+                if not future.done():
+                    if errors is not None:
+                        errors[f"{name}_quota"] = "TimeoutError: quota probe timed out"
+                    if name == "antigravity":
+                        result[name] = {"available": False, "status": "unavailable"}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return result
 
 
@@ -26977,9 +27030,13 @@ def _record_antigravity_weekly_readings(anchors, payload, now):
         dirty |= _record_quota_anchor(anchors, key, reset, used, observed, window="week")
         if not valid_sample or (quota.get("account") is not None and not scoped):
             continue
-        row = next(r for r in anchors[key] if r.get("window") == "week"
-                   and abs(r["reset"] - reset) <= _QUOTA_ANCHOR_JITTER)
-        if observed < row["last_seen"]:
+        row = next((r for r in anchors.get(key, []) if isinstance(r, dict)
+                    and r.get("window") == "week"
+                    and type(r.get("reset")) in (int, float)
+                    and abs(r["reset"] - reset) <= _QUOTA_ANCHOR_JITTER), None)
+        if row is None:
+            continue
+        if observed < row.get("last_seen", 0):
             continue
         state = row.get("_refill")
         if state and state.get("scope") != scope:
@@ -27928,6 +27985,9 @@ def _record_quota_anchor(anchors, tool, reset, used, now, confirmed_reset=False,
     window = window if window in ("week", "month") else "week"
     used = float(used or 0)
     rows = anchors.setdefault(tool, [])
+    # A malformed saved row must not crash every refresh from here on.
+    rows[:] = [row for row in rows if isinstance(row, dict)
+               and type(row.get("reset")) in (int, float)]
     previous = [
         row for row in rows
         if int(row.get("reset", 0)) < reset - _QUOTA_ANCHOR_JITTER

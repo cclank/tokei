@@ -351,6 +351,17 @@ class CodexResetCardsTests(unittest.TestCase):
         self.assertEqual(context["account_id"], "jwt-account")
         self.assertTrue(context["account_key"])
 
+    def test_jwt_account_wins_over_stale_file_account(self):
+        payload = {"sub": "user-subject", "https://api.openai.com/auth": {
+            "chatgpt_account_id": "jwt-account"}}
+        encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+        token = f"header.{encoded}.signature"
+        context = USAGE._codex_auth_context({
+            "account_id": "stale-top-level",
+            "tokens": {"access_token": token, "account_id": "stale-nested"},
+        })
+        self.assertEqual(context["account_id"], "jwt-account")
+
     def test_rejects_cross_origin_redirect(self):
         now = 1_785_000_000
         opener = mock.Mock(return_value=_Response(

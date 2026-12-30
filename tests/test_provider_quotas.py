@@ -648,6 +648,33 @@ class ProviderQuotaTests(unittest.TestCase):
         self.assertEqual(results["grok_bot"], {"available": True})
         self.assertEqual(set(errors), {"cursor_quota"})
 
+    def test_hanging_quota_probe_does_not_block_other_providers(self):
+        import threading
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with mock.patch.object(USAGE, "_PROVIDER_QUOTA_SCAN_DEADLINE", 0.2), \
+                mock.patch.object(USAGE, "_provider_quota_enabled",
+                                  side_effect=lambda p: p in ("antigravity", "grok_bot")), \
+                mock.patch.object(USAGE, "scan_grok_quota", return_value={}), \
+                mock.patch.object(USAGE, "fetch_antigravity_quota",
+                                  side_effect=lambda: release.wait(5)), \
+                mock.patch.object(USAGE, "fetch_grok_bot_quota",
+                                  return_value={"available": True}):
+            errors = {}
+            results = USAGE.scan_provider_quotas(errors)
+        self.assertEqual(results["grok_bot"], {"available": True})
+        self.assertEqual(results["antigravity"], {"available": False, "status": "unavailable"})
+        self.assertIn("antigravity_quota", errors)
+
+    def test_malformed_antigravity_anchor_does_not_crash_recording(self):
+        now = 1_800_000_000
+        payload = {"antigravity": {"available": True, "updated": now, "windows": [
+            {"id": "antigravity-gemini-weekly", "used_pct": 20, "reset": now + 86400}]}}
+        anchors = {"antigravity-gemini-weekly": [
+            {"window": "week", "reset": "bad"}, "junk", {"window": "week"}]}
+        # Must not raise; the reading is recorded/skipped without killing the scan.
+        USAGE._record_antigravity_weekly_readings(anchors, payload, now)
+
     def test_cursor_total_spend_uses_percent_when_plan_used_is_allotment(self):
         quota = USAGE._normalize_cursor_quota({
             "membershipType": "pro_plus",

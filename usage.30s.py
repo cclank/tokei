@@ -16480,7 +16480,13 @@ def _qoder_profile_stamp(info):
         return None
     # No secret in the foreground collector. Changing/removing the profile
     # immediately invalidates the previous member's cached display.
-    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size]
+    # Windows Python 3.12 can return creation time for lstat().st_ctime_ns
+    # and change time for fstat().st_ctime_ns after an in-place profile edit.
+    # Use the explicit creation field on both paths. Keep the write time,
+    # file identity, size and the POSIX permission-change check intact.
+    created_or_changed = (getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+                          if _IS_WINDOWS else info.st_ctime_ns)
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, created_or_changed, info.st_size]
 
 
 def _qoder_billing_profile():
@@ -16492,6 +16498,9 @@ def _qoder_billing_profile():
         if _qoder_profile_stamp(os.fstat(f.fileno())) != stamp:
             return None
         data = json.loads(f.read(16385))
+        if (_qoder_profile_stamp(os.fstat(f.fileno())) != stamp
+                or _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE)) != stamp):
+            return None
     if not isinstance(data, dict) or data.get("enabled") is not True:
         return None
     region, org, member, key = (data.get(k) for k in ("region", "organization_id", "member_id", "api_key"))

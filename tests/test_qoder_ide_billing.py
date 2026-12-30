@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -85,6 +86,24 @@ class QoderIdeBillingTests(unittest.TestCase):
             self.profile.unlink()
             self.assertIsNone(u._qoder_ide_billing())
             popen.assert_not_called()
+            web.assert_not_called()
+
+    def test_edited_windows_profile_uses_same_timestamp_for_path_and_handle(self):
+        attrs = dict(st_dev=1, st_ino=2, st_mtime_ns=30, st_birthtime_ns=10,
+                     st_ctime_ns=10, st_mode=0o100600, st_size=134, st_nlink=1)
+        with mock.patch.object(u, "_IS_WINDOWS", True):
+            stamp = u._qoder_profile_stamp(SimpleNamespace(**attrs))
+            self.assertIsNotNone(stamp)
+            attrs["st_ctime_ns"] = 31
+            self.assertEqual(u._qoder_profile_stamp(SimpleNamespace(**attrs)), stamp)
+            for key in ("st_dev", "st_ino", "st_mtime_ns", "st_birthtime_ns", "st_size"):
+                changed = SimpleNamespace(**{**attrs, key: attrs[key] + 1})
+                self.assertNotEqual(u._qoder_profile_stamp(changed), stamp, key)
+
+    def test_changed_profile_during_read_never_sends_a_request(self):
+        with mock.patch.object(u, "_qoder_profile_stamp", side_effect=[[1], [1], [1], [2]]), \
+                mock.patch.object(u, "_provider_json_request") as web:
+            self.assertFalse(u._qoder_ide_refresh())
             web.assert_not_called()
 
     def test_explicit_region_is_required_and_never_falls_back_or_shares_data(self):

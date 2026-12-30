@@ -125,6 +125,18 @@ class GrokBotRealKeychainTests(unittest.TestCase):
                     real_popen = subprocess.Popen
 
                     def spawn(*args, **kwargs):
+                        # The production allowlist must strip test overrides.
+                        # Redirect only this instrumented helper to its isolated
+                        # keychain after verifying the production environment.
+                        child = kwargs["env"]
+                        fixture = ("TOKEI_TEST_KEYCHAIN", "TOKEI_TEST_SERVICE", "TOKEI_TEST_READ_STATUS")
+                        self.assertTrue(set(fixture).isdisjoint(child))
+                        self.assertEqual(child["TOKEI_GROK_BOT_SECRETS"], str(secrets))
+                        snapshot = Path(child["TOKEI_GROK_BOT_AUTH_MARKER"])
+                        self.assertNotEqual(snapshot, marker)
+                        self.assertTrue(snapshot.is_file() and snapshot.resolve().is_relative_to(root.resolve()))
+                        self.assertEqual(Path(args[0][3]).resolve(), (helper or helpers["v1.0.47"]).resolve())
+                        kwargs["env"] = {**child, **{key: os.environ[key] for key in fixture}}
                         process = real_popen(*args, **kwargs)
                         processes.append(process)
                         return process

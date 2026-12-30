@@ -1996,6 +1996,9 @@ def _load_ledger_from_disk():
             if (isinstance(backup, dict) and backup.get("v") == _LEDGER_VERSION
                     and backup.get("tools")):
                 backup.pop("_usage_calendar", None)
+                backup.pop("_codex_page_gaps", None)
+                if backup["tools"].get("claude"):
+                    backup["tools"]["claude"] = _claude_sync_days(backup["tools"]["claude"])
                 _save_ledger(backup)
                 return backup
     except Exception:
@@ -6315,6 +6318,27 @@ def _codex_gap_key(sid):
     return hashlib.sha256(str(sid).encode()).hexdigest()
 
 
+_CODEX_GAP_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _codex_valid_gap(event, rid, cutoff, latest):
+    """Reject corrupt optional evidence before it can partially mutate a day."""
+    if not (isinstance(event, list) and 13 <= len(event) <= 16
+            and isinstance(rid, str) and _CODEX_GAP_DIGEST.fullmatch(rid) and event[12] == rid
+            and isinstance(event[0], str) and isinstance(event[1], str) and cutoff <= event[1] <= latest
+            and isinstance(event[11], str) and len(event[11]) <= 512
+            and all(v is None or (type(v) is int and 0 <= v < 2**63) for v in event[2:6])
+            and all(type(v) is int and 0 <= v < 2**63 for v in event[6:10])
+            and all(v is None or (type(v) in (int, float) and 0 <= v < 2**63)
+                    for v in event[13:15])
+            and (len(event) < 16 or event[15] is None or isinstance(event[15], str))):
+        return False
+    try:
+        return date.fromisoformat(event[1]).isoformat() == event[1]
+    except ValueError:
+        return False
+
+
 def _codex_pending_page(removed, day, path, entry):
     # Only the last completed, deduplicated day. Do not revive quota or session state.
     if (not isinstance(day, str) or not entry.get("canonical") or not entry.get("session_id")
@@ -6340,18 +6364,20 @@ def _codex_displaced_events(displaced, path, entry, remaining=()):
     days = {dk for dk in (entry.get("days") or {}) if dk >= cutoff}
     if not days:
         return
+    latest = (date.today() + timedelta(days=1)).isoformat()
     skip = entry.get("drop_count", 0)
     try:
         # The deduper has already removed inherited prefixes and review replays.
         events = _iter_codex_cached_events(path, skip, entry["event_count"] - skip)
-        rows = [e[:16] for e in events if len(e) > 12 and e[12] in lost and e[1] in days]
+        rows = [e[:16] for e in events if len(e) > 12 and e[12] in lost and e[1] in days
+                and _codex_valid_gap(e[:16], e[12], cutoff, latest)]
     except (OSError, KeyError, TypeError, ValueError):
         return  # A broken sidecar must not prevent a clean reparse.
     if rows:
         displaced[path] = (entry["session_id"], rows)
 
 
-def _codex_missing_page_days(rows, paths, files):
+def _codex_missing_page_days(rows, paths, files, restored=None):
     """Prefer live responses, including mirrors with no ID in the file index."""
     present = set()
     mirrors = set()
@@ -6376,13 +6402,37 @@ def _codex_missing_page_days(rows, paths, files):
     days = {}
     for rid, event in list(rows.items()):
         try:
-            if rid in present or _codex_event_key(event) in mirrors:
+            if rid in present:
+                if restored is not None:
+                    _codex_add_event(restored, event)
+                del rows[rid]
+            elif _codex_event_key(event) in mirrors:
                 del rows[rid]
             else:
                 _codex_add_event(days, event)
         except (IndexError, KeyError, OverflowError, TypeError, ValueError):
             del rows[rid]  # One malformed optional record must not hide a live session.
     return days
+
+
+def _codex_clear_restored_pool(ledger, sid, key, restored, main, reserve):
+    """A returning response can move from Reserve to main, or to a different day.
+
+    Only retire an empty source whose *entire* previous contribution is explained
+    by the very same response IDs. A legacy mirror alone cannot prove the move.
+    """
+    for dk, day in restored.items():
+        for tool, pool, row in zip(("codex", "codex_reserve"), (main, reserve), _codex_split_day(day)):
+            if dk in pool.get(sid, {}) or not _codex_day_has_usage(row):
+                continue
+            stored = ledger["tools"].get(tool, {}).get(dk, {})
+            source = (stored.get("_sources") or {}).get(key)
+            if not source or _ledger_record_version(source) != _CODEX_ACCOUNTING_VERSION:
+                continue
+            if (source.get("models", {}).keys() == row["models"].keys() and
+                    all(source.get(k, 0) == row.get(k, 0) for k in ("in", "cached", "out", "reason"))):
+                pool.setdefault(sid, {})[dk] = {"_accounting_version": _CODEX_ACCOUNTING_VERSION,
+                                                "_ledger_version": _CODEX_ACCOUNTING_VERSION}
 
 
 def _codex_restore_pages(displaced, groups, files, removed, pending_day, main, reserve):
@@ -6392,14 +6442,14 @@ def _codex_restore_pages(displaced, groups, files, removed, pending_day, main, r
     if not prior and not displaced:
         return
     cutoff = (date.today() - timedelta(days=_LEDGER_SOURCES_RETAIN_DAYS)).isoformat()
+    latest = (date.today() + timedelta(days=1)).isoformat()
     gaps = {}
     if isinstance(prior, dict):
         for key, rows in prior.items():
-            if not isinstance(rows, dict):
+            if not isinstance(rows, dict) or not _CODEX_GAP_DIGEST.fullmatch(key):
                 continue
             recent = {r: e for r, e in rows.items()
-                      if isinstance(e, list) and len(e) >= 13 and e[12] == r
-                      and isinstance(e[1], str) and e[1] >= cutoff}
+                      if _codex_valid_gap(e, r, cutoff, latest)}
             if recent:
                 gaps[key] = recent
 
@@ -6422,13 +6472,16 @@ def _codex_restore_pages(displaced, groups, files, removed, pending_day, main, r
         key = _codex_gap_key(sid)
         if key not in gaps:
             continue
-        days = _codex_missing_page_days(gaps[key], paths, files)
+        restored = {}
+        days = _codex_missing_page_days(gaps[key], paths, files, restored)
         if not gaps[key]:
             del gaps[key]
         for dk, day in days.items():
             for pool, row in zip((main, reserve), _codex_split_day(day)):
                 if _codex_day_has_usage(row):
                     _codex_add_source_day(pool, sid, dk, row)
+        if restored:
+            _codex_clear_restored_pool(ledger, sid, key, restored, main, reserve)
     if gaps != prior:
         ledger["_codex_page_gaps"] = gaps
         _ledger_mark_dirty()  # Persist the last copy even inside the normal write interval.
@@ -24929,9 +24982,9 @@ def write_sync_snapshot():
         # Travel history and missing-page evidence are local to this device.
         d["_ledger"] = {k: v for k, v in ledger.items()
                         if k not in ("_usage_calendar", "_codex_page_gaps")}
+        if ledger["tools"].get("claude"):
+            d["_ledger"]["tools"] = dict(ledger["tools"], claude=_claude_sync_days(ledger["tools"]["claude"]))
     # 周期边界推不出来,只有观测到的那台机器知道 —— 不发布,别的机器就永远补不齐历史。
-    if ledger.get("tools", {}).get("claude"):
-        d["_ledger"]["tools"] = dict(ledger["tools"], claude=_claude_sync_days(ledger["tools"]["claude"]))
     anchors = _load_quota_anchors()
     if anchors:
         # Refill evidence is local to the account and its local session ledger.

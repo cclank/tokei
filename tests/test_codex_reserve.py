@@ -322,6 +322,55 @@ class CodexLunaReserveTests(unittest.TestCase):
                 self._refresh_pages(root, 100, cold=True)
                 self.assertNotIn("_codex_page_gaps", json.loads((root / "ledger.json").read_bytes()))
 
+    def test_returning_response_can_change_pool_without_rebilling_the_old_one(self):
+        ts = _ts(datetime.now().astimezone().replace(microsecond=0))
+        for reserve_first in (True, False):
+            with self.subTest(reserve_first=reserve_first), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                a, b, other = (root / "sessions" / f"rollout-{key}.jsonl" for key in "abc")
+                def write(path, sid, rid, reserve, total):
+                    _write_rollout(path, [_session_meta_line(ts, sid),
+                                          _turn_context_line(ts, "gpt-reserve" if reserve else "gpt-5.4"),
+                                          _token_usage_record_line(ts, rid, _usage(total - 2, 1, 2))])
+                def verify(main, reserve, cold=False):
+                    if not reserve_first:
+                        main, reserve = reserve, main
+                    self._refresh_pages(root, main, reserve, cold=cold)
+                write(a, "pages", "returning", reserve_first, 60)
+                write(b, "pages", "live", not reserve_first, 40)
+                write(other, "unrelated", "returning", reserve_first, 9)
+                verify(40, 69)
+                a.unlink()
+                verify(40, 69)
+                write(a, "pages", "returning", not reserve_first, 30)
+                verify(70, 9, cold=True)
+                verify(70, 9)
+
+    def test_gap_proof_is_rejected_on_sync_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            backup = {"v": USAGE._LEDGER_VERSION, "tools": {"codex": {}},
+                      "_codex_page_gaps": {"foreign": {"not": "from this machine"}}}
+            (root / "local.json").write_text(json.dumps({"_ledger": backup}))
+            cfg = {"device_id": "local", "sync_dir": str(root)}
+            with mock.patch.object(USAGE, "_LEDGER_FILE", str(root / "restored.json")), \
+                    mock.patch.object(USAGE, "_load_tokei_config", return_value=cfg):
+                recovered = USAGE._load_ledger_from_disk()
+                self.assertEqual(recovered["tools"], backup["tools"])
+                self.assertNotIn("_codex_page_gaps", recovered)
+
+    def test_bad_gap_rows_never_mutate_a_live_day(self):
+        day = datetime.now().astimezone()
+        dk = day.date().isoformat()
+        rid = hashlib.sha256(b"response").hexdigest()
+        row = [_ts(day), dk, None, None, None, None, 80, 20, 8, 0, 0.015, "gpt-5.4", rid, None, None, None]
+        self.assertTrue(USAGE._codex_valid_gap(row, rid, dk, dk))
+        for index, value in ((1, "2999-01-01"), (6, -1), (7, []), (8, True), (9, 2**100),
+                             (11, {}), (12, "raw-id"), (13, float("nan")), (15, ["bad"])):
+            changed = list(row)
+            changed[index] = value
+            self.assertFalse(USAGE._codex_valid_gap(changed, changed[12], dk, dk))
+
     def test_pending_main_and_reserve_are_not_merged_or_counted_twice(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):

@@ -218,6 +218,127 @@ class CodexLunaReserveTests(unittest.TestCase):
                 _write_rollout(a, header + [corrected, shared])
                 self._refresh_pages(root, 77)
 
+    def test_legacy_page_disappearing_beside_a_continuation_does_not_shrink_history(self):
+        # A session observed in two pages. Only the continuation has response IDs.
+        # Exercise the original 44-day-old case as well as today's pending ledger.
+        for age, action in ((44, "delete"), (0, "truncate"), (0, "delete"), (0, "header")):
+            with self.subTest(age=age, action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                a, b = (root / "sessions" / f"rollout-{key}.jsonl" for key in "ab")
+                ts = _ts(datetime.now().astimezone() - timedelta(days=age))
+                header = json.loads(_session_meta_line(ts, "paged-legacy"))
+                second = json.loads(_session_meta_line(ts, "paged-legacy"))
+                second["payload"]["history_base"] = {"thread_id": "paged-legacy", "end_ordinal_exclusive": 20}
+                model = _turn_context_line(ts, "gpt-5.4")
+                first = _usage(55, 10, 5)
+                original = [json.dumps(header), model, _token_count_line(ts, first, first)]
+                more = [json.dumps(second), model, _token_usage_record_line(ts, "later", _usage(37, 5, 3),
+                                                                          total=_usage(92, 15, 8))]
+                _write_rollout(a, original)
+                _write_rollout(b, more)
+                self._refresh_pages(root, 100)
+                if action == "delete":
+                    a.unlink()
+                elif action == "header":
+                    _write_rollout(a, original[:2])
+                else:
+                    a.write_bytes(b"")
+                self._refresh_pages(root, 100)
+                _write_rollout(b, more + [_token_usage_record_line(ts, "extra", _usage(5, 2, 2))])
+                self._refresh_pages(root, 107, cold=True)
+                self._refresh_pages(root, 107)
+                if age:
+                    # Crossing the retention boundary must keep the day total.
+                    with mock.patch.object(USAGE, "_LEDGER_SOURCES_RETAIN_DAYS", age - 1):
+                        self._refresh_pages(root, 107)
+                        self._refresh_pages(root, 107, cold=True)
+                        self.assertFalse(USAGE._load_ledger().get("_codex_page_gaps"))
+                _write_rollout(root / "archive" / a.name, original)
+                self._refresh_pages(root, 107, cold=True)
+                self.assertFalse(USAGE._load_ledger().get("_codex_page_gaps"))
+
+    def test_legacy_gaps_retire_on_corrected_page_or_verified_mirror(self):
+        for correction in (True, False):
+            with self.subTest(correction=correction), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                a, b = (root / "sessions" / f"rollout-{key}.jsonl" for key in "ab")
+                ts = _ts(datetime.now().astimezone())
+                first = _session_meta_line(ts, "proof")
+                second = json.loads(first)
+                second["payload"]["history_base"] = {"thread_id": "proof", "end_ordinal_exclusive": 12}
+                main = _turn_context_line(ts, "gpt-5.4")
+                a_usage = _usage(58, 12, 2)
+                _write_rollout(a, [first, main, _token_count_line(ts, a_usage, a_usage)])
+                tail = [json.dumps(second), main, _token_usage_record_line(ts, "live", _usage(36, 9, 4))]
+                _write_rollout(b, tail)
+                self._refresh_pages(root, 100)
+                a.unlink()
+                self._refresh_pages(root, 100)
+                gaps = USAGE._load_ledger()["_codex_page_gaps"]
+                self.assertNotIn("proof", json.dumps(gaps))
+                with mock.patch.object(USAGE, "_iter_codex_cached_events", wraps=USAGE._iter_codex_cached_events) as read:
+                    self._refresh_pages(root, 100)
+                    read.assert_not_called()
+                if correction:
+                    changed = _usage(18, 7, 2)
+                    _write_rollout(a, [first, main, _token_count_line(ts, changed, changed)])
+                else:
+                    _write_rollout(b, tail + [_token_usage_record_line(ts, "reissued", a_usage)])
+                self._refresh_pages(root, 60 if correction else 100)
+                self.assertFalse(USAGE._load_ledger().get("_codex_page_gaps"))
+
+    def test_legacy_gaps_require_same_thread_page_and_complete_counters(self):
+        base = {"thread_id": "a", "end_ordinal_exclusive": 2}
+        self.assertEqual(USAGE._codex_page_ordinal({"session_id": "a", "history_base": base}), 2)
+        for entry in ({"session_id": "a"}, {"session_id": "b", "history_base": base},
+                      {"session_id": "a", "history_base": base, "forked_from_id": "parent"},
+                      {"session_id": "a", "history_base": dict(base, end_ordinal_exclusive=True)}):
+            self.assertIsNone(USAGE._codex_page_ordinal(entry))
+        ts = _ts(datetime.now().astimezone())
+        row = [ts, ts[:10], 100, 10, 10, 2, 100, 10, 10, 2, 0, "gpt-5.4", None, None, None, None, 2]
+        row[12] = USAGE._codex_legacy_gap_key(row, 2)
+        self.assertTrue(USAGE._codex_valid_gap(row, row[12], row[1], row[1]))
+        for index, value in ((16, 0), (16, True), (2, 90), (2, None), (6, 42)):
+            altered = list(row)
+            altered[index] = value
+            self.assertFalse(USAGE._codex_valid_gap(altered, row[12], row[1], row[1]))
+
+    def test_unchanged_pages_skip_sidecars_until_append_rewrite_or_repricing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ts = _ts(datetime.now().astimezone())
+            first = _session_meta_line(ts, "group")
+            more = json.loads(first)
+            more["payload"]["history_base"] = {"thread_id": "group", "end_ordinal_exclusive": 21}
+            a, b = (root / "sessions" / f"rollout-{key}.jsonl" for key in "ab")
+            model = _turn_context_line(ts, "gpt-5.4")
+            shared = _token_usage_record_line(ts, "shared", _usage(38, 8, 2))
+            newer = _token_usage_record_line(ts, "new", _usage(9, 3, 1))
+            _write_rollout(a, [first, model, _token_usage_record_line(ts, "a", _usage(57, 9, 3)), shared])
+            _write_rollout(b, [json.dumps(more), model, shared, _token_usage_record_line(ts, "b", _usage(27, 1, 3))])
+            self._refresh_pages(root, 130)
+            with mock.patch.object(USAGE, "_iter_codex_cached_events", wraps=USAGE._iter_codex_cached_events) as read:
+                self._refresh_pages(root, 130)
+                read.assert_not_called()
+                with b.open("a") as f:
+                    f.write(newer + "\n")
+                self._refresh_pages(root, 140)
+                self.assertGreater(read.call_count, 0)
+            # A new overlap must not count again, even in the earlier segment.
+            with a.open("a") as f:
+                f.write(newer + "\n")
+            self._refresh_pages(root, 140)
+            with mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(root / "scan-cache.json")), \
+                    mock.patch.object(USAGE, "_LEDGER_FILE", str(root / "ledger.json")):
+                cache = USAGE._load_scan_cache()
+                cache.update(_pricing_changed=True, _pricing_changed_models=["gpt-5.4"])
+                result, _ = self._scan(root, cache)
+                usage = result["ranges"]["all"]
+                self.assertEqual(usage["in"] + usage["out"], 140)
+            _write_rollout(a, [first, model, _token_usage_record_line(ts, "a", _usage(47, 9, 3)), shared])
+            self._refresh_pages(root, 130)
+            self._refresh_pages(root, 130, cold=True)
+
     def test_unflushed_pages_disappear_in_sequence_without_losing_either_pool(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

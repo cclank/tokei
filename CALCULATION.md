@@ -92,8 +92,10 @@ Windows 使用 Roaming 或 Local 下的 Claude 目录，Linux 使用 XDG 配置�
 
 当日用量变化时，Tokei 通常间隔 10 分钟写一次完整账本。如果 Codex 会话在两次写入之间
 被清理，采集器会用上次已扫描、已去重的会话统计补记遗漏，主额度和 Reserve 分开保留。
-同一会话的部分分页被清理或截断时，按响应 ID 补回已扫描的缺失用量。原页恢复或移入
-归档后，以现存的同一响应为准。若同一响应改归主额度或 Reserve，会核对原来源再消除重复。
+同一会话的部分分页被清理或截断时，按响应 ID 补回已扫描的缺失用量。旧日志整页消失时，
+只有已观察到分页、能确认同一会话的页位置且累计和增量计数完整，才会按页保留无 ID 记录。
+缺少可靠证据的分叉回放不补记。原页恢复或移入归档后，以现存数据为准。
+若同一响应改归主额度或 Reserve，会核对原来源再消除重复。
 补录明细随来源保留 45 天，过期后保留每日合计。
 会话和响应标识仅存哈希，补录明细不进入跨设备同步快照。未扫描过的调用无法从已删除的日志中恢复。
 
@@ -112,6 +114,7 @@ Windows 使用 Roaming 或 Local 下的 Claude 目录，Linux 使用 XDG 配置�
 python3 scripts/codex_usage_audit.py
 python3 scripts/codex_usage_audit.py --account
 python3 scripts/codex_usage_audit.py --account-json usage.json --json
+python3 scripts/codex_usage_audit.py --previous earlier-report.json
 ```
 
 只有手动指定 `--account` 才会校验并启动 ChatGPT 内置的签名 CLI，通过标准输入输出
@@ -123,6 +126,11 @@ python3 scripts/codex_usage_audit.py --account-json usage.json --json
 采用较新的当日用量。加 `--json` 可查看每日差额（账号减本机），单边缺失为 `null`。
 账号日统计的边界可能与本机时区不同。首个有差异的共同日期仅供查找线索，
 无法据此确定首次漏计时间。缺失的历史不会自动分摊或补写到某一天。
+
+要检查本机读数有没有下降，`--previous` 接受同一设备早先的 `--json` 对账报告、
+本机账本备份或含账本的同步快照。只比较两份记录中都有读数的日期，缺失日期单列。
+输出的是用量所属日期。若要判断何时发生变化，需要比对变化前后的多份快照。
+脚本不主动访问同步仓库。请在本机比较，避免分享含个人数据的快照。
 
 Codex 的子代理和分叉 rollout 可能重放父任务历史。Tokei 使用 `session_meta.id`
 识别当前会话,再从 `forked_from_id` 或

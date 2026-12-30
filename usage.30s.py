@@ -6134,6 +6134,8 @@ def _reprice_codex_event_caches(file_cache, changed_models, multipliers=None):
     for file_path, entry in file_cache.items():
         if not _cached_entry_has_pricing_change(entry, changed_models):
             continue
+        # A per-file reprice may have reconstructed overlapping responses.
+        entry.pop("page_group_checked", None)
         scaled = _scale_codex_cached_days(entry, changed_models, multipliers)
         if scaled:
             changed = True
@@ -6313,9 +6315,33 @@ def _codex_gap_key(sid):
 _CODEX_GAP_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
+def _codex_page_ordinal(entry):
+    """Only a known first page or a same-thread continuation establishes a slot."""
+    if "history_base" not in entry or entry.get("forked_from_id"):
+        return None
+    base = entry["history_base"]
+    if base is None:
+        return 0
+    if isinstance(base, dict) and base.get("thread_id") == entry.get("session_id"):
+        ordinal = base.get("end_ordinal_exclusive")
+        if type(ordinal) is int and 0 < ordinal < 2**63:
+            return ordinal
+    return None
+
+
+def _codex_legacy_gap_key(event, ordinal):
+    # No response ID in old token_count pages. Require the complete cumulative
+    # AND incremental counters. Same counts in unrelated sessions never match.
+    key = _codex_event_key(event)
+    if key and any(event[6:9]) and all(type(n) is int and 0 <= n < 2**63 for n in key):
+        if all(total >= inc for total, inc in zip(key[:4], key[4:])):
+            return _codex_gap_key(("legacy-page", ordinal, key))
+    return None
+
+
 def _codex_valid_gap(event, rid, cutoff, latest):
     """Reject corrupt optional evidence before it can partially mutate a day."""
-    if not (isinstance(event, list) and 13 <= len(event) <= 16
+    if not (isinstance(event, list) and 13 <= len(event) <= 17
             and isinstance(rid, str) and _CODEX_GAP_DIGEST.fullmatch(rid) and event[12] == rid
             and isinstance(event[0], str) and isinstance(event[1], str) and cutoff <= event[1] <= latest
             and isinstance(event[11], str) and len(event[11]) <= 512
@@ -6324,6 +6350,11 @@ def _codex_valid_gap(event, rid, cutoff, latest):
             and all(v is None or (type(v) in (int, float) and 0 <= v < 2**63)
                     for v in event[13:15])
             and (len(event) < 16 or event[15] is None or isinstance(event[15], str))):
+        return False
+    # Only local gap records have a numeric page ordinal in slot 16. Route
+    # metadata on live events is never copied into a gap.
+    if len(event) == 17 and not (type(event[16]) is int and 0 <= event[16] < 2**63
+                                 and rid == _codex_legacy_gap_key(event, event[16])):
         return False
     try:
         return date.fromisoformat(event[1]).isoformat() == event[1]
@@ -6342,15 +6373,19 @@ def _codex_pending_page(removed, day, path, entry):
         removed[path] = {"session_id": entry["session_id"], "days": {day: snapshot}}
 
 
-def _codex_displaced_events(displaced, path, entry, remaining=()):
+def _codex_displaced_events(displaced, path, entry, remaining=None):
     """Read the previous sidecar before a page is removed or rewritten."""
     if (not entry or not entry.get("canonical") or not entry.get("session_id")
             or entry.get("parser_version") != _CODEX_PARSER_VERSION
-            or entry.get("accounting_version") != _CODEX_ACCOUNTING_VERSION
-            or not entry.get("response_ids")):
+            or entry.get("accounting_version") != _CODEX_ACCOUNTING_VERSION):
         return
-    lost = set(entry["response_ids"]).difference(remaining)
-    if not lost:
+    lost = set(entry.get("response_ids") or ()).difference(remaining or ())
+    # A rewrite of an existing page may be a correction. Only retain ID-less
+    # events when a previously observed page of a multi-page session vanishes.
+    ordinal = (_codex_page_ordinal(entry) if remaining is None
+               and len(entry.get("dedupe_peers") or ()) > 1
+               and not entry.get("all_responses_indexed") else None)
+    if not lost and ordinal is None:
         return
     cutoff = (date.today() - timedelta(days=_LEDGER_SOURCES_RETAIN_DAYS)).isoformat()
     days = {dk for dk in (entry.get("days") or {}) if dk >= cutoff}
@@ -6361,8 +6396,18 @@ def _codex_displaced_events(displaced, path, entry, remaining=()):
     try:
         # The deduper has already removed inherited prefixes and review replays.
         events = _iter_codex_cached_events(path, skip, entry["event_count"] - skip)
-        rows = [e[:16] for e in events if len(e) > 12 and e[12] in lost and e[1] in days
-                and _codex_valid_gap(e[:16], e[12], cutoff, latest)]
+        rows = []
+        for event in events:
+            if not isinstance(event, list) or len(event) <= 12 or event[1] not in days:
+                continue
+            row = event[:16]
+            if row[12] is None and ordinal is not None and row[11] != "codex-auto-review":
+                row[12] = _codex_legacy_gap_key(row, ordinal)
+                row.extend([None] * (16 - len(row)) + [ordinal])
+            elif row[12] not in lost:
+                continue
+            if _codex_valid_gap(row, row[12], cutoff, latest):
+                rows.append(row)
     except (OSError, KeyError, TypeError, ValueError):
         return  # A broken sidecar must not prevent a clean reparse.
     if rows:
@@ -6373,23 +6418,50 @@ def _codex_missing_page_days(rows, paths, files, restored=None):
     """Prefer live responses, including mirrors with no ID in the file index."""
     present = set()
     mirrors = set()
+    legacy = {rid for rid, event in rows.items() if len(event) == 17}
+    live_slots = {_codex_page_ordinal(files[p]) for p in paths
+                  if files[p].get("event_count")} if legacy else set()
+    # A returning page supersedes the whole legacy observation, even if its
+    # corrected numbers or file path differ. Never infer a gap in an ambiguous fork.
+    for rid in tuple(legacy):
+        if rows[rid][16] in live_slots or None in live_slots:
+            del rows[rid]
+            legacy.remove(rid)
+    if not rows:
+        return {}
+    # A matching ID-less snapshot can explain an identified response. The
+    # converse is only valid for an ID-less gap: distinct response IDs may
+    # legitimately have identical counters.
+    legacy_keys = {_codex_event_key(rows[rid]) for rid in legacy}
+    identified_mirrors = set()
+    only_legacy = len(legacy) == len(rows)
+    proof = _codex_gap_key(sorted(legacy)) if legacy else None
     for path in paths:
         entry = files[path]
         ids = entry.get("response_ids") or ()
-        if entry.get("all_responses_indexed"):
+        indexed = entry.get("all_responses_indexed")
+        unchanged = proof is not None and entry.get("legacy_gap_checked") == proof
+        if (indexed and not legacy) or (unchanged and (indexed or only_legacy)):
             present.update(ids)
             continue
         # response_ids may include a filtered parent response, or omit a legacy
         # mirror linked later. Equal counts alone cannot prove full coverage.
         try:
             for event in _iter_codex_cached_events(path, limit=entry.get("event_count")):
-                if len(event) > 12 and event[12]:
+                identified = len(event) > 12 and event[12]
+                if identified:
                     present.add(event[12])
-                else:
+                if legacy or not identified:
                     key = _codex_event_key(event)
-                    if key is not None:
+                    if identified and key in legacy_keys:
+                        identified_mirrors.add(key)
+                    elif not identified and key is not None:
                         mirrors.add(key)
-        except OSError:
+            if legacy and not identified_mirrors and legacy_keys.isdisjoint(mirrors):
+                # Cache only a negative check. Rebuilt on append/rewrite, so
+                # unchanged pages need no additional sidecar reads.
+                entry["legacy_gap_checked"] = proof
+        except (OSError, TypeError, ValueError):
             return {}  # Do not add an unverified duplicate or discard the evidence.
     days = {}
     for rid, event in list(rows.items()):
@@ -6398,7 +6470,8 @@ def _codex_missing_page_days(rows, paths, files, restored=None):
                 if restored is not None:
                     _codex_add_event(restored, event)
                 del rows[rid]
-            elif _codex_event_key(event) in mirrors:
+            elif (_codex_event_key(event) in mirrors
+                  or rid in legacy and _codex_event_key(event) in identified_mirrors):
                 del rows[rid]
             else:
                 _codex_add_event(days, event)
@@ -6623,7 +6696,7 @@ def _codex_set_event_tier(event, speed):
     return True
 
 
-def _codex_link_segment_mirrors(file_cache):
+def _codex_link_segment_mirrors(file_cache, stable_pages=None):
     """Give dual-written events one response ID across resumed thread segments."""
     groups = {}
     for path, entry in file_cache.items():
@@ -6633,6 +6706,16 @@ def _codex_link_segment_mirrors(file_cache):
     changed_paths = set()
     for paths in groups.values():
         if len(paths) < 2:
+            continue
+        # A parsed or appended file gets a fresh entry, without this marker.
+        # Reuse only a complete set of previously checked, unambiguous pages.
+        peers = sorted(paths)
+        slots = {_codex_page_ordinal(file_cache[p]) for p in paths}
+        paged = None not in slots and len(slots) == len(paths)
+        if (paged and stable_pages is not None and all(
+                file_cache[p].get("page_group_checked") and file_cache[p].get("canonical")
+                and file_cache[p].get("dedupe_peers") == peers for p in paths)):
+            stable_pages.update(paths)
             continue
         # A resumed page can start with usage before it records any settings.
         # Only fill that gap from preceding snapshots belonging to the same thread.
@@ -6656,6 +6739,8 @@ def _codex_link_segment_mirrors(file_cache):
                     if key is not None and response_id:
                         identified.setdefault(key, (response_id, event, path))
         except OSError:
+            for path in paths:
+                file_cache[path].pop("page_group_checked", None)
             continue
 
         for path, events in loaded.items():
@@ -6689,6 +6774,10 @@ def _codex_link_segment_mirrors(file_cache):
         for path in changed_paths.intersection(paths):
             entry = file_cache[path]
             entry["event_cache_size"] = _codex_write_event_cache(path, loaded[path], index_entry=entry)
+            entry.pop("legacy_gap_checked", None)
+        if paged:
+            for path in paths:
+                file_cache[path]["page_group_checked"] = True
     return changed_paths
 
 
@@ -8082,7 +8171,7 @@ def scan_codex(bounds, cache, local_only=False):
                         _codex_pending_page(removed, pending_day, f, entry)
                         _codex_displaced_events(displaced, f, entry)
                     else:
-                        _codex_displaced_events(displaced, f, entry, response_ids)
+                        _codex_displaced_events(displaced, f, entry, response_ids if events else None)
                 metadata = _codex_event_metadata(events)
                 event_cache_size = _codex_write_event_cache(f, events, index_entry=metadata)
                 deduped_days = {}
@@ -8188,7 +8277,8 @@ def scan_codex(bounds, cache, local_only=False):
             _codex_remove_event_cache(p)
         cache["_dirty"] = True
 
-    linked_paths = _codex_link_segment_mirrors(fc)
+    stable_pages = set()
+    linked_paths = _codex_link_segment_mirrors(fc, stable_pages)
     if linked_paths:
         dedupe_paths.update(linked_paths)
     routed_paths = _codex_backfill_routed_events(cache)
@@ -8254,7 +8344,7 @@ def scan_codex(bounds, cache, local_only=False):
                 entry["dedupe_peers"] = peers
                 dedupe_paths.add(path)
                 cache["_dirty"] = True
-        if len(paths) > 1:
+        if len(paths) > 1 and (not stable_pages.issuperset(paths) or not dedupe_paths.isdisjoint(paths)):
             seen = set()
             for path in paths:
                 shared_seen[path] = seen

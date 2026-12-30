@@ -831,6 +831,11 @@ class ProviderQuotaTests(unittest.TestCase):
         self.assertIsNone(USAGE._zed_connection_settings({
             "server_url": "http://localhost:3000",
         }))
+        for server in ("https://example.org", "https://zed.dev.example.org", "https://zed.dev:444"):
+            self.assertIsNone(USAGE._zed_connection_settings({"server_url": server}))
+            self.assertIsNone(USAGE._zed_connection_settings({"server_url": server, "credentials_url": server}))
+            self.assertIsNone(USAGE._zed_connection_settings({"credentials_url": server}))
+        self.assertIsNone(USAGE._zed_connection_settings({"credentials_url": "unrelated-keychain-item"}))
 
     def test_zed_fetch_sends_native_authorization_header(self):
         payload = {

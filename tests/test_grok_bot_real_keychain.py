@@ -235,16 +235,16 @@ class GrokBotRealKeychainTests(unittest.TestCase):
 
     @staticmethod
     def write_secrets(path):
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-        from cryptography.hazmat.primitives.padding import PKCS7
-
+        # Fixed public fixture key only. Intel runners need no source-built Python dependencies.
         key = hashlib.pbkdf2_hmac("sha1", b"fixture-safe-storage-password", b"saltysalt", 1003, 16)
 
         def encrypted(value):
-            padder = PKCS7(128).padder()
-            padded = padder.update(value.encode()) + padder.finalize()
-            cipher = Cipher(algorithms.AES(key), modes.CBC(b" " * 16)).encryptor()
-            return base64.b64encode(b"v10" + cipher.update(padded) + cipher.finalize()).decode()
+            data = subprocess.check_output(
+                ["/usr/bin/openssl", "enc", "-aes-128-cbc", "-nosalt",
+                 "-K", key.hex(), "-iv", (b" " * 16).hex()],
+                input=value.encode(), env={"PATH": "/usr/bin:/bin"}, timeout=10,
+            )
+            return base64.b64encode(b"v10" + data).decode()
 
         claims = base64.urlsafe_b64encode(json.dumps({"sub": "fixture-user", "exp": int(time.time()) + 7200}).encode()).decode().rstrip('=')
         account = "a" * 64  # Same account-ID format as the desktop index.

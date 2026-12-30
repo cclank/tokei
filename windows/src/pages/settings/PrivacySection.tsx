@@ -39,8 +39,12 @@ export function PrivacySection() {
         if (alive.current && generation.current === current) setAuthorization({ status: "unavailable" });
       });
     };
-    if (enabled) load();
-    window.addEventListener("focus", load);
+    if (enabled && inTauri) {
+      load();
+      window.addEventListener("focus", load);
+    } else {
+      setAuthorization(null);
+    }
     return () => { alive.current = false; generation.current++; window.removeEventListener("focus", load); };
   }, [enabled]);
 

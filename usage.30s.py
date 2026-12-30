@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=66
+# TOKEI_COLLECTOR_REVISION=67
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -90,11 +90,13 @@ def _linux_xdg_path(env_name, *parts):
 
 _PIPED_PROVIDER_KEYS = {}
 _PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY")
+_MAC_PROVIDER_KEY_NAMES = _PROVIDER_KEY_NAMES + ("TOKEI_ZED_USER_ID", "TOKEI_ZED_ACCESS_TOKEN")
 
 
 def _read_provider_keys_from_stdin():
     host = os.environ.get("TOKEI_HOST")
-    supported_host = _IS_LINUX and host == "tauri"
+    native_mac = sys.platform == "darwin" and host == "macos"
+    supported_host = native_mac or ((_IS_LINUX or _IS_WINDOWS) and host == "tauri")
     if not supported_host or os.environ.pop("TOKEI_PROVIDER_KEYS_STDIN", None) != "1":
         return {}
     try:
@@ -104,7 +106,23 @@ def _read_provider_keys_from_stdin():
         keys = dict(json.loads(data))
     except (AttributeError, OSError, TypeError, ValueError):
         return {}
-    return {name: keys[name] for name in _PROVIDER_KEY_NAMES if isinstance(keys.get(name), str)}
+    names = _MAC_PROVIDER_KEY_NAMES if native_mac else _PROVIDER_KEY_NAMES
+    return {name: keys[name] for name in names if isinstance(keys.get(name), str)}
+
+
+def _child_env(*extra):
+    """Give system tools and workers only the paths/settings they need, never the provider keyring."""
+    names = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+             "TMP", "TEMP", "TMPDIR", "TZ", "LANG", "LC_ALL", *extra)
+    env = {k: os.environ[k] for k in names if k in os.environ}
+    env["PATH"] = (os.path.join(env.get("SYSTEMROOT", r"C:\Windows"), "System32") if _IS_WINDOWS
+                   else "/usr/bin:/bin:/usr/sbin:/sbin")
+    return env
+
+
+def _network_child_env(*extra):
+    return _child_env("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY",
+                      "SSL_CERT_FILE", "SSL_CERT_DIR", *extra)
 
 
 def _is_abs_project_path(path):
@@ -2485,9 +2503,19 @@ def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=Fal
                     live = _ledger_values(live, snapshot)
                 # A partial rescan can shift events across hours. Subtracting
                 # its bins independently would erase the retained distribution.
-                if (live == kept or (dk in archive_days and _codex_preserve_archive(kept, live))
-                        or (tool == "codex" and _codex_fuller_day(kept, live))):
+                if live == kept:
                     merged[dk] = kept
+                    continue
+                if tool == "codex" and ((dk in archive_days and _codex_preserve_archive(kept, live))
+                                        or _codex_fuller_day(kept, live)):
+                    value = _codex_reprice_retained(kept, live)
+                    if value is not kept and "2025-01-01" <= dk <= max_day:
+                        # Retire only the snapshot we checked, never a concurrent append.
+                        _LEDGER_CACHE.setdefault("codex_replaced", {}).setdefault(dk, kept)
+                        stored[dk] = value
+                        dirty = True
+                        changed_days.add(dk)
+                    merged[dk] = value
                     continue
             if isinstance(kept_sources, dict) and all(
                     kept_sources.get(source_id) == snapshot
@@ -6294,13 +6322,154 @@ def _codex_estimated_cost(model, inp, cached, out, service_tier=None):
     return _codex_token_cost(price, inp, cached, out)
 
 
+def _codex_pricing_counts(day):
+    """Only compare like-for-like counters. Ledger input includes cache, model input excludes it."""
+    models = day.get("models")
+    if not isinstance(models, dict) or not models or day.get("cost_cny") or day.get("credits"):
+        return None
+    counts = {}
+    for model, row in models.items():
+        if (not isinstance(model, str) or not model or not isinstance(row, dict) or row.get("cw")
+                or row.get("cost_cny") or row.get("credits") or _codex_is_reserve_model(model)):
+            return None
+        values = tuple(row.get(k, 0) for k in ("in", "cr", "out", "reason"))
+        if any(type(x) is not int or x < 0 for x in values):
+            return None
+        counts[model] = values
+    inp, cache, out, reason = map(sum, zip(*counts.values()))
+    counters = tuple(day.get(k) for k in ("in", "cached", "out", "reason"))
+    if any(type(x) is not int for x in counters) or (inp + cache, cache, out, reason) != counters:
+        return None
+    return counts
+
+
+def _codex_pricing_covered(kept, live):
+    """A smaller rescan cannot turn known Fast/long requests back into base-rate estimates."""
+    tiers = live.get("tier_usage")
+    previous = kept.get("tier_usage", {})
+    if not isinstance(tiers, dict) or not tiers or not isinstance(previous, dict):
+        return False
+    # Published thresholds can move a request between short and long context.
+    # Compare coverage at a constant model and speed, independent of the rate table.
+    def coverage(table):
+        totals = {}
+        for model, rows in table.items():
+            for key, stats in rows.items():
+                speed, _, suffix = key.partition(":")
+                if speed not in {"standard", "fast", "ultrafast", "unknown"} or suffix not in ("", "long"):
+                    raise ValueError("Unsupported Codex tier")
+                for field in ("requests", "tokens"):
+                    value = stats[field]
+                    if type(value) is not int or value < 0:
+                        raise ValueError("Invalid Codex coverage")
+                    index = model, speed, field
+                    totals[index] = totals.get(index, 0) + value
+        return totals
+
+    current = coverage(tiers)
+    if any(current.get(k, 0) < v for k, v in coverage(previous).items()):
+        return False
+    for model, row in live["models"].items():
+        stats = tiers.get(model, {})
+        if (not stats or any(s["requests"] <= 0 or type(s["cost"]) not in (int, float)
+                             or not math.isfinite(s["cost"]) or s["cost"] < 0 for s in stats.values())
+                or sum(s["tokens"] for s in stats.values()) != sum(row.get(k, 0) for k in ("in", "cr", "out"))
+                or not math.isclose(math.fsum(s["cost"] for s in stats.values()), row["cost"], abs_tol=1e-10)):
+            return False
+    return (tiers.keys() == live["models"].keys()
+            and math.isclose(math.fsum(r["cost"] for r in live["models"].values()),
+                             live["cost"], abs_tol=1e-10))
+
+
+def _codex_reprice_retained(kept, live):
+    """Reprice verified requests once and only estimate their missing aggregate remainder.
+
+    Preserve every retained counter, model, hour and timing sample. The surviving
+    request totals already include service tiers and *per-request* long context.
+    Never use a whole day's input to select a long-context price.
+    """
+    def base(model, values):
+        i, c, o, _ = values
+        rate = _codex_rate(model, "unknown", long_context=False)[0]
+        if model.startswith("group/") or not _valid_codex_rate(rate):
+            raise ValueError("Missing Codex remainder price")
+        return _codex_token_cost(rate, i + c, c, o)
+
+    if (_ledger_record_version(kept) != _ledger_record_version(live)
+            or kept.get("_accounting_version") != live.get("_accounting_version")
+            or not live.get("tier_usage")):
+        return kept
+    try:
+        old, current = _codex_pricing_counts(kept), _codex_pricing_counts(live)
+        if not old or not current or not current.keys() <= old.keys() or not _codex_pricing_covered(kept, live):
+            return kept
+        delta = {m: tuple(a - b for a, b in zip(row, current.get(m, (0, 0, 0, 0))))
+                 for m, row in old.items()}
+        if any(sum(column) < 0 for column in zip(*delta.values())):
+            return kept
+
+        # Some legacy migrations booked part of a named model as "unknown".
+        # Keep the recorded attribution. Reconcile only the monetary difference
+        # through that existing anonymous balance, never subtract/clamp tokens.
+        overlaps = {m for m, diff in delta.items() if min(diff) < 0}
+        prices = {}
+        if overlaps:
+            if "unknown" not in delta or "unknown" in overlaps:
+                return kept
+            pool = tuple(map(sum, zip(delta["unknown"], *(delta[m] for m in overlaps))))
+            if min(pool) < 0 or pool[3] > pool[2]:
+                return kept
+            prices["unknown"] = base("unknown", pool) - math.fsum(base(m, delta[m]) for m in overlaps)
+        for model, diff in delta.items():
+            if model not in prices:
+                prices[model] = base(model, diff) if any(diff[:3]) else 0.0
+            prices[model] += live["models"].get(model, {}).get("cost", 0.0)
+        if any(not math.isfinite(v) or v < 0 for v in prices.values()):
+            return kept
+        cost = math.fsum(prices.values())
+        if (_ledger_same(kept.get("cost"), cost)
+                and all(_ledger_same(kept["models"][m].get("cost"), v) for m, v in prices.items())
+                and _ledger_same(kept.get("tier_usage"), live["tier_usage"])):
+            return kept
+        models = {m: dict(row, cost=prices[m]) for m, row in kept["models"].items()}
+        return dict(kept, models=models, cost=cost, tier_usage=live["tier_usage"])
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        # Missing or malformed evidence never justifies changing a historical bill.
+        return kept
+
+
+def _codex_display_tiers(day):
+    """Don't show more charges against a named model than that model retained."""
+    tiers = day.get("tier_usage", {})
+    if not tiers or "unknown" not in day.get("models", {}):
+        return tiers or {}
+    result = tiers
+    for model, rows in tiers.items():
+        usage = day["models"].get(model, {})
+        tokens = sum(usage.get(k, 0) for k in ("in", "cr", "out"))
+        if (sum(r["tokens"] for r in rows.values()) <= tokens
+                and math.fsum(r["cost"] for r in rows.values()) <= usage.get("cost", 0) + 1e-9):
+            continue
+        # Historical unknown-model overlap. Preserve the original evidence in
+        # the ledger. Only expose tiers that fit, leaving the rest unattributed.
+        if result is tiers:
+            result = dict(tiers)
+        known = {k: v for k, v in rows.items() if k.partition(":")[0] != "unknown"}
+        if (sum(r["tokens"] for r in known.values()) < tokens
+                and math.fsum(r["cost"] for r in known.values()) <= usage.get("cost", 0)):
+            result[model] = known
+        else:
+            result.pop(model, None)
+    return result
+
+
 def _format_codex_models(bucket):
     """One model row, with each distinct speed/context and its own unit prices."""
     models = bucket.get("models", {})
     rows = _format_token_models(models, price_model=_codex_price_model)
     representatives = _model_merge_representatives(models)
     grouped = {}
-    for model, stats in bucket.get("tier_usage", {}).items():
+    for model, stats in _codex_display_tiers(bucket).items():
         mid = _model_identity_id(representatives.get(model, model))
         grouped[mid] = _ledger_values(grouped.get(mid, {}), stats)
     for row in rows:
@@ -6657,7 +6826,7 @@ def _codex_split_sources(file_cache):
                     if indexed:
                         prior = indexed.get(_codex_gap_key(identity))
                         if prior and _codex_preserve_archive(prior, row):
-                            sources[identity][dk] = prior
+                            sources[identity][dk] = _codex_reprice_retained(prior, row)
                         elif not prior and _ledger_token_sum(indexed.get("legacy", {}), "codex"):
                             # Anonymous history might already include this entire child.
                             del sources[identity][dk]
@@ -7465,6 +7634,7 @@ def _open_zstd_stream(path):
             continue
         try:
             process = subprocess.Popen([exe, "-dc", "--", path],
+                                       stdin=subprocess.DEVNULL, env=_child_env(),
                                        stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, **_NO_WINDOW)
         except OSError:
@@ -8825,7 +8995,7 @@ def scan_codex(bounds, cache, local_only=False):
                 bucket["cost"] += day.get("cost", 0.0)
                 bucket["sessions"].update(sessions.get(dk, ()))
                 if day.get("tier_usage"):
-                    bucket["tier_usage"] = _ledger_values(bucket.get("tier_usage", {}), day["tier_usage"])
+                    bucket["tier_usage"] = _ledger_values(bucket.get("tier_usage", {}), _codex_display_tiers(day))
                 for model, usage in (day.get("models") or {}).items():
                     _add_model_usage(
                         bucket["models"], model, usage.get("in", 0),
@@ -10863,7 +11033,7 @@ def fetch_grok_live_quota():
         # urllib copies regular headers to redirects. Keep the credential in the
         # initial-request-only header set and reject any redirected response.
         req.add_unredirected_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=3) as res:
+        with _no_redirect_opener().open(req, timeout=3) as res:
             final_url = res.geturl() if hasattr(res, "geturl") else _GROK_LIVE_BILLING_URL
             if final_url != _GROK_LIVE_BILLING_URL:
                 return fallback
@@ -12455,11 +12625,13 @@ def _grok_bot_helper_path():
         try:
             # Version 4 adds the resolver. Older apps must never be launched with
             # an unknown argument (which could open their normal UI).
-            version = subprocess.run([app, "--grok-bot-helper-version"],
+            env = _child_env("TOKEI_GROK_BOT_PERSISTENT_HELPER", "TOKEI_GROK_BOT_BUNDLED_HELPER",
+                             "TOKEI_GROK_BOT_AUTH_MARKER")
+            version = subprocess.run([app, "--grok-bot-helper-version"], env=env,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
             if version.returncode != 0 or int(version.stdout.strip()) < 4:
                 return None
-            resolved = subprocess.run([app, "--grok-bot-resolve-helper"],
+            resolved = subprocess.run([app, "--grok-bot-resolve-helper"], env=env,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
             result = json.loads(resolved.stdout) if resolved.returncode == 0 else {}
             if not isinstance(result, dict) or result.get("blocked") is not False:
@@ -12844,9 +13016,11 @@ def _grok_bot_helper_start(marker, *, quota_only=False):
                 args.extend(["--since", str(since)])
             process = subprocess.Popen(args, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=_network_child_env("TOKEI_WINDOWS_STATE_DIR", "TOKEI_GROK_BOT_SECRETS",
+                                       "TOKEI_GROK_BOT_AUTH_MARKER"),
                 creationflags=0x08000000, close_fds=True)
         else:
-            environment = os.environ.copy()
+            environment = _network_child_env("TOKEI_GROK_BOT_SECRETS")
             if sys.platform == "darwin":
                 if _grok_bot_authorization_generation() is None:
                     return False, False
@@ -13274,16 +13448,12 @@ def _zed_connection_settings(settings):
     credentials = credentials.strip() if isinstance(credentials, str) and credentials.strip() else None
     server = server.strip().rstrip("/") if isinstance(server, str) and server.strip() else "https://zed.dev"
     service = credentials or server
-    trusted = server in {"https://zed.dev", "https://staging.zed.dev"}
-    if not trusted and credentials and credentials.rstrip("/") != server:
+    # A token supplied by the desktop keychain is scoped to Zed Cloud. A
+    # settings file must never be able to choose a different recipient.
+    trusted = {"https://zed.dev", "https://staging.zed.dev", "https://cloud.zed.dev"}
+    if server not in trusted or (service != "zed-preview-key" and service.rstrip("/") not in trusted):
         return None
-    from urllib.parse import urlsplit
-    parsed = urlsplit(server)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password \
-            or parsed.query or parsed.fragment:
-        return None
-    api_base = "https://cloud.zed.dev" if trusted else server
-    return {"service": service, "api_url": api_base + "/client/users/me"}
+    return {"service": service, "api_url": "https://cloud.zed.dev/client/users/me"}
 
 
 def _load_zed_connection_settings(path=None):
@@ -14175,8 +14345,9 @@ def _windows_powershell(script, timeout=10):
     command = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script
     try:
         result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-            capture_output=True, timeout=timeout, check=False, **_NO_WINDOW)
+            [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell",
+                          "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, timeout=timeout, check=False, env=_child_env(), **_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout.decode("utf-8", errors="replace")
@@ -14470,7 +14641,7 @@ def _antigravity_running_processes(now_epoch=None):
         try:
             output = subprocess.run(
                 ["/bin/ps", "-ax", "-o", "pid=,command="],
-                capture_output=True, text=True, timeout=2, check=False).stdout
+                capture_output=True, text=True, timeout=2, check=False, env=_child_env()).stdout
         except (OSError, subprocess.SubprocessError):
             return []
     daemons = _antigravity_daemon_credentials()
@@ -14529,7 +14700,7 @@ def _antigravity_listening_ports(pid):
     try:
         result = subprocess.run(
             [lsof, "-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", str(pid)],
-            capture_output=True, text=True, timeout=2, check=False)
+            capture_output=True, text=True, timeout=2, check=False, env=_child_env())
     except (OSError, subprocess.SubprocessError):
         return []
     return sorted({int(value) for value in re.findall(r":(\d+)\s+\(LISTEN\)", result.stdout)})
@@ -22775,27 +22946,14 @@ def _kimi_ratio_slot(detail):
 
 
 def _kimi_usage_target():
-    from urllib.parse import urlparse, urlunparse
+    # Kimi CLI supports custom inference servers. Reusing its OAuth login for
+    # quota checks is limited to the documented mainland and overseas hosts.
     raw = os.environ.get("KIMI_CODE_BASE_URL", _KIMI_CODE_DEFAULT_BASE_URL).strip()
-    parsed = urlparse(raw)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username \
-            or parsed.password or parsed.query or parsed.fragment:
+    match = re.fullmatch(r"https://(api\.kimi\.(?:com|ai))(?::443)?(?:/coding(?:/v1(?:/usages)?)?)?/?",
+                         raw, re.ASCII | re.IGNORECASE)
+    if not match:
         return None
-    path = parsed.path.rstrip("/")
-    if path.endswith("/usages"):
-        usage_path = path
-    elif path.endswith("/coding/v1"):
-        usage_path = path + "/usages"
-    elif path.endswith("/coding"):
-        usage_path = path + "/v1/usages"
-    else:
-        usage_path = path + "/coding/v1/usages"
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    url = urlunparse(("https", parsed.netloc, usage_path, "", "", ""))
-    return url, parsed.hostname.lower(), port
+    return f"https://{match.group(1).lower()}/coding/v1/usages"
 
 
 def _kimi_live_to_limits(data):
@@ -22901,7 +23059,7 @@ def fetch_kimi_live_limits():
     target = _kimi_usage_target()
     if not target:
         return None
-    usage_url, expected_host, expected_port = target
+    usage_url = target
     auth = _kimi_auth_context()
     token = auth.get("access_token")
     if not token:
@@ -22928,16 +23086,12 @@ def fetch_kimi_live_limits():
             _KIMI_QUOTA_FALLBACK_TTL, auth_key, allow_active_window=True)
     try:
         import urllib.request
-        from urllib.parse import urlparse
         req = urllib.request.Request(usage_url)
         req.add_header("Accept", "application/json")
         req.add_header("User-Agent", "Tokei")
         req.add_unredirected_header("Authorization", "Bearer " + token)
-        with urllib.request.urlopen(req, timeout=3) as res:
-            final_url = urlparse(res.geturl())
-            final_port = final_url.port or 443
-            if final_url.scheme != "https" or final_url.hostname != expected_host \
-                    or final_port != (expected_port or 443):
+        with _no_redirect_opener().open(req, timeout=3) as res:
+            if res.geturl() != usage_url:
                 raise ValueError("unexpected Kimi usage redirect")
             raw = res.read(_KIMI_USAGE_MAX_RESPONSE_BYTES + 1)
         if len(raw) > _KIMI_USAGE_MAX_RESPONSE_BYTES:
@@ -24788,7 +24942,17 @@ def _claude_quota_from_environment(now=None):
     allowed = {
         "q5", "q5_reset", "q7", "q7_reset", "qf", "qf_reset", "q_updated",
     }
-    snapshot = {key: payload[key] for key in allowed if key in payload}
+    snapshot = {}
+    for key in allowed:
+        value = payload.get(key)
+        if value is None:
+            continue
+        if key in ("q5", "q7", "qf"):
+            if type(value) not in (float, int) or not 0 <= value <= 100:
+                return None
+        elif type(value) not in (float, int) or not 0 <= value < 1e11:
+            return None
+        snapshot[key] = value
     if not any(snapshot.get(key) is not None for key in ("q5", "q7", "qf")):
         return None
     return _claude_quota_with_freshness(snapshot, now=now)
@@ -25495,6 +25659,71 @@ def _sync_snapshot_filename(device_id):
     return f"{value}.json"
 
 
+def _sync_reference(kind, value):
+    """Stable pseudonyms for set union after a restore, not a copy of a local path or session ID."""
+    if not isinstance(value, str) or not value:
+        return ""
+    if re.fullmatch(kind + r"-[0-9a-f]{32}", value):
+        return value
+    if kind == "session" and re.fullmatch(r"[0-9a-f]{64}", value):
+        return value  # Doubao Work already exports hashes for cross-device deduplication.
+    return kind + "-" + hashlib.sha256((kind + "\0" + value).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _sync_ledger_row(row):
+    if not isinstance(row, dict):
+        return row
+    clean = dict(row)
+    for key in ("path", "cwd", "sid", "session_id", "project", "session_name", "_claude_settled"):
+        clean.pop(key, None)
+    for key, kind in (("sessions", "session"), ("projects", "project")):
+        entries = row.get(key)
+        if isinstance(entries, list):
+            clean[key] = [_sync_reference(kind, entry) for entry in entries]
+        elif isinstance(entries, dict):
+            clean[key] = {_sync_reference(kind, name): _sync_ledger_row(entry)
+                          for name, entry in entries.items()}
+    if isinstance(row.get("_sources"), dict):
+        # Source keys are already SHA-256 fingerprints. Keep them for ledger reconciliation.
+        clean["_sources"] = {
+            (name if name == "legacy" or re.fullmatch(r"[0-9a-f]{64}", name)
+             else hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()): _sync_ledger_row(entry)
+            for name, entry in row["_sources"].items()
+        }
+    return clean
+
+
+def _sync_public_snapshot(payload):
+    """Last check after the optional ledger and all dashboard periods have been attached."""
+    snapshot = dict(payload)
+    for key in ("_errors", "_annual_estimate"):
+        snapshot.pop(key, None)
+    if isinstance(snapshot.get("claude"), dict) and "session_name" in snapshot["claude"]:
+        snapshot["claude"] = dict(snapshot["claude"], session_name="")
+    ledger = snapshot.get("_ledger")
+    if isinstance(ledger, dict) and isinstance(ledger.get("tools"), dict):
+        snapshot["_ledger"] = dict(ledger, tools={
+            tool: {dk: _sync_ledger_row(row) for dk, row in days.items()}
+            for tool, days in ledger["tools"].items() if isinstance(days, dict)
+        })
+    dashboard = snapshot.get("_dashboard")
+    if isinstance(dashboard, dict) and isinstance(dashboard.get("wrapped"), dict):
+        # Keep tokens, costs and project counts. Names and the activity timeline stay local.
+        periods = {}
+        for key, period in dashboard["wrapped"].items():
+            clean = dict(period)
+            if "projects" in clean:
+                clean["projects"] = [dict(p, name=_sync_reference("project", p.get("name")))
+                                     for p in period["projects"]]
+            if "day_projects" in clean:
+                clean["day_projects"] = {}
+            if "peak_days" in clean:
+                clean["peak_days"] = [dict(day, projects=[]) for day in period["peak_days"]]
+            periods[key] = clean
+        snapshot["_dashboard"] = dict(dashboard, wrapped=periods)
+    return snapshot
+
+
 def _write_sync_snapshot(sync_dir, device_id, payload):
     own_name = _sync_snapshot_filename(device_id)
     if not own_name or not os.path.isdir(sync_dir):
@@ -25520,7 +25749,7 @@ def _write_sync_snapshot(sync_dir, device_id, payload):
     try:
         fd, tmp = _tempfile.mkstemp(prefix=".tokei-sync-", suffix=".json", dir=sync_root)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+            json.dump(_sync_public_snapshot(payload), f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, destination)
@@ -25768,8 +25997,12 @@ def _claude_sync_days(days):
     return result
 
 
-def write_sync_snapshot():
-    d = compute()
+def write_sync_snapshot(*, local_only=False):
+    d = compute(local_only=True) if local_only else compute()
+    # A Mac sync may carry the locally decoded Claude Desktop readout. Keep
+    # only validated percentages and timestamps, without another login or HTTP request.
+    if local_only and isinstance(d.get("claude"), dict):
+        d["claude"].update(_claude_quota_from_environment() or {})
     d["_pricing"] = _pricing_metadata()
     # 账本随快照进同步仓:异地备份,本地账本丢失时可自愈恢复
     ledger = _load_ledger()
@@ -26037,7 +26270,7 @@ def _update_catalog_prices():
     """更新公开目录；本地覆盖与已核实的官方价独立保存。"""
     import urllib.request
     try:
-        with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=30) as r:
+        with _no_redirect_opener().open("https://openrouter.ai/api/v1/models", timeout=30) as r:
             raw = r.read(10 * 1024 * 1024 + 1)
             if len(raw) > 10 * 1024 * 1024:
                 raise ValueError("pricing catalog is too large")
@@ -26209,11 +26442,10 @@ def _parse_openai_table(section, threshold):
 
 def _fetch_openai_prices():
     import urllib.request
-    from urllib.parse import urlsplit
     request = urllib.request.Request(_OPENAI_PRICING_URL, headers={
         "User-Agent": "Tokei/1.0 (public pricing check)", "Accept": "text/markdown"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        if urlsplit(response.geturl()).hostname != "developers.openai.com":
+    with _no_redirect_opener().open(request, timeout=20) as response:
+        if response.geturl() != _OPENAI_PRICING_URL:
             raise ValueError("unexpected pricing source redirect")
         raw = response.read(2 * 1024 * 1024 + 1)
     if len(raw) > 2 * 1024 * 1024:
@@ -26378,7 +26610,8 @@ def _start_pricing_refresh(usage):
         if (isinstance(scheduled, (int, float)) and -300 <= now - scheduled < 600
                 or not _pricing_refresh_due(state, unknown, now)):
             return False
-        process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--auto-update-prices"],
+        process = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--auto-update-prices"],
+            env=_network_child_env("TOKEI_WINDOWS_STATE_DIR", "TOKEI_AUTO_PRICING"),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=True, start_new_session=not _IS_WINDOWS, **_NO_WINDOW)
         _atomic_write_json(PRICING_UPDATE_STATE, dict(state, scheduled_at=now,
@@ -29871,7 +30104,7 @@ def _detect_local_servers(project_paths):
         # 1) pid → ports (LISTEN)
         out1 = subprocess.check_output(
             ["lsof", "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-F", "pn"],
-            stderr=subprocess.DEVNULL, timeout=10, text=True)
+            stderr=subprocess.DEVNULL, timeout=10, text=True, env=_child_env())
         pid_ports = {}
         cur_pid = None
         for line in out1.strip().split("\n"):
@@ -29892,7 +30125,7 @@ def _detect_local_servers(project_paths):
         pid_arg = ",".join(pid_ports.keys())
         out2 = subprocess.check_output(
             ["lsof", "-a", "-d", "cwd", "-p", pid_arg, "-F", "pn"],
-            stderr=subprocess.DEVNULL, timeout=10, text=True)
+            stderr=subprocess.DEVNULL, timeout=10, text=True, env=_child_env())
         pid_cwd = {}
         cur_pid = None
         for line in out2.strip().split("\n"):
@@ -29955,7 +30188,7 @@ if __name__ == "__main__":
     elif "--daily-costs" in sys.argv:
         daily_costs()
     elif "--write-sync" in sys.argv:
-        sys.exit(write_sync_snapshot())
+        sys.exit(write_sync_snapshot(local_only="--local-only" in sys.argv))
     elif "--clear-antigravity-history" in sys.argv:
         def clear_history(path):
             if os.path.exists(path):

@@ -329,12 +329,13 @@ class SyncSnapshotBytecodeTests(unittest.TestCase):
             script = bundle / "usage.30s.py"
             script.write_text("import sys\n"
                               "if __name__ == '__main__': print(sys.argv[1:])\n"
-                              "def write_sync_snapshot():\n"
+                              "def write_sync_snapshot(*, local_only):\n"
+                              "    assert local_only and sys.flags.isolated\n"
                               "    print(_load_tokei_config()['device_id'])\n"
                               "    return 0\n", encoding="utf-8")
             env = dict(os.environ, HOME=tmp, USERPROFILE=tmp)
             def run(launcher, *args):
-                return subprocess.check_output([sys.executable, "-c", launcher, str(script), *args],
+                return subprocess.check_output([sys.executable, "-I", "-B", "-c", launcher, str(script), *args],
                                                env=env, text=True).strip()
             self.assertEqual(run(sync, "device", tmp, ""), "device")
             self.assertEqual(run(main, "--json"), "['--json']")

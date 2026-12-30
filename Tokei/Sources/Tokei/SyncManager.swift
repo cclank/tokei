@@ -1064,6 +1064,54 @@ final class SyncManager {
 
     // MARK: - Git sync
 
+    /// Read the original address from the selected checkout. Reject multiple URLs,
+    /// embedded credentials, control characters and implicit transport helpers.
+    static func configuredRemote(in directory: String) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["-C", directory, "config", "--local", "--no-includes",
+                          "--null", "--get-all", "remote.origin.url"]
+        let output = Pipe()
+        proc.standardOutput = output
+        proc.standardError = FileHandle.nullDevice
+        proc.standardInput = FileHandle.nullDevice
+        proc.environment = gitEnvironment()
+        do { try proc.run() } catch { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, data.count <= 4097, data.last == 0,
+              let url = String(data: data.dropLast(), encoding: .utf8), !url.isEmpty,
+              !url.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { return nil }
+        if url.hasPrefix("/") && !url.hasPrefix("//") { return url }
+        let host = #"[A-Za-z0-9][A-Za-z0-9.-]*"#
+        let sshHost = #"(?:[A-Za-z0-9._-]+@)?"# + host
+        let network = #"\A(?:"# + sshHost + #":(?![:/])|(?:https://"# + host + #"|ssh://"#
+            + sshHost + #")(?::[0-9]{1,5})?/)[A-Za-z0-9._~/+-]+\z"#
+        return url.range(of: network, options: .regularExpression) != nil ? url : nil
+    }
+
+    private static func gitEnvironment() -> [String: String] {
+        let allowed: Set<String> = [
+            "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "SSH_AUTH_SOCK",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+            "CODEX_HOME", "CLAUDE_CONFIG_DIR", "TRAECLI_HOME", "KIMI_CODE_HOME", "KIMI_SHARE_DIR",
+            "OPENCODE_DATA_DIR", "OPENCODE_DB", "GROK_HOME", "QWEN_HOME", "QWEN_RUNTIME_DIR",
+            "OPENCLAW_STATE_DIR", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+            "OMP_CODING_AGENT_SESSION_DIR", "PRIME_AGENT_CODING_AGENT_DIR", "PRIME_AGENT_SESSION_DIR",
+            "PRIME_AGENT_CODING_AGENT_SESSION_DIR", "REASONIX_HOME", "REASONIX_STATE_HOME",
+            "COPILOT_HOME", "COPILOT_CLI_DIR", "COPILOT_DIR", "GITHUB_COPILOT_DIR", "GITHUB_COPILOT_HOME",
+            "MIMOCODE_HOME", "DEVECO_DB", "DEVECO_STORAGE_ROOT",
+        ]
+        var env = ProcessInfo.processInfo.environment.filter { key, _ in
+            allowed.contains(key) || (key.hasPrefix("TOKEI_") &&
+                (key.hasSuffix("_DIR") || key.hasSuffix("_DB") || key.hasSuffix("_HOME")))
+        }
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        env["GIT_ALLOW_PROTOCOL"] = "file:https:ssh"
+        return env
+    }
+
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
@@ -1107,7 +1155,18 @@ final class SyncManager {
             -c push.gpgSign=false \
             -c push.followTags=false \
             -c remote.origin.mirror=false \
+            -c http.followRedirects=false \
+            -c fetch.recurseSubmodules=false \
+            -c push.recurseSubmodules=no \
+            -c protocol.ext.allow=never \
             "$@"
+        }
+
+        check_origin() {
+          fetch_url=$(sync_git remote get-url --all origin) || fail 20 "无法核对同步地址"
+          push_url=$(sync_git remote get-url --push --all origin) || fail 20 "无法核对推送地址"
+          [ "$fetch_url" = "$TOKEI_EXPECTED_REMOTE" ] && [ "$push_url" = "$TOKEI_EXPECTED_REMOTE" ] \
+            || fail 20 "远端地址与本地配置不一致，已停止同步"
         }
 
         git_dir=$(sync_git rev-parse --absolute-git-dir 2>/dev/null) \
@@ -1176,8 +1235,7 @@ final class SyncManager {
           || fail 22 "同步仓库处于 detached HEAD，已停止"
         [ "$branch" = "main" ] || fail 22 "同步仓库必须位于 main 分支，当前为 $branch"
 
-        sync_git remote get-url origin >/dev/null 2>&1 \
-          || fail 20 "同步仓库缺少 origin 远端"
+        check_origin
         sync_git fetch origin main || fail 25 "拉取 origin/main 失败"
         sync_git show-ref --verify --quiet refs/remotes/origin/main \
           || fail 25 "origin/main 不存在"
@@ -1315,6 +1373,7 @@ final class SyncManager {
             || fail 23 "无法复核 push 前提交"
           [ "$current_head" = "$audited_head" ] \
             || fail 23 "审计后 HEAD 发生变化，已停止"
+          check_origin
           if sync_git push origin "${audited_head}:refs/heads/main"; then
             pushed_head=$(sync_git rev-parse HEAD 2>/dev/null || true)
             [ "$pushed_head" = "$audited_head" ] \
@@ -1323,6 +1382,7 @@ final class SyncManager {
             exit 0
           fi
 
+          check_origin
           sync_git fetch origin main || fail 25 "push 失败后重新拉取 origin/main 失败"
           retry_head=$(sync_git rev-parse HEAD 2>/dev/null || true)
           [ "$retry_head" = "$audited_head" ] \
@@ -1356,7 +1416,7 @@ final class SyncManager {
     lock_path = sys.argv[1]
     timeout = float(sys.argv[2])
     command = sys.argv[3:]
-    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as error:
@@ -1456,14 +1516,19 @@ final class SyncManager {
         let dir = Self.resolvedSyncDir(cfg)
         let gitDirectory = (dir as NSString).appendingPathComponent(".git")
         DispatchQueue.global(qos: .utility).async {
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: gitDirectory, isDirectory: &isDirectory),
-                  isDirectory.boolValue else {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: gitDirectory),
+                  attributes[.type] as? FileAttributeType == .typeDirectory else {
                 DispatchQueue.main.async {
                     completion(GitSyncResult(
                         code: .invalidRepository,
                         output: L("同步目录不是普通 Git 仓库：%@", dir)
                     ))
+                }
+                return
+            }
+            guard let expectedRemote = Self.configuredRemote(in: dir) else {
+                DispatchQueue.main.async {
+                    completion(GitSyncResult(code: .invalidRepository, output: L("同步配置不可用")))
                 }
                 return
             }
@@ -1477,7 +1542,7 @@ final class SyncManager {
             if let supervisorExecutable = snapshotCommand.supervisorExecutable {
                 proc.executableURL = URL(fileURLWithPath: supervisorExecutable)
                 proc.arguments = snapshotCommand.supervisorArguments + [
-                    "-c", Self.transactionSupervisorScript,
+                    "-I", "-B", "-c", Self.transactionSupervisorScript,
                     lockPath, transactionTimeout, "/bin/zsh", "-f", "-c", script,
                 ]
             } else {
@@ -1488,41 +1553,8 @@ final class SyncManager {
             proc.standardOutput = outputPipe
             proc.standardError = outputPipe
             proc.standardInput = FileHandle.nullDevice
-            var environment = ProcessInfo.processInfo.environment
-            let redirectedGitEnvironmentKeys = [
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "GIT_COMMON_DIR",
-                "GIT_INDEX_FILE",
-                "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                "GIT_NAMESPACE",
-                "GIT_PREFIX",
-                "GIT_EXEC_PATH",
-                "GIT_SHALLOW_FILE",
-                "GIT_GRAFT_FILE",
-                "GIT_QUARANTINE_PATH",
-                "GIT_CEILING_DIRECTORIES",
-                "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-                "GIT_CONFIG",
-                "GIT_CONFIG_GLOBAL",
-                "GIT_CONFIG_SYSTEM",
-                "GIT_CONFIG_NOSYSTEM",
-                "GIT_CONFIG_PARAMETERS",
-                "GIT_ASKPASS",
-                "SSH_ASKPASS",
-                "GIT_SSH_VARIANT",
-                "ZDOTDIR",
-            ]
-            for key in redirectedGitEnvironmentKeys {
-                environment.removeValue(forKey: key)
-            }
-            for key in Array(environment.keys)
-                where key == "GIT_CONFIG_COUNT"
-                    || key.hasPrefix("GIT_CONFIG_KEY_")
-                    || key.hasPrefix("GIT_CONFIG_VALUE_") {
-                environment.removeValue(forKey: key)
-            }
+            var environment = Self.gitEnvironment()
+            environment["TOKEI_EXPECTED_REMOTE"] = expectedRemote
             environment["GIT_TERMINAL_PROMPT"] = "0"
             environment["GIT_ASKPASS"] = "/usr/bin/false"
             environment["SSH_ASKPASS"] = "/usr/bin/false"
@@ -1534,7 +1566,7 @@ final class SyncManager {
             environment["GIT_SSH_VARIANT"] = "ssh"
             environment["SSH_ASKPASS_REQUIRE"] = "never"
             environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
-            environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
+            environment["TOKEI_AUTO_PRICING"] = "0"
             proc.environment = environment
             do {
                 try proc.run()

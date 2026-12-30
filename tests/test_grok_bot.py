@@ -210,6 +210,7 @@ class GrokBotTests(unittest.TestCase):
                 mock.patch.object(USAGE, "_cursor_session", return_value=None) as cursor_session, \
                 mock.patch.object(
                     USAGE, "fetch_grok_bot_quota", return_value=native) as fetch_native, \
+                mock.patch.object(USAGE, "scan_grok_quota", return_value={}), \
                 mock.patch.object(USAGE, "fetch_cursor_quota") as fetch_cursor:
             result = USAGE.scan_provider_quotas()
 

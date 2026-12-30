@@ -717,7 +717,9 @@
 "同步仓库含有未解决冲突，已停止且未改动仓库" = "The sync repository has unresolved conflicts; stopped without changing the repository";
 "同步仓库处于 detached HEAD，已停止" = "The sync repository is in detached HEAD state; stopped";
 "同步仓库必须位于 main 分支，当前为 %@" = "The sync repository must be on the main branch; currently on %@";
-"同步仓库缺少 origin 远端" = "The sync repository has no origin remote";
+"无法核对同步地址" = "Unable to verify the sync URL";
+"无法核对推送地址" = "Unable to verify the push URL";
+"远端地址与本地配置不一致，已停止同步" = "Sync stopped because the remote URL differs from the local configuration";
 "拉取 origin/main 失败" = "Failed to fetch origin/main";
 "origin/main 不存在" = "origin/main does not exist";
 "无法枚举其他设备快照" = "Cannot list other devices’ snapshots";

@@ -75,8 +75,10 @@ private enum SyncManagerIntegrationCheck {
         try testSupervisorKillsTermIgnoringGrandchildAfterLeaderExit()
         try testSaveConfigRejectsDeviceIdentityChangeInIsolatedHome()
         try testInheritedGitDirectoryCannotRedirectSync()
+        try testSyncChecksOneDestinationBeforeAndAfterSnapshot()
+        try testSyncProcessesDoNotInheritProviderSecrets()
         try testPeerLoaderReportsBadFilesIndependently()
-        print("SyncManager integration checks passed: 23")
+        print("SyncManager integration checks passed: 25")
     }
 
     private static func testQwenWorkAbsoluteQuotaDecoding() throws {
@@ -280,21 +282,34 @@ private enum SyncManagerIntegrationCheck {
         let oldJSON = #"{"name":"Haiku 5.5","in":10,"out":2,"cr":0,"cw":0,"cost":0.01,"pin":0.1,"pout":0.5}"#
         let old = try JSONDecoder().decode(ClaudeModelStat.self, from: Data(oldJSON.utf8))
         try expect(old.web_searches == nil && old.web_fetches == nil, "old model snapshot should decode without counts")
-        let local = try usage { $0.ranges.today.models = [old] }
+        func sample(_ model: ClaudeModelStat) throws -> Usage {
+            try usage {
+                $0.ranges.today = ClaudeRange(hit: 0, in: model.in, out: model.out,
+                                              cr: model.cr, cw: model.cw, cost: model.cost, models: [model])
+            }
+        }
+        let local = try sample(old)
 
         var searchModel = old
         searchModel.web_searches = 2
-        let searchPeer = try usage { $0.ranges.today.models = [searchModel] }
+        let searchPeer = try sample(searchModel)
 
         var bothModel = old
         bothModel.web_searches = 4
         bothModel.web_fetches = 1
-        let bothPeer = try usage { $0.ranges.today.models = [bothModel] }
+        let bothPeer = try sample(bothModel)
 
         let merged = SyncManager.merge(local: local, peers: [peer("search", searchPeer), peer("both", bothPeer)],
                                        now: quotaNow).claude.ranges.today.models
         try expect(merged.count == 1 && merged.first?.web_searches == 6 && merged.first?.web_fetches == 1,
                    "merge should retain both tool counts in a single model row")
+        try expect(merged.first?.total == 36, "merged model token count changed")
+        // An older snapshot with more model tokens than the day must never inflate the counts.
+        let invalid = try usage { $0.ranges.today.models = [bothModel] }
+        let checked = SyncManager.merge(local: searchPeer, peers: [peer("invalid", invalid)],
+                                        now: quotaNow).claude.ranges.today
+        try expect(checked.tokens == 12 && checked.models.first?.web_searches == 2,
+                   "an inconsistent peer added duplicate web tool calls")
     }
 
     private static func testCodexServiceTierMerge() throws {
@@ -1077,6 +1092,66 @@ private enum SyncManagerIntegrationCheck {
         try expect(!FileManager.default.fileExists(
             atPath: decoy.appendingPathComponent("device-environment.json").path
         ), "snapshot was written into the decoy worktree")
+    }
+
+    private static func testSyncChecksOneDestinationBeforeAndAfterSnapshot() throws {
+        let original = try makeFixture(clones: ["client"])
+        let other = try makeFixture(clones: [])
+        let repo = original.clones["client"]!
+        let head = try bareHead(original.origin)
+        let otherHead = try bareHead(other.origin)
+        let sentinel = original.root.appendingPathComponent("unexpected-snapshot")
+        let noSnapshot = "touch \(quote(sentinel.path))"
+        for url in ["git@host.invalid:user/d.git", "ssh://git@host.invalid:2222/team/d.git",
+                    "https://host.invalid:443/team/d.git"] {
+            _ = try git(["remote", "set-url", "origin", url], at: repo)
+            try expect(SyncManager.configuredRemote(in: repo.path) == url, "valid remote rejected")
+        }
+        for url in ["https://secret@host.invalid/x", "http://host.invalid/x", "ext::fixture",
+                    "host::fixture", "https://host.invalid/x?private", "file://host.invalid/x"] {
+            _ = try git(["remote", "set-url", "origin", url], at: repo)
+            try expect(SyncManager.configuredRemote(in: repo.path) == nil, "ambiguous remote accepted")
+        }
+        _ = try git(["remote", "set-url", "origin", original.origin.path], at: repo)
+        _ = try git(["config", "--add", "remote.origin.url", other.origin.path], at: repo)
+        try expect(SyncManager.configuredRemote(in: repo.path) == nil, "multiple fetch addresses accepted")
+        _ = try git(["config", "--replace-all", "remote.origin.url", original.origin.path], at: repo)
+        _ = try git(["config", "remote.origin.pushurl", other.origin.path], at: repo)
+        let split = try synchronize(repo: repo, deviceID: "test", shell: noSnapshot)
+        try expect(split.code == .invalidRepository, "different push destination accepted")
+        _ = try git(["config", "--add", "remote.origin.pushurl", original.origin.path], at: repo)
+        let multiple = try synchronize(repo: repo, deviceID: "test", shell: noSnapshot)
+        try expect(multiple.code == .invalidRepository, "multiple push destinations accepted")
+        _ = try git(["config", "--unset-all", "remote.origin.pushurl"], at: repo)
+        let rewrite = "url.\(other.origin.path).insteadOf"
+        _ = try git(["config", rewrite, original.origin.path], at: repo)
+        let replaced = try synchronize(repo: repo, deviceID: "test", shell: noSnapshot)
+        try expect(replaced.code == .invalidRepository, "Git URL rewrite changed the recipient")
+        try expect(!FileManager.default.fileExists(atPath: sentinel.path), "checked the address too late")
+        _ = try git(["config", "--unset-all", rewrite], at: repo)
+        let changed = try synchronize(repo: repo, deviceID: "test", shell: """
+        /usr/bin/git config remote.origin.url \(quote(other.origin.path)) || exit 1
+        printf '{}' >test.json
+        """)
+        try expect(changed.code == .invalidRepository, "destination changed before push")
+        let final = try bareHead(original.origin)
+        let finalOther = try bareHead(other.origin)
+        try expect(head == final && otherHead == finalOther, "an unapproved push reached a remote")
+    }
+
+    private static func testSyncProcessesDoNotInheritProviderSecrets() throws {
+        let fixture = try makeFixture(clones: ["client"])
+        let repo = fixture.clones["client"]!
+        let names = ["TOKEI_ZED_ACCESS_TOKEN", "GITHUB_TOKEN", "SUB2API_API_KEY",
+                     "OPENAI_API_KEY", "TOKEI_MINIMAX_API_KEY", "PYTHONPATH", "ZDOTDIR"]
+        let prior = ProcessInfo.processInfo.environment
+        defer { for name in names { restoreEnvironment(name, prior[name]) } }
+        for name in names { setenv(name, "only-a-fixture", 1) }
+        let result = try synchronize(repo: repo, deviceID: "env", shell: """
+        if /usr/bin/env | /usr/bin/grep -q 'only-a-fixture'; then exit 42; fi
+        printf '{}' >env.json
+        """)
+        try expect(result.succeeded, "sync inherited an unrelated variable or failed: \(result.output)")
     }
 
     private static func testPeerLoaderReportsBadFilesIndependently() throws {

@@ -34,6 +34,9 @@ async fn run_collector(
     if window.label() != panel::LABEL {
         return Err("Usage collection belongs to the main window".into());
     }
+    if !collector::panel_args_allowed(&args) {
+        return Err("Unsupported collector operation".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let credentials = store::collector_credentials(&args);
         collector::run(&app, &args, &credentials)
@@ -52,11 +55,14 @@ async fn run_collector_raw(
     if window.label() != panel::LABEL {
         return Err("Diagnostics belong to the main window".into());
     }
+    if args != ["--json", "--no-sync-snapshot", "--local-only"] {
+        return Err("Diagnostics require a local-only collection".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         collector::run_raw(
             &app,
             &args,
-            &store::collector_credentials(&args),
+            &store::CollectorCredentials::default(),
             std::time::Duration::from_secs(8),
         )
     })

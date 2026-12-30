@@ -1,6 +1,6 @@
 //! The only data allowed to leave Tokei's own Doubao WebView.
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -222,7 +222,7 @@ pub fn write_cache(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
 
 #[cfg(not(windows))]
 fn private_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
+    let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {

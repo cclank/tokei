@@ -609,7 +609,7 @@ final class DataLoader {
         // Large first-time indexes may need several minutes; cached UI remains available.
         let result = runScriptRaw(args: args, timeout: 600, readOutput: readOutput)
         guard !result.timedOut, result.exitCode == 0 else {
-            fputs("Tokei script failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n\(result.stderr)\n", stderr)
+            fputs("Tokei script failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n", stderr)
             return nil
         }
         let data = result.stdoutData
@@ -768,10 +768,10 @@ final class DataLoader {
 
     static func writeSyncSnapshot(_ completion: @escaping (Bool) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            let result = runScriptRaw(args: ["--write-sync"], timeout: 120)
+            let result = runScriptRaw(args: ["--write-sync", "--local-only"], timeout: 120)
             let ok = !result.timedOut && result.exitCode == 0
             if !ok {
-                fputs("Tokei sync snapshot failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n\(result.stderr)\n", stderr)
+                fputs("Tokei sync snapshot failed: exit=\(result.exitCode) timeout=\(result.timedOut)\n", stderr)
             }
             DispatchQueue.main.async { completion(ok) }
         }
@@ -830,7 +830,7 @@ final class DataLoader {
         "device_id": device_id,
         "sync_dir": sync_dir,
     }
-    raise SystemExit(module.write_sync_snapshot())
+    raise SystemExit(module.write_sync_snapshot(local_only=True))
     """
 
     static func syncSnapshotCommand(deviceID: String, syncDir: String) -> SyncCommand {
@@ -839,7 +839,7 @@ final class DataLoader {
             return SyncCommand(
                 executable: "/usr/bin/env",
                 arguments: [
-                    "python3", "-c", syncSnapshotPython,
+                    "python3", "-I", "-B", "-c", syncSnapshotPython,
                     scriptPath, deviceID, syncDir, claudeQuota,
                 ],
                 supervisorExecutable: "/usr/bin/env",
@@ -849,7 +849,7 @@ final class DataLoader {
         return SyncCommand(
             executable: pythonPath,
             arguments: [
-                "-c", syncSnapshotPython,
+                "-I", "-B", "-c", syncSnapshotPython,
                 scriptPath, deviceID, syncDir, claudeQuota,
             ],
             supervisorExecutable: pythonPath
@@ -869,9 +869,12 @@ final class DataLoader {
             proc.arguments = ["-c", scriptLauncherPython, scriptPath] + args
         }
         var environment = ProcessInfo.processInfo.environment
-        let projectsOnly = args.first == "--projects"
-        let yearReview = args.first == "--dashboard" && args.count == 3 && args[1] == "--period"
-            && args[2].count == 4 && args[2].allSatisfy(\.isNumber)
+        let yearReview = args.first == "--dashboard" &&
+            (args.count == 3 || (args.count == 4 && args.last == "--separate-cursor")) &&
+            args[1] == "--period" && args[2].utf8.count == 4 && args[2].utf8.allSatisfy { (48...57).contains($0) }
+        let liveJSON = args.contains("--json") &&
+            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity"
+                || $0 == "--force-antigravity-quota" }
         let historyOnly = args.first == "--remove-antigravity-account" || args.first == "--clear-antigravity-history"
         let ledgerOnly = args.contains("--date-range") || yearReview || historyOnly
         if ledgerOnly {
@@ -881,33 +884,40 @@ final class DataLoader {
         } else {
             let deepSeekSessions = prepareDeepSeekHarnessSessions()
             environment["TOKEI_DSH_DECOMPRESSED_DIR"] = deepSeekSessions.path
-            let grokBotHelper = GrokBotHelperManager.resolvedHelperURL()?.path
+            let grokBotHelper = liveJSON ? GrokBotHelperManager.resolvedHelperURL()?.path : nil
             environment["TOKEI_GROK_BOT_HELPER"] = grokBotHelper
             environment["TOKEI_GROK_BOT_HELPER_BLOCKED"] =
                 grokBotHelper == nil || GrokBotHelperManager.isBackgroundAccessBlocked ? "1" : "0"
-            if !projectsOnly, let json = nativeClaudeQuotaJSON() {
+            if liveJSON, let json = nativeClaudeQuotaJSON() {
                 environment["TOKEI_CLAUDE_QUOTA_JSON"] = json
             } else {
                 environment.removeValue(forKey: "TOKEI_CLAUDE_QUOTA_JSON")
             }
         }
         let localOnly = ledgerOnly || args.contains("--local-only")
-        let openCodeGoLookup = args.contains("--json") &&
-            args.allSatisfy { $0 == "--json" || $0 == "--no-sync-snapshot" || $0 == "--stream-antigravity"
-                || $0 == "--force-antigravity-quota" }
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_API_KEY")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_QUOTA")
         environment.removeValue(forKey: "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE")
         environment.removeValue(forKey: "TOKEI_PROVIDER_KEYS_STDIN")
-        if !openCodeGoLookup {
+        if !liveJSON {
             environment["TOKEI_OPENCODE_GO_QUOTA"] = "0"
         }
-        if !localOnly && !projectsOnly {
-            for (key, value) in ProviderCredentialStore.environmentOverrides() {
-                environment[key] = value
-            }
+        // Do not pass the provider keyring to other modes or through the process environment.
+        var keys = [String: String]()
+        for name in ["SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY",
+                     "TOKEI_ZED_USER_ID", "TOKEI_ZED_ACCESS_TOKEN"] {
+            if let value = environment.removeValue(forKey: name), liveJSON { keys[name] = value }
         }
-        if !localOnly && !projectsOnly {
+        var input: (Pipe, Data)?
+        if !localOnly && liveJSON {
+            keys.merge(ProviderCredentialStore.environmentOverrides()) { _, stored in stored }
+            if !keys.isEmpty, let data = try? JSONEncoder().encode(keys), data.count <= 64 * 1024 {
+                let pipe = Pipe()
+                input = (pipe, data)
+                proc.standardInput = pipe
+                environment["TOKEI_HOST"] = "macos"
+                environment["TOKEI_PROVIDER_KEYS_STDIN"] = "1"
+            }
             environment["TOKEI_ANTIGRAVITY_HISTORY"] = UserDefaults.standard.bool(
                 forKey: AntigravityRecoveryNotifier.historyKey) ? "1" : "0"
         }
@@ -924,6 +934,14 @@ final class DataLoader {
                                 elapsed: Date().timeIntervalSince(started), timedOut: false)
         }
 
+        if let (pipe, data) = input {
+            let writer = pipe.fileHandleForWriting
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            DispatchQueue.global(qos: .utility).async {
+                defer { try? writer.close() }
+                try? writer.write(contentsOf: data)
+            }
+        }
         var timedOut = false
         let killer = DispatchWorkItem {
             if proc.isRunning {

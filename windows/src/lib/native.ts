@@ -6,7 +6,8 @@ import { L } from "./i18n";
 export async function readTokeiFile(name: string): Promise<string | null> {
   if (!inTauri) {
     // 浏览器调界面：vite 开发中间件只读地给一份。
-    const response = await fetch(`/__tokei/file?name=${encodeURIComponent(name)}`).catch(() => null);
+    const response = await fetch(`/__tokei/file?name=${encodeURIComponent(name)}`,
+      { headers: { "X-Tokei-Dev": "1" } }).catch(() => null);
     return response?.ok ? response.text() : null;
   }
   return (await call<string | null>("read_tokei_file", { name })) ?? null;

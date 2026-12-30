@@ -7,7 +7,7 @@ import { getRange, type TokenModelStat, type TokenUsageRange, type Usage } from 
 import { HeatmapSection } from "./dashboard/Heatmap";
 import { cachedDashboard, loadDashboard, useDashboardVersion } from "./dashboard/repository";
 import { FaintDivider, ModelSection, ProjectsSection, ProviderModelSection } from "./dashboard/Sections";
-import { DashboardStyles } from "./dashboard/styles";
+import "./dashboard/styles.css";
 import { rangeKeyFor, type DashboardPayload, type ModelCost, type WrappedPeriod } from "./dashboard/types";
 import { WrappedView } from "./dashboard/Wrapped";
 import YearEntry, { type OpenYear } from "./dashboard/year/Entry";
@@ -84,7 +84,6 @@ export default function DashboardPage({ onOpenYear }: { onOpenYear: OpenYear }) 
   if (!base) {
     return (
       <>
-        <DashboardStyles />
         <YearEntry open={onOpenYear} />
         <div style={{ height: 200, display: "grid", placeItems: "center" }}>
           <span className="spinner" />
@@ -100,7 +99,6 @@ export default function DashboardPage({ onOpenYear }: { onOpenYear: OpenYear }) 
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
-      <DashboardStyles />
       <YearEntry open={onOpenYear} known={base.wrapped_years} />
       {wrapped.total_tokens > 0 && <WrappedView data={wrapped} period={period} onPeriodChange={changePeriod} />}
       {models.length > 0 && (

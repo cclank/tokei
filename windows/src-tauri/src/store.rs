@@ -37,14 +37,10 @@ pub fn tokei_dir() -> Result<PathBuf, String> {
 }
 
 fn checked_name(name: &str) -> Result<&str, String> {
-    let ok = !name.is_empty()
-        && name.len() <= 80
-        && !name.starts_with('.')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
+    if matches!(name, "windows-ui.json" | "windows-usage-preview.json" | "quota_detail.json" | "quota_history.json") {
         Ok(name)
     } else {
-        Err(format!("不允许的文件名：{name}"))
+        Err("不允许的文件名".into())
     }
 }
 
@@ -53,9 +49,19 @@ fn atomic_write(path: &PathBuf, content: &[u8]) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{}.tmp-{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
     {
-        let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(content).map_err(|e| e.to_string())?;
-        file.sync_all().ok();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+        if let Err(err) = file.write_all(content).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
     }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -66,6 +72,9 @@ fn atomic_write(path: &PathBuf, content: &[u8]) -> Result<(), String> {
 #[tauri::command]
 pub fn read_tokei_file(name: String) -> Result<Option<String>, String> {
     let path = tokei_dir()?.join(checked_name(&name)?);
+    if path.is_symlink() {
+        return Err("不读取链接文件".into());
+    }
     match fs::read(&path) {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -91,9 +100,31 @@ fn read_config() -> Result<Map<String, Value>, String> {
     }
 }
 
+// Preferences are exposed to the panel. Paths, sync settings and legacy keys stay native.
+fn panel_setting(key: &str, value: &Value) -> bool {
+    match key {
+        "zai_region" => matches!(value.as_str(), Some("global" | "bigmodel-cn")),
+        "sub2api_base_url" => value.as_str().is_some_and(|s| {
+            !s.contains(['@', '?', '#']) && !s.chars().any(char::is_control)
+        }),
+        "share_basic_activity" | "qoder_ide_enabled" | "antigravity_quota_enabled"
+        | "devin_quota_enabled" | "minimax_quota_enabled" | "cursor_quota_enabled"
+        | "zed_quota_enabled" | "kiro_quota_enabled" | "sub2api_quota_enabled"
+        | "zai_quota_enabled" | "claude_cli_quota_enabled" | "grok_live_quota_enabled"
+        | "grok_bot_quota_enabled" | "qwenwork_quota_enabled" | "doubaowork_quota_enabled"
+        | "opencode_go_quota_enabled" => value.is_boolean(),
+        _ => false,
+    }
+}
+
+fn panel_config(mut config: Map<String, Value>) -> Value {
+    config.retain(|key, value| panel_setting(key, value));
+    Value::Object(config)
+}
+
 #[tauri::command]
 pub fn read_tokei_config() -> Value {
-    Value::Object(read_config().unwrap_or_default())
+    panel_config(read_config().unwrap_or_default())
 }
 
 /// 按键合并：值为 null 的键删掉，其余覆盖；没提到的键原样保留。
@@ -102,6 +133,9 @@ pub fn update_tokei_config(patch: Map<String, Value>) -> Result<Value, String> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut config = read_config()?;
     for (key, value) in patch {
+        if !panel_setting(&key, &value) && !(value.is_null() && key == "sub2api_base_url") {
+            return Err("不允许修改该配置".into());
+        }
         if value.is_null() {
             config.remove(&key);
         } else {
@@ -110,7 +144,7 @@ pub fn update_tokei_config(patch: Map<String, Value>) -> Result<Value, String> {
     }
     let text = serde_json::to_string_pretty(&Value::Object(config.clone())).map_err(|e| e.to_string())?;
     atomic_write(&tokei_dir()?.join("config.json"), text.as_bytes())?;
-    Ok(Value::Object(config))
+    Ok(panel_config(config))
 }
 
 fn check_provider(provider: &str) -> Result<(), String> {
@@ -219,67 +253,69 @@ pub(crate) struct CollectorCredentials {
 
 /// Read credentials for the current collector invocation.
 pub(crate) fn collector_credentials(args: &[String]) -> CollectorCredentials {
-    if args.iter().any(|arg| arg == "--local-only") || crate::collector::is_wrapped_year(args) {
+    if !opencode_go_live_json(args) {
         return CollectorCredentials::default();
     }
-    let go_live_json = opencode_go_live_json(args);
+    let config = read_config().unwrap_or_default();
+    let opencode_go_enabled = opencode_go_enabled(&config);
+    let enabled = SECRETS
+        .iter()
+        .filter(|(provider, _)| {
+            let env = format!("TOKEI_{}_QUOTA", provider.to_ascii_uppercase());
+            match std::env::var(env).as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => config.get(&format!("{provider}_quota_enabled")).and_then(Value::as_bool)
+                    == Some(true),
+            }
+        })
+        .collect::<Vec<_>>();
+    if enabled.is_empty() {
+        return CollectorCredentials { opencode_go_enabled, ..Default::default() };
+    }
     #[cfg(target_os = "linux")]
-    {
-        if !args.iter().any(|arg| arg == "--json") {
-            return CollectorCredentials::default();
-        }
-        let config = read_config().unwrap_or_default();
-        let opencode_go_enabled = go_live_json && opencode_go_enabled(&config);
-        let enabled = SECRETS
-            .iter()
-            .filter(|(provider, _)| {
-                let env = format!("TOKEI_{}_QUOTA", provider.to_ascii_uppercase());
-                match std::env::var(env).as_deref() {
-                    Ok("0") => false,
-                    Ok("1") => true,
-                    _ => config.get(&format!("{provider}_quota_enabled")).and_then(Value::as_bool)
-                        == Some(true),
-                }
-            })
-            .collect::<Vec<_>>();
-        if enabled.is_empty() {
-            return CollectorCredentials { opencode_go_enabled, ..Default::default() };
-        }
-        let service = linux_secret_service().ok();
-        let keys = enabled
-            .into_iter()
-            .filter_map(|(provider, name)| {
-                let value = service
-                    .as_ref()
-                    .and_then(|service| linux_secret_value(service, provider).ok().flatten())
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
-                Some((name.to_string(), value))
-            })
-            .collect();
-        CollectorCredentials { keys, opencode_go_enabled }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let opencode_go_enabled =
-            go_live_json && read_config().is_ok_and(|config| opencode_go_enabled(&config));
-        let keys = SECRETS
-            .iter()
-            .filter_map(|(provider, name)| {
-                let value = keyring::Entry::new(KEYRING_SERVICE, provider)
-                    .and_then(|entry| entry.get_password())
-                    .ok()
-                    .filter(|value| !value.is_empty())?;
-                Some((name.to_string(), value))
-            })
-            .collect();
-        CollectorCredentials { keys, opencode_go_enabled }
-    }
+    let service = linux_secret_service().ok();
+    let keys = enabled
+        .into_iter()
+        .filter_map(|(provider, name)| {
+            #[cfg(target_os = "linux")]
+            let stored = service
+                .as_ref()
+                .and_then(|service| linux_secret_value(service, provider).ok().flatten());
+            #[cfg(not(target_os = "linux"))]
+            let stored = keyring::Entry::new(KEYRING_SERVICE, provider)
+                .and_then(|entry| entry.get_password())
+                .ok();
+            let value = stored
+                .filter(|value| !value.is_empty())
+                .or_else(|| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
+            Some((name.to_string(), value))
+        })
+        .collect();
+    CollectorCredentials { keys, opencode_go_enabled }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_only_sees_reviewed_files_and_settings() {
+        for name in ["usage.30s.py", "ledger.json", "config.json", "../windows-ui.json", "private.json"] {
+            assert!(checked_name(name).is_err());
+        }
+        assert!(checked_name("quota_history.json").is_ok());
+        let config = serde_json::json!({
+            "share_basic_activity": false, "sub2api_api_key": "fixture",
+            "grok_live_quota_enabled": "unexpected", "sub2api_base_url": "https://u:p@tokei.invalid"
+        });
+        assert_eq!(panel_config(config.as_object().unwrap().clone()), serde_json::json!({"share_basic_activity": false}));
+        for args in [vec!["--quota-detail"], vec!["--json", "--no-sync-snapshot", "--local-only"],
+                     vec!["--dashboard", "--period", "2026", "--separate-cursor"]] {
+            let credentials = collector_credentials(&args.into_iter().map(String::from).collect::<Vec<_>>());
+            assert!(credentials.keys.is_empty() && !credentials.opencode_go_enabled);
+        }
+    }
 
     #[test]
     fn opencode_go_accepts_only_live_json_modes() {
@@ -311,7 +347,12 @@ mod linux_tests {
         assert_eq!(std::env::var("TOKEI_TEST_LINUX_KEYRING").as_deref(), Ok("1"));
         set_secret("sub2api".into(), "synthetic-enabled-key".into()).unwrap();
         set_secret("zai".into(), "synthetic-disabled-key".into()).unwrap();
-        let config = serde_json::json!({"sub2api_quota_enabled": true, "zai_quota_enabled": false});
+        // The test enables Go below. Reset it when reusing a disposable test home.
+        let config = serde_json::json!({
+            "sub2api_quota_enabled": true,
+            "zai_quota_enabled": false,
+            "opencode_go_quota_enabled": false,
+        });
         update_tokei_config(config.as_object().unwrap().clone()).unwrap();
 
         let refresh = vec!["--json".into()];

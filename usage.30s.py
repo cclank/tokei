@@ -1476,12 +1476,13 @@ def _scan_shard_payloads(key, value, *, summary=False, reusable=None):
 
 # The dashboard and project trail share these session fields.
 _DAY_VIEW_FIELDS = {"claude": ("proj", "days", "day_hours", "desktop_source", "route_log_sig",
-                              "settlements"),
+                              "settlements", "held", "proved", "ceded"),
                     "codex": ("proj", "days")}
 
 
 # Increment the view version when Claude deduplication or aggregation changes.
-_CLAUDE_QUOTA_VIEW = "quota-claude-v2"
+# v3 orders equal copies by path and records which requests each transcript holds.
+_CLAUDE_QUOTA_VIEW = "quota-claude-v3"
 
 
 def _claude_view_zone():
@@ -2085,7 +2086,7 @@ def ledger_flush():
                     # old mixed day before source merging can recreate its remainder.
                     stored[dk] = day
                 elif day.get("_sources") is not None:
-                    stored[dk] = _ledger_merge_sources(kept, day["_sources"], tool)
+                    stored[dk] = _ledger_merge_sources(kept, day["_sources"], tool, lock_fd is not None)
                     for key in ("projects", "sessions"):
                         if isinstance(day.get(key), list):
                             stored[dk][key] = sorted(set(stored[dk].get(key) or []) | set(day[key]))
@@ -2343,8 +2344,11 @@ def _codex_legacy_day(day):
     return day
 
 
-def _ledger_merge_sources(kept, current, tool=None):
-    """Retain absent sources and replace known sources, never max the whole day."""
+def _ledger_merge_sources(kept, current, tool=None, locked=True):
+    """Retain absent sources and replace known sources, never max the whole day.
+
+    locked is False when the ledger lock could not be taken: no request may then
+    move between Claude sources."""
     kept = kept or {}
     sources = dict(kept.get("_sources") or {})
     if "_sources" not in kept and kept:
@@ -2359,7 +2363,12 @@ def _ledger_merge_sources(kept, current, tool=None):
     # a rebuilt scan cache cannot promote a surviving copy to a new request.
     mirrors = ({alias: owner for owner, row in sources.items()
                 for alias in row.get("_claude_mirrors", {})} if tool == "claude" else {})
+    handed, refused = (_claude_handovers(sources, current, mirrors, locked=locked)
+                       if tool == "claude" else ((), ()))
     for source, snapshot in current.items():
+        if source in refused:
+            continue  # Keep both halves of an unproven transfer as they were.
+        ceded = source in handed
         if tool == "claude" and (mirrors or "_claude_mirrors" in snapshot):
             incoming = snapshot.get("_claude_mirrors", {})
             owner = mirrors.get(source, source)
@@ -2379,7 +2388,7 @@ def _ledger_merge_sources(kept, current, tool=None):
             tool in ("codex", "codex_reserve")
             and snapshot.get("_accounting_version", 0) >= _CODEX_ACCOUNTING_VERSION
         )
-        if (authoritative_codex_source or _ledger_source_preferred(snapshot, sources.get(source))
+        if (authoritative_codex_source or ceded or _ledger_source_preferred(snapshot, sources.get(source))
                 or (tool == "claude" and _claude_reassigned(snapshot, sources[source]))):
             sources[source] = snapshot
     # A fully reconstructed token remainder has no remaining token-priced cost.
@@ -2401,9 +2410,13 @@ def _ledger_merge_sources(kept, current, tool=None):
             sources["legacy"] = _codex_legacy_day(sources["legacy"])
     result = {}
     for snapshot in sources.values():
+        if tool == "claude" and ("_claude_held" in snapshot or "_claude_ceded" in snapshot):
+            # Marks are compared, never added up: a damaged one must not stop the merge.
+            snapshot = {key: value for key, value in snapshot.items()
+                        if key not in ("_claude_held", "_claude_ceded")}
         result = _ledger_values(result, snapshot)
-    result.pop("_claude_mirrors", None)
-    result.pop("_claude_settled", None)
+    for field in ("_claude_mirrors", *_CLAUDE_SOURCE_EVIDENCE):
+        result.pop(field, None)
     result["_sources"] = sources
     return result
 
@@ -3188,9 +3201,19 @@ def _prefer_claude_event(candidate, existing, source, existing_source):
         return candidate_cost > existing_cost
     if candidate.get("wf", 0) != existing.get("wf", 0):
         return candidate.get("wf", 0) > existing.get("wf", 0)
-    # A cache rebuild can enumerate the same two transcripts in either order.
-    return (candidate.get("timestamp") or "", source, candidate.get("line", 0)) < (
-        existing.get("timestamp") or "", existing_source, existing.get("line", 0))
+    # A cache rebuild can enumerate the same two transcripts in either order, and a
+    # cached timestamp keeps the zone it was parsed in. Order equal copies by their
+    # instant, then by path: never by the formatted time.
+    at, existing_at = candidate.get("timestamp"), existing.get("timestamp")
+    if at != existing_at:
+        at, existing_at = _claude_event_instant(candidate), _claude_event_instant(existing)
+    return (at, source, candidate.get("line", 0)) < (
+        existing_at, existing_source, existing.get("line", 0))
+
+
+def _claude_event_instant(event):
+    epoch = _claude_event_epoch(event)
+    return -math.inf if epoch is None else epoch
 
 
 def _dedupe_claude_events(file_events, on_mirror=None):
@@ -3214,6 +3237,15 @@ def _dedupe_claude_events(file_events, on_mirror=None):
             if not chosen.get("request_id") and request_id:
                 chosen = dict(chosen, request_id=request_id)
             selected[index] = (owner, chosen)
+        elif (source != existing_source and _claude_movable(event) and _claude_movable(existing)
+                and _claude_copy_item(event) == _claude_copy_item(existing)):
+            # Equal copies belong to the smaller path, whichever of them is priced:
+            # resolving a route later must not move the request. Keep the better record,
+            # and on equal fees the one whose route is resolved.
+            chosen, other = (event, existing) if prefer else (existing, event)
+            if _is_group_model(chosen.get("model")) and not _is_group_model(other.get("model")):
+                chosen = other
+            selected[index] = (min(source, existing_source), chosen)
         elif prefer:
             selected[index] = (source, event)
 
@@ -3331,19 +3363,122 @@ def _claude_subagent_parent(path):
     return prefix + session + ".jsonl" if marker else None
 
 
-def _claude_reassigned(snapshot, kept):
-    """A new child can replace a previously inferred charge, never an unrelated message."""
+def _claude_settled_extra(snapshot, kept):
+    """Child usage proven since the retained snapshot: an inferred charge may drop by this much."""
     new = snapshot.get("_claude_settled")
     if not new or snapshot.get("_accounting_version") != kept.get("_accounting_version"):
-        return False
+        return 0
     old = kept.get("_claude_settled", {})
     if not isinstance(old, dict) or not isinstance(new, dict) or not old.keys() <= new.keys():
-        return False
+        return 0
     if any(not isinstance(row, dict) or type(row.get("credit")) is not int
            for group in (old, new) for row in group.values()):
-        return False
-    extra = sum(row["credit"] for row in new.values()) - sum(row["credit"] for row in old.values())
+        return 0
+    return max(0, sum(row["credit"] for row in new.values()) - sum(row["credit"] for row in old.values()))
+
+
+def _claude_reassigned(snapshot, kept):
+    """A new child can replace a previously inferred charge, never an unrelated message."""
+    extra = _claude_settled_extra(snapshot, kept)
     return extra > 0 and _claude_event_total(kept) - _claude_event_total(snapshot) <= extra
+
+
+# Device-local evidence on a Claude source/day. Never part of a total or a sync snapshot.
+_CLAUDE_SOURCE_EVIDENCE = ("_claude_settled", "_claude_held", "_claude_ceded")
+
+
+def _claude_mark(value):
+    """A stored mark whose parts all have the expected type, or None: a damaged one proves nothing."""
+    if (isinstance(value, dict) and type(value.get("n")) is int and type(value.get("m")) is int
+            and value["n"] >= 0 and value["m"] >= 0 and isinstance(value.get("id"), str)
+            and isinstance(value.get("out", ""), str)):
+        return value
+    return None
+
+
+def _claude_handovers(kept, current, mirrors=(), strict=True, locked=True):
+    """Which sources may give requests up because they moved to another transcript.
+
+    The transcript with the smallest path owns a copied request. A source that the
+    ledger credited earlier presents `_claude_ceded`: the mark of the retained snapshot
+    it gives the requests up from, the tokens it still holds of them, and the tokens
+    each new owner receives. Every snapshot's `_claude_held` mark states how many of
+    its tokens are credited requests. The proof is accepted only when all of this holds:
+    - it names exactly the retained mark, so the retained request list is unchanged;
+    - the requests it still holds and the ones it cedes add up exactly to the ones
+      it held, so a request it lost earlier, or gained since, cannot pay for a loss;
+    - the rest of the snapshot (inferred side usage) did not shrink, except by
+      newly settled child usage, so no request can pay for that either;
+    - every recipient is stored in the same merge, under the ledger lock, and would
+      be accepted without the tokens it receives: a copy cannot pay for usage the
+      recipient itself lost. Tokens that the recipient's own retained mark already
+      credits to it are not new to it (`had`): only such a proven duplicate lets the
+      sources involved add up to less. Every recipient must be large enough to
+      contain what any one holder cedes to it.
+
+    Returns (allowed, refused). With strict, every source named by a refused proof
+    is refused as well, so neither half of a transfer is stored alone. Without it,
+    only a recipient that fails the last condition is.
+    """
+    def proof_of(source):
+        proof = current[source].get("_claude_ceded")
+        return proof if isinstance(proof, dict) and isinstance(proof.get("to"), dict) else None
+
+    def proven(source):
+        row, old, proof = current[source], kept[source], proof_of(source)
+        mark, held, to = _claude_mark(old.get("_claude_held")), _claude_mark(row.get("_claude_held")), proof["to"]
+        if mark is None or held is None or type(proof.get("n")) is not int:
+            return False
+        amounts = (*to.values(), proof.get("keep"))
+        if (any(mark.get(key) != proof.get(key) for key in ("n", "id", "out"))
+                or row.get("_accounting_version") != old.get("_accounting_version")
+                or any(type(amount) is not int or amount < 0 for amount in amounts)
+                # Desktop mirrors are stored under another source ID.
+                or any(name in mirrors or "_claude_mirrors" in current.get(name, ())
+                       for name in (source, *to))):
+            return False
+        rest = _claude_event_total(old) - mark["m"]
+        rest_now = _claude_event_total(row) - held["m"]
+        return (proof["keep"] + sum(to.values()) == mark["m"] and proof["keep"] <= held["m"]
+                and rest >= 0 and rest_now >= max(0, rest - _claude_settled_extra(row, old)))
+
+    # A proof that cedes something decides whether its snapshot is stored at all,
+    # even when the snapshot is not lower: it may cede a request that has no tokens.
+    claims = {source for source in current
+              if (proof_of(source) or {}).get("to") and isinstance(kept.get(source), dict)
+              and current[source] != kept[source]}
+    # Without the lock another collector can write between this read and the write.
+    allowed = {source for source in claims if locked and proven(source)}
+
+    def takes(name):
+        row, old = current[name], kept.get(name)
+        # Whatever else it shows, it must be large enough to contain what any one holder cedes to it.
+        if any(proof_of(source)["to"].get(name, 0) > _claude_event_total(row) for source in claims):
+            return False
+        if old is None or name in claims:
+            return name not in claims or name in allowed
+        mark, new = _claude_mark(old.get("_claude_held")), 0
+        for source in claims:
+            proof = proof_of(source)
+            had = (proof.get("had") or {}).get(name) if name in proof["to"] else None
+            new += proof["to"].get(name, 0)
+            if (isinstance(had, dict) and mark and type(had.get("t")) is int
+                    and 0 <= had["t"] <= proof["to"][name]
+                    and all(mark.get(key) == had.get(key) for key in ("n", "id", "out"))):
+                new -= had["t"]
+        own = dict(row, **{"in": row.get("in", 0) - new})
+        return _ledger_source_preferred(own, old) or _claude_reassigned(own, old)
+
+    blocked = set()
+    while claims:
+        blocked = {name for source in claims - allowed for name in proof_of(source)["to"]
+                   if name in current and (strict or not takes(name))}
+        valid = {source for source in allowed if source not in blocked and all(
+            name in current and name not in blocked and takes(name) for name in proof_of(source)["to"])}
+        if valid == allowed:
+            break
+        allowed = valid
+    return allowed, (claims - allowed) | blocked
 
 
 def _claude_settle_side(entry, retained, source_id, line, at, model, spent, side, child):
@@ -3940,7 +4075,181 @@ def _claude_related_sources(links, changed=None):
     return related
 
 
-def _claude_selected_runs(fc, related, on_mirror=None):
+def _claude_copy_item(event, epoch=None):
+    """One request as a ledger mark sees it: stable IDs, instant, class and billing counters.
+
+    The instant is absolute. The zone its timestamp was parsed in, the path, the
+    resolved model and the computed price can all change without the request changing.
+    """
+    if epoch is None:
+        epoch = _claude_event_epoch(event)
+    return json.dumps(
+        [event.get("mid"), event.get("request_id"), None if event.get("mid") else event.get("event_id"),
+         None if epoch is None else round(epoch * 1000000),
+         bool(event.get("sidechain")), bool(event.get("desktop")),
+         *(int(event.get(key) or 0) for key in ("in", "out", "cr", "cw")),
+         event.get("cw5"), event.get("cw1"), int(event.get("ws") or 0), int(event.get("wf") or 0),
+         bool(event.get("fast"))], separators=(",", ":")).encode()
+
+
+def _claude_movable(event):
+    """Only a primary request with both IDs can move between transcripts."""
+    return bool(event.get("mid") and event.get("request_id")
+                and not event.get("sidechain") and not event.get("desktop"))
+
+
+def _claude_prefix_id(items):
+    """Digest of an ordered request list. Reveals neither IDs nor amounts."""
+    digest = hashlib.sha256()
+    for item in items:
+        digest.update(item)
+    return digest.hexdigest()[:32]
+
+
+def _claude_spans(flags):
+    """Set positions as "start-end" spans with an exclusive end: short for a copied block."""
+    spans, start = [], None
+    for position, flag in enumerate((*flags, False)):
+        if flag and start is None:
+            start = position
+        elif not flag and start is not None:
+            spans.append(f"{start}-{position}")
+            start = None
+    return ",".join(spans)
+
+
+def _claude_span_positions(spans, limit):
+    """The positions _claude_spans encoded, or None for anything else."""
+    positions = set()
+    try:
+        for span in spans.split(",") if spans else ():
+            start, end = map(int, span.split("-"))
+            if not 0 <= start < end <= limit:
+                return None
+            positions.update(range(start, end))
+    except (AttributeError, ValueError):
+        return None
+    return positions
+
+
+def _claude_prefix_proof(rows, mark):
+    """How the requests a snapshot with this mark held are placed now, or None.
+
+    {"keep": tokens still credited here, "to": {owner path: tokens an equal copy owns}}.
+    None unless the marked prefix of the request list is unchanged, and every request
+    the snapshot was credited with is one or the other. A position it was not
+    credited with proves nothing, whoever owns it now. With nothing ceded it still
+    shows which requests the snapshot already held.
+    """
+    mark = _claude_mark(mark)
+    count = mark["n"] if mark else 0
+    if not 0 < count <= len(rows):
+        return None
+    if _claude_prefix_id([row[0] for row in rows[:count]]) != mark.get("id"):
+        return None
+    outside = _claude_span_positions(mark.get("out", ""), count)
+    if outside is None:
+        return None
+    to, held = {}, 0
+    for position, (_, owner, tokens, *_) in enumerate(rows[:count]):
+        if position in outside:
+            continue
+        if owner is False:
+            return None
+        held += tokens
+        if owner:
+            to[owner] = to.get(owner, 0) + tokens
+    if held != mark["m"]:
+        return None
+    return {"keep": held - sum(to.values()), "to": to}
+
+
+def _claude_retained_marks():
+    """{source: {day: mark}} as the ledger holds them now."""
+    marks = {}
+    for day, kept in _load_ledger().get("tools", {}).get("claude", {}).items():
+        for source, row in ((kept.get("_sources") or {}) if isinstance(kept, dict) else {}).items():
+            if isinstance(row, dict) and _claude_mark(row.get("_claude_held")):
+                marks.setdefault(source, {})[day] = row["_claude_held"]
+    return marks
+
+
+def _claude_day_rows(path, entry, owners, when):
+    """One transcript's requests by day, in file order: (item, owner, tokens, winner, key).
+
+    owner is None when the request is credited to this transcript, the owning path
+    when an equal copy in another transcript owns it (same IDs, instant, class and
+    counters, see _claude_movable), and False when it is not credited here for any
+    other reason. owners is None for a transcript that shares no request with another.
+    """
+    days = {}
+    for event in entry.get("events") or ():
+        if not isinstance(event, dict):
+            continue
+        key = _claude_event_dedup_key(event) if owners is not None else None
+        owner, winner = owners.get(key, (None, None)) if key is not None else (path, event)
+        if owner == path:
+            day, epoch = when.get(id(winner), (None, None))
+            row = (_claude_copy_item(event, epoch if winner is event else None), None,
+                   _claude_event_total(winner), winner, key)
+        else:
+            epoch = _claude_event_epoch(event)
+            day = None if epoch is None else _usage_local_time(epoch).date().isoformat()
+            item = _claude_copy_item(event, epoch)
+            moved = (owner is not None and _claude_movable(event) and _claude_movable(winner)
+                     and item == _claude_copy_item(winner))
+            row = (item, owner if moved else False, _claude_event_total(event), winner, key)
+        if day:
+            days.setdefault(day, []).append(row)
+    return days
+
+
+def _claude_copy_evidence(path, days, retained, built, index, received=()):
+    """What one transcript holds after deduplication, for each day.
+
+    held[day] marks its whole request list of that day in file order: the length
+    and digest, the positions it is not credited with, and the tokens of the ones
+    it is. ceded[day] lists, by owner, the requests that an equal copy elsewhere
+    owns: what the owner received, and their positions and tokens in both request
+    lists, so a snapshot that leaves some of them out can say which. On a day when
+    it cedes or receives such requests (received), proved[day] names a different
+    mark that the ledger retains now, with the proof of what became of the requests
+    under that mark when there is one (see _claude_prefix_proof).
+    retained is None for a transcript that shares no request with another one.
+    """
+    result = {"held": {}}
+    if retained is not None:
+        retained = retained.get(hashlib.sha256(os.path.basename(path).encode()).hexdigest(), {})
+    for day, rows in days.items():
+        mark = result["held"][day] = {"n": len(rows), "id": _claude_prefix_id([row[0] for row in rows]),
+                                      "m": sum(row[2] for row in rows if row[1] is None)}
+        out = _claude_spans(row[1] is not None for row in rows)
+        if out:
+            mark["out"] = out
+        moved = {}
+        for position, row in enumerate(rows):
+            if row[1]:
+                moved.setdefault(row[1], []).append((position, row))
+        old = retained.get(day) if retained and (moved or day in received) else None
+        if old and any(old.get(key) != mark.get(key) for key in ("n", "id", "out")):
+            result.setdefault("proved", {})[day] = dict(
+                {key: old[key] for key in ("n", "id", "out") if key in old},
+                **(_claude_prefix_proof(rows, old) or {}))
+        for name, group in moved.items():
+            total = {"days": {}, "hours": [0] * 24, "day_hours": {}, "dh": set(), "proj": None}
+            _accumulate_claude_run([row[3] for _, row in group], total)
+            if (name, day) not in index:
+                index[name, day] = {row[4]: position
+                                    for position, row in enumerate(built.get(name, {}).get(day, ()))}
+            result.setdefault("ceded", {}).setdefault(day, {})[name] = {
+                "tags": [hashlib.sha256(row[0]).hexdigest()[:16] for _, row in group],
+                "day": dict(total["days"][day], hours=total["day_hours"][day]),
+                "self": [position for position, _ in group], "each": [row[2] for _, row in group],
+                "at": [index[name, day].get(row[4], -1) for _, row in group]}
+    return result
+
+
+def _claude_selected_runs(fc, related, on_mirror=None, owners=None):
     if not related:
         for path in fc:
             yield path, None
@@ -3955,7 +4264,13 @@ def _claude_selected_runs(fc, related, on_mirror=None):
     for path in fc.keys() - related:
         by_path[path] = [placeholder]
     pairs = ((path, event) for path in fc for event in by_path.get(path, ()))
-    for path, run in groupby(_dedupe_claude_events(pairs, on_mirror), key=lambda pair: pair[0]):
+    winners = _dedupe_claude_events(pairs, on_mirror)
+    if owners is not None:
+        for path, event in winners:
+            key = _claude_event_dedup_key(event)
+            if key is not None:
+                owners[key] = (path, event)
+    for path, run in groupby(winners, key=lambda pair: pair[0]):
         yield path, [event for _, event in run] if path in related else None
 
 
@@ -3968,7 +4283,7 @@ def _claude_event_epoch(event):
     return (dt if dt.tzinfo is not None else dt.astimezone()).timestamp()
 
 
-def _accumulate_claude_run(events, aggregate):
+def _accumulate_claude_run(events, aggregate, when=None):
     quota_days = {}
     for event in events:
         epoch = _claude_event_epoch(event)
@@ -3977,6 +4292,8 @@ def _accumulate_claude_run(events, aggregate):
         local = _usage_local_time(epoch)
         hour = local.hour
         day_key = local.date().isoformat()
+        if when is not None:
+            when[id(event)] = (day_key, epoch)
         # Quota runs contain only live events. The historical views also add the
         # retained child on its original day, so apply the cap before aggregation.
         amount = event["in"] + event["out"] + event["cr"] + event["cw"]
@@ -4015,9 +4332,10 @@ def _accumulate_claude_run(events, aggregate):
 def _aggregate_claude_events(fc, previous=None, reused=None, related=None, on_mirror=None):
     view = {}
     aggregates = {}
+    owners, when, built = {}, {}, {}
     if related is None:
         related = _claude_related_sources({p: _claude_source_links(p, e) for p, e in fc.items()})
-    for order, (path, events) in enumerate(_claude_selected_runs(fc, related, on_mirror)):
+    for order, (path, events) in enumerate(_claude_selected_runs(fc, related, on_mirror, owners)):
         entry = fc[path]
         # Reuse only when both scans proved this source independent. New entries lack days.
         sig = entry.get("sig") if events is None else None
@@ -4035,7 +4353,7 @@ def _aggregate_claude_events(fc, previous=None, reused=None, related=None, on_mi
             if path not in aggregates:
                 aggregates[path] = {"days": {}, "hours": [0] * 24, "day_hours": {}, "dh": set(),
                                     "proj": entry.get("proj")}
-            days = _accumulate_claude_run(events, aggregates[path])
+            days = _accumulate_claude_run(events, aggregates[path], when)
         source = view.setdefault(path, {"sig": sig, "runs": []})
         source["runs"].append([order, days])
 
@@ -4046,6 +4364,23 @@ def _aggregate_claude_events(fc, previous=None, reused=None, related=None, on_mi
             entry.update(aggregate)
         elif path not in view:
             entry.update(days={}, hours=[0] * 24, day_hours={}, dh=[])
+        else:
+            continue  # An unchanged independent source keeps its totals and marks.
+        for field in ("ceded", "proved"):
+            entry.pop(field, None)
+        if path in related:
+            # Transcripts that share requests need each other's request lists first.
+            built[path] = _claude_day_rows(path, entry, owners, when)
+        else:
+            entry.update(_claude_copy_evidence(path, _claude_day_rows(path, entry, None, when), None, built, None))
+    retained, index, received = _claude_retained_marks() if built else {}, {}, {}
+    for days in built.values():
+        for day, rows in days.items():
+            for row in rows:
+                if row[1]:
+                    received.setdefault(row[1], set()).add(day)
+    for path, days in built.items():
+        fc[path].update(_claude_copy_evidence(path, days, retained, built, index, received.get(path, ())))
     return view
 
 
@@ -4250,7 +4585,8 @@ def _refresh_independent_claude(summary, info, files, changed, parsed_entries):
         # Independent sources each occupy one run. Other runs keep their original order.
         old["runs"][0][1] = local_view[path]["runs"][0][1]
         old["sig"] = entry["sig"]
-        daily.rows[path].pop("settlements", None)
+        for field in ("settlements", "held", "proved", "ceded"):
+            daily.rows[path].pop(field, None)
         daily.rows[path].update({k: entry[k] for k in _DAY_VIEW_FIELDS["claude"] if k in entry})
         rows[path] = dict(daily.rows[path], sig=entry["sig"], perf_v=entry["perf_v"])
     source = canonical.stage()
@@ -4408,8 +4744,244 @@ def _claude_backfill_routes(cache):
     return True
 
 
+def _claude_copy_sources(fc, identity, sources, stored):
+    """Mark what each source holds, and move copied requests to their owner only when safe.
+
+    A source that the ledger credited before the owning copy appeared hands the
+    requests over with proof (see _claude_handovers). If the proof does not hold,
+    its snapshot is not offered at all, and neither is that of a recipient that
+    would only be accepted thanks to the copy it receives. A retained mark that the
+    transcript no longer reproduces, or that cannot be read, is evidence of a
+    change: it rules out a handover from that snapshot, nothing else. The ordinary
+    rule still applies, so a source that grew is stored as always.
+
+    A snapshot from before marks existed has no such evidence. It keeps its copies
+    for now only if the transcript reproduces it exactly with them (tokens by
+    field, hour and model, and search counts) and without the copies that another
+    such snapshot keeps. The owner's snapshot leaves them out, and both marks say
+    exactly which requests each one holds, so a chain of copies works out and the
+    next scan hands them over. If any source would get lower, nothing changes.
+
+    Returns True when the ledger's marks no longer are the ones the proofs were
+    made for: the next scan then rebuilds them from the cached requests.
+
+    Limits: only days that still have per-source history and a transcript that is
+    still on disk. Transcripts that share a source ID (one file name in two
+    directories) carry no mark, so nothing is guaranteed for them as holders.
+    Deleting the owner after a completed move credits the request to the earlier
+    holder again while the ledger keeps the owner's snapshot.
+    """
+    digests = {}
+
+    def digest(name):
+        if name not in digests:
+            digests[name] = hashlib.sha256(str(name).encode()).hexdigest()
+        return digests[name]
+
+    def accepted(row, kept):
+        return _ledger_source_preferred(row, kept) or _claude_reassigned(row, kept)
+
+    def by_model(row):
+        counts = {name: [int(model.get(key) or 0) for key in ("in", "out", "cr", "cw", "ws", "wf")]
+                  for name, model in (row.get("models") or {}).items() if isinstance(model, dict)}
+        return {name: count for name, count in counts.items() if any(count)}
+
+    def reproduces(row, kept):
+        return (row.get("_accounting_version") == kept.get("_accounting_version")
+                and all(row.get(key, 0) == kept.get(key, 0) for key in ("in", "out", "cr", "cw"))
+                and (row.get("hours") or [0] * 24) == (kept.get("hours") or [0] * 24)
+                and by_model(row) == by_model(kept))
+
+    def base(mark):
+        return {key: mark[key] for key in ("n", "id", "out") if key in mark}
+
+    def based(mark, other):
+        return bool(other) and _claude_mark(mark) is not None and base(mark) == base(other)
+
+    def outside(mark):
+        mark = _claude_mark(mark)
+        return _claude_span_positions(mark.get("out", ""), mark["n"]) if mark else None
+
+    def shifted(mark, positions, tokens, credited):
+        """The mark with these positions credited or left out, or None if it cannot say so."""
+        out, positions = outside(mark), set(positions)
+        if out is None or any(type(position) is not int or not 0 <= position < mark["n"] for position in positions):
+            return None
+        if positions - out if credited else positions & out:
+            return None
+        out = out - positions if credited else out | positions
+        new = dict(base(mark), m=mark["m"] + (sum(tokens) if credited else -sum(tokens)))
+        new.pop("out", None)
+        spans = _claude_spans(position in out for position in range(mark["n"]))
+        if spans:
+            new["out"] = spans
+        return new if new["m"] >= 0 else None
+
+    paths, donors, recheck = {}, {}, False
+    for path, entry in fc.items():
+        if isinstance(entry, dict) and (entry.get("held") or entry.get("ceded")):
+            paths.setdefault(identity(path, entry), []).append(path)
+    for name, group in paths.items():
+        if len(group) != 1:
+            continue  # Transcripts that share a source ID have no single file order.
+        entry = fc[group[0]]
+        for dk, mark in entry.get("held", {}).items():
+            row = sources.get(name, {}).get(dk)
+            if row is not None:
+                row["_claude_held"] = dict(mark)
+        for dk in entry.get("ceded") or ():
+            donors.setdefault(dk, []).append((group[0], name))
+
+    def verified(name, kept):
+        """The retained mark of a source whose transcript still shows that request list, or None."""
+        nonlocal recheck
+        group, mark = paths.get(name) or (), kept.get("_claude_held") if isinstance(kept, dict) else None
+        if len(group) != 1 or _claude_mark(mark) is None:
+            return None
+        entry = fc[group[0]]
+        if based(mark, entry.get("held", {}).get(dk)):
+            return mark
+        proof = entry.get("proved", {}).get(dk)
+        if not based(mark, proof):
+            recheck = True  # Proofs were made for another mark.
+        return mark if based(mark, proof) and "keep" in proof else None
+
+    for dk, group in donors.items():
+        kept_sources = (stored.get(dk) or {}).get("_sources")
+        if not isinstance(kept_sources, dict):
+            continue  # No per-source history to hand over or to protect.
+        proofs, legacy = [], []
+        for path, name in sorted(group):
+            entry, kept = fc[path], kept_sources.get(digest(name))
+            if not isinstance(kept, dict):
+                continue
+            row, pending = sources.get(name, {}).get(dk), kept.get("_claude_ceded")
+            proof = entry.get("proved", {}).get(dk)
+            if kept.get("_claude_held") is None:
+                legacy.append((path, name))
+            elif based(kept["_claude_held"], entry["held"][dk]):
+                if (row is not None and isinstance(pending, dict) and pending.get("to")
+                        and _ledger_same(_ledger_values({}, row),
+                                         {key: value for key, value in kept.items() if key != "_claude_ceded"})):
+                    # Nothing changed since the handover. Until it is written, its proof stays.
+                    row["_claude_ceded"] = pending
+            elif verified(name, kept) and proof.get("to"):
+                proofs.append((path, name, proof))
+        if not proofs and not legacy:
+            continue
+        names = {digest(name): name for name, days in sources.items() if dk in days}
+        current = {source: _ledger_values({}, sources[name][dk]) for source, name in names.items()}
+        mirrors = {alias for row in kept_sources.values() for alias in row.get("_claude_mirrors", ())}
+
+        def mirrored(source, row):
+            return source in mirrors or "_claude_mirrors" in row  # Stored under another source ID.
+
+        def offer(path, name):
+            """(source, its snapshot or an empty one, {owner path: its source name}), or None."""
+            source, entry = digest(name), fc[path]
+            # A source that lost every request of the day still needs a record to shrink to.
+            row = current.get(source) or {"_accounting_version": _CLAUDE_ACCOUNTING_VERSION,
+                                          "_claude_held": dict(entry["held"][dk])}
+            owners = {owner: identity(owner, fc[owner]) for owner in entry["ceded"][dk]
+                      if isinstance(fc.get(owner), dict)}
+            if len(owners) != len(entry["ceded"][dk]) or mirrored(source, row):
+                return None
+            return source, row, owners
+
+        claims = {}
+        for path, name, proof in proofs:
+            offered, parts = offer(path, name), fc[path]["ceded"][dk]
+            if offered is None:
+                continue
+            source, row, owners = offered
+            held = outside(kept_sources[source]["_claude_held"])
+            claim = dict(base(proof), keep=proof["keep"], to={})
+            for owner, tokens in proof["to"].items():
+                recipient, part = digest(owners[owner]), parts[owner]
+                claim["to"][recipient] = claim["to"].get(recipient, 0) + tokens
+                # Requests that the recipient's own retained snapshot already holds are not new to it.
+                mark = verified(owners[owner], kept_sources.get(recipient))
+                theirs = outside(mark)
+                moving = [(at, each) for at, each, own in zip(part["at"], part["each"], part["self"])
+                          if own < proof["n"] and own not in held]
+                already = sum(each for at, each in moving if 0 <= at < mark["n"] and at not in theirs) if mark else 0
+                if already and sum(each for _, each in moving) == tokens:
+                    had = claim.setdefault("had", {})
+                    had[recipient] = dict(base(mark), t=had.get(recipient, {}).get("t", 0) + already)
+            names[source], current[source] = name, dict(row, _claude_ceded=claim)
+            claims[source] = (parts, owners)
+        while True:
+            handed, refused = _claude_handovers(kept_sources, current, mirrors, strict=False)
+            if not refused & current.keys():
+                break
+            for source in refused:
+                current.pop(source, None)  # Not offered: the retained snapshot stays as it is.
+        # Requests whose place this scan already decided, by the source that owns them.
+        # One that is handed to its owner cannot also stay with another holder.
+        placed = {}
+        for source in handed:
+            parts, owners = claims[source]
+            for owner, part in parts.items():
+                placed.setdefault(digest(owners[owner]), set()).update(part["tags"])
+        # A holder is tried after every holder of a copy that it owns itself: a chain works out
+        # from its far end. If a snapshot that only gave copies back would get lower, start
+        # again without the holders that took from it.
+        legacy.sort(reverse=True)
+        skipped = set()
+        while legacy:
+            work, taken = dict(current), {name: set(tags) for name, tags in placed.items()}
+            keepers, lowered = set(), {}
+            for path, name in legacy:
+                offered, parts = offer(path, name), fc[path]["ceded"][dk]
+                if offered is None or offered[0] in skipped:
+                    continue
+                source, _, owners = offered
+                row = keep = work.get(source) or offered[1]
+                for owner, part in parts.items():
+                    given = work.get(digest(owners[owner]))
+                    if (given is None or "_claude_ceded" in given or mirrored(digest(owners[owner]), given)
+                            or not taken.setdefault(digest(owners[owner]), set()).isdisjoint(part["tags"])):
+                        keep = None  # The owner hands requests over itself, or these are placed already.
+                        break
+                    keep = _ledger_values(keep, part["day"])
+                mark = keep and shifted(row.get("_claude_held"),
+                                        [position for part in parts.values() for position in part["self"]],
+                                        [tokens for part in parts.values() for tokens in part["each"]], True)
+                if not mark or not reproduces(keep, kept_sources[source]):
+                    continue
+                keep["_claude_held"] = mark
+                names[source], work[source] = name, keep
+                keepers.add(source)
+                for owner, part in parts.items():
+                    recipient = digest(owners[owner])
+                    given = work[recipient]
+                    mark = shifted(given.get("_claude_held"), part["at"], part["each"], False)
+                    given = work[recipient] = _ledger_values(given, part["day"], subtract=True)
+                    given.pop("_claude_held", None)
+                    if mark:
+                        given["_claude_held"] = mark  # It says which requests this snapshot leaves out.
+                    taken[recipient].update(part["tags"])
+                    lowered.setdefault(recipient, set()).add(source)
+            failed = {source for recipient, holders in lowered.items() for source in holders
+                      if recipient not in keepers and not accepted(work[recipient], kept_sources.get(recipient))}
+            if not failed:
+                current, recheck = work, recheck or bool(keepers)
+                break
+            skipped |= failed
+        for source, name in names.items():
+            if source in current:
+                sources.setdefault(name, {})[dk] = current[source]
+            else:
+                sources.get(name, {}).pop(dk, None)
+    return recheck
+
+
 def scan_claude(bounds, cache):
     _observe_usage_zone()
+    if cache.pop("_claude_recheck", None):
+        # The ledger's marks changed without the transcripts. Prove against them from cached events.
+        cache.pop("_claude_quota_ref", None)
+        cache["_dirty"] = True
     fc = cache.setdefault("claude", {})
     changed = False
     cache.pop("_claude_reuse_buckets", None)
@@ -4607,6 +5179,8 @@ def scan_claude(bounds, cache):
                     claude_sources.setdefault(ident, {})[dk] = {
                         "_accounting_version": _CLAUDE_ACCOUNTING_VERSION,
                     }
+    if _claude_copy_sources(fc, identity, claude_sources, stored_claude):
+        cache["_claude_recheck"] = cache["_dirty"] = True
 
     for dk, day in ledger_reconcile("claude", live_days, claude_sources).items():
         try:
@@ -25683,7 +26257,7 @@ def _sync_ledger_row(row):
     if not isinstance(row, dict):
         return row
     clean = dict(row)
-    for key in ("path", "cwd", "sid", "session_id", "project", "session_name", "_claude_settled"):
+    for key in ("path", "cwd", "sid", "session_id", "project", "session_name", *_CLAUDE_SOURCE_EVIDENCE):
         clean.pop(key, None)
     for key, kind in (("sessions", "session"), ("projects", "project")):
         entries = row.get(key)
@@ -25995,12 +26569,12 @@ def main_json():
 
 
 def _claude_sync_days(days):
-    """Export daily sources without device-local settlement evidence."""
+    """Export daily sources without device-local settlement and ownership evidence."""
     result = dict(days)
     for dk, day in days.items():
         sources = day.get("_sources") or {}
-        if any("_claude_settled" in row for row in sources.values()):
-            clean = {key: {k: v for k, v in row.items() if k != "_claude_settled"}
+        if any(field in row for row in sources.values() for field in _CLAUDE_SOURCE_EVIDENCE):
+            clean = {key: {k: v for k, v in row.items() if k not in _CLAUDE_SOURCE_EVIDENCE}
                      for key, row in sources.items()}
             result[dk] = dict(day, _sources=clean)
     return result

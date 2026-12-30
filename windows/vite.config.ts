@@ -131,6 +131,7 @@ function compactDictionaries(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
+  publicDir: path.join(repoRoot, "Tokei/Sources/Tokei/Resources/ToolArt"),
   plugins: [react(), compactDictionaries(), devCollector()],
   clearScreen: false,
   build: { manifest: true },

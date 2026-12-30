@@ -65,6 +65,32 @@ struct LoginItemManagerCheck {
         }
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        let home = URL(fileURLWithPath: "/Users/fixture")
+        for path in ["/Applications/Tokei.app", "/Users/fixture/Applications/Tokei.app"] {
+            try expect(LoginItemManager.isInstalled(URL(fileURLWithPath: path), home: home), "installed: \(path)")
+        }
+        for path in ["/Volumes/Tokei/Tokei.app", "/Applications/Tokei Test.app", "/tmp/Tokei.app"] {
+            try expect(!LoginItemManager.isInstalled(URL(fileURLWithPath: path), home: home), "skip: \(path)")
+        }
+        let fresh = FakeLoginItemService(status: .notRegistered)
+        let initial = LoginItemManager(defaults: defaults) { fresh }
+        await initial.configureAtLaunch()
+        await initial.configureAtLaunch()
+        try expect(initial.enabled && fresh.registerCount == 1, "register on first launch without visiting settings")
+        fresh.changeExternally(to: .notRegistered)
+        let afterRemoval = LoginItemManager(defaults: defaults) { fresh }
+        await afterRemoval.configureAtLaunch()
+        await afterRemoval.refreshInBackground()
+        try expect(!afterRemoval.enabled && fresh.registerCount == 1, "honor removal in System Settings after relaunch")
+
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(false, forKey: LoginItemManager.requestedDefaultsKey)
+        let optedOut = FakeLoginItemService(status: .notRegistered)
+        let migrated = LoginItemManager(defaults: defaults) { optedOut }
+        await migrated.configureAtLaunch()
+        try expect(!migrated.enabled && optedOut.registerCount == 0, "preserve opt-out on upgrade")
+        defaults.removePersistentDomain(forName: suiteName)
+
         let service = FakeLoginItemService(status: .notRegistered)
         let manager = LoginItemManager(defaults: defaults) {
             precondition(!Thread.isMainThread, "selecting a login backend can itself query ServiceManagement")
@@ -90,12 +116,15 @@ struct LoginItemManagerCheck {
         try expect(manager.enabled && defaults.bool(forKey: LoginItemManager.requestedDefaultsKey),
                    "reopening settings should observe external login item changes")
 
+        defaults.removeObject(forKey: LoginItemManager.initialSetupKey)
         defaults.set(true, forKey: LoginItemManager.requestedDefaultsKey)
         let staleService = FakeLoginItemService(status: .notRegistered)
         let repaired = LoginItemManager(defaults: defaults) { staleService }
         try expect(staleService.registerCount == 0 && staleService.readCount == 0,
                    "initialization must not run launchctl even with saved intent")
         await repaired.refreshInBackground()
+        try expect(staleService.registerCount == 0, "settings alone cannot install a login item")
+        await repaired.configureAtLaunch()
         try expect(staleService.registerCount == 1,
                    "saved intent should repair a missing registration")
         try expect(repaired.enabled, "repaired registration should be enabled")
@@ -105,7 +134,9 @@ struct LoginItemManagerCheck {
         try expect(!repaired.enabled && staleService.registerCount == 1, "repair only on first refresh")
 
         let approval = FakeLoginItemService(status: .requiresApproval)
+        defaults.removePersistentDomain(forName: suiteName)
         let awaitingApproval = LoginItemManager(defaults: defaults) { approval }
+        await awaitingApproval.configureAtLaunch()
         await awaitingApproval.refreshInBackground()
         try expect(awaitingApproval.enabled && awaitingApproval.requiresApproval && approval.registerCount == 0,
                    "do not register again while awaiting approval")
@@ -147,6 +178,7 @@ struct LoginItemManagerCheck {
             try? FileManager.default.removeItem(at: plistURL.deletingLastPathComponent())
         }
         var loaded = false
+        var forced = false
         let launchAgent = LaunchAgentLoginItemService(
             applicationURL: appURL,
             plistURL: plistURL,
@@ -154,13 +186,15 @@ struct LoginItemManagerCheck {
                 switch arguments.first {
                 case "print": return (loaded ? 0 : 1, "")
                 case "bootstrap": loaded = true; return (0, "")
-                case "bootout": loaded = false; return (0, "")
+                case "bootout": loaded = false; forced = true; return (0, "")
+                case "enable": forced = true; return (0, "")
                 default: return (0, "")
                 }
             }
         )
         try expect(launchAgent.status == .notRegistered, "missing plist should be unregistered")
-        try launchAgent.register()
+        try launchAgent.registerByDefault()
+        try expect(!forced, "automatic setup must not force-enable or unload an existing job")
         try expect(launchAgent.status == .enabled, "loaded launch agent should be enabled")
         let plistData = try Data(contentsOf: plistURL)
         let plist = try PropertyListSerialization.propertyList(
@@ -172,6 +206,9 @@ struct LoginItemManagerCheck {
         try launchAgent.unregister()
         try expect(!FileManager.default.fileExists(atPath: plistURL.path),
                    "unregister should remove the plist")
+        try launchAgent.register()
+        try expect(launchAgent.status == .enabled, "explicit registration should still work")
+        try launchAgent.unregister()
 
         print("login item manager checks passed")
     }

@@ -160,7 +160,6 @@
 "取消置顶" = "Détacher";
 "另一台 Mac" = "Autre Mac";
 "另一同步任务正在运行" = "Une autre tâche de synchronisation est en cours";
-"只影响状态栏剩余额度，与「显示卡片」无关。每项都是一个具体窗口：5h 是滚动的 5 小时窗口，周是本周配额。双额度按上面的顺序取前两项，单额度只显示剩得最少的那项。「符号」「圆点」两种样式会用沙漏标 5h、横块标周；其余样式只有数字，鼠标放到状态栏上能看到窗口全名。勾了但你的账号没有这个窗口，状态栏会跳过它；读数过期时照常显示上次的数字（变淡），窗口已重置、还没读到新数时显示「—」。" = "Affecte uniquement l'affichage du quota restant dans la barre des menus, sans lien avec « Afficher les cartes ». Chaque élément correspond à une fenêtre spécifique : 5h est une fenêtre glissante de 5 heures, hebdo est le quota de la semaine. Le double quota prend les deux premiers dans l'ordre ; le quota unique affiche le plus bas. Les styles « Symbole » et « Point » utilisent un sablier pour 5h et une barre pour hebdo ; les autres n'affichent que des chiffres. Survolez la barre pour voir le nom complet. Les éléments cochés sans cette fenêtre sur votre compte sont ignorés ; une lecture expirée affiche toujours le dernier chiffre (atténué), et une fenêtre réinitialisée sans nouvelle lecture affiche « — ».";
 "合成" = "Synthétique";
 "合计" = "Total";
 "合计 %@" = "Total %@";
@@ -1045,3 +1044,18 @@
 "成员积分" = "Crédits membre";
 "成员积分 · 部分" = "Crédits · Partiel";
 "该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。" = "Crédits IDE facturés sur tous les appareils du membre, hors CLI. Un tiret indique une facture en attente ou indisponible.";
+
+// Settings
+"通用" = "Général";
+"卡片" = "Cartes";
+"数据与同步" = "Données et synchro";
+"产品图标" = "Icônes des produits";
+"搜索工具" = "Rechercher un outil";
+"清除搜索" = "Effacer la recherche";
+"未找到匹配的工具" = "Aucun outil trouvé";
+"双额度按顺序显示前两项，单额度显示剩余最少的一项。悬停可查看完整名称。过期读数变淡，重置后等待读数时显示「—」。" = "Le mode double affiche les deux premiers quotas. Le mode simple affiche le quota restant le plus bas. Survolez la barre pour voir les noms complets. Les données anciennes s’estompent. Un tiret apparaît après réinitialisation, en attendant la prochaine mesure.";
+"诊断与价格" = "Diagnostic et tarifs";
+"托盘" = "Zone";
+"隐私" = "Accès";
+"维护" = "Outils";
+"已选择额度来源，暂时没有可显示的读数。" = "Sources sélectionnées. Aucune mesure disponible pour le moment.";

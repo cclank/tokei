@@ -82,7 +82,8 @@ jobs:
         working-directory: windows
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Install verified test wheels
-        run: python -m pip install --only-binary=:all: --require-hashes -r tests/requirements-ci.txt
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tests/requirements-ci.txt
       - name: Full test suite
         env:
           PYTHONUTF8: "1"

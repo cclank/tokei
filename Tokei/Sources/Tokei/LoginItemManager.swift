@@ -7,7 +7,12 @@ protocol LoginItemServicing: AnyObject {
     var status: SMAppService.Status { get }
     var diagnosticName: String { get }
     func register() throws
+    func registerByDefault() throws
     func unregister() throws
+}
+
+extension LoginItemServicing {
+    func registerByDefault() throws { try register() }
 }
 
 extension SMAppService: LoginItemServicing {
@@ -64,6 +69,16 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 
     func register() throws {
+        try install(userInitiated: true)
+    }
+
+    func registerByDefault() throws {
+        // Leave an existing or disabled agent under the user's control.
+        guard !hasConfiguration else { return }
+        try install(userInitiated: false)
+    }
+
+    private func install(userInitiated: Bool) throws {
         guard applicationURL.pathExtension == "app",
               fileManager.fileExists(atPath: applicationURL.path) else {
             throw LaunchAgentLoginItemError.invalidApplication
@@ -81,8 +96,10 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         try data.write(to: plistURL, options: .atomic)
         try fileManager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: plistURL.path)
 
-        _ = commandRunner(["bootout", serviceTarget])
-        _ = commandRunner(["enable", serviceTarget])
+        if userInitiated {
+            _ = commandRunner(["bootout", serviceTarget])
+            _ = commandRunner(["enable", serviceTarget])
+        }
         let result = commandRunner(["bootstrap", domain, plistURL.path])
         guard result.status == 0 else {
             throw LaunchAgentLoginItemError.commandFailed(result.output)
@@ -177,11 +194,12 @@ private actor LoginItemWorker {
 
     func status() -> SMAppService.Status { service.status }
 
-    func setEnabled(_ shouldEnable: Bool) -> (status: SMAppService.Status, error: Error?) {
+    func setEnabled(_ shouldEnable: Bool, userInitiated: Bool) -> (status: SMAppService.Status, error: Error?) {
         do {
             switch (shouldEnable, service.status) {
             case (true, .notRegistered):
-                try service.register()
+                if userInitiated { try service.register() }
+                else { try service.registerByDefault() }
             case (true, .notFound):
                 throw LoginItemManagerError.applicationNotFound
             case (false, .enabled), (false, .requiresApproval):
@@ -200,6 +218,13 @@ private actor LoginItemWorker {
 final class LoginItemManager: ObservableObject {
     static let shared = LoginItemManager(defaults: .standard) { LoginItemServiceFactory.make() }
     nonisolated static let requestedDefaultsKey = "launchAtLoginRequested"
+    nonisolated static let initialSetupKey = "launchAtLoginInitialSetup"
+
+    nonisolated static func isInstalled(_ url: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let path = url.standardizedFileURL.path
+        return path == "/Applications/Tokei.app" ||
+            path == home.appendingPathComponent("Applications/Tokei.app").standardizedFileURL.path
+    }
 
     @Published private(set) var enabled: Bool
     @Published private(set) var requiresApproval = false
@@ -209,7 +234,7 @@ final class LoginItemManager: ObservableObject {
     private let worker: LoginItemWorker
     private let defaults: UserDefaults
     private var pendingStatusRead: UUID?
-    private var needsInitialCheck = true
+    private var initialSetupRequested = false
 
     init(defaults: UserDefaults, makeService: @escaping @Sendable () -> LoginItemServicing) {
         self.worker = LoginItemWorker(makeService: makeService)
@@ -217,8 +242,15 @@ final class LoginItemManager: ObservableObject {
         self.enabled = defaults.bool(forKey: Self.requestedDefaultsKey)
     }
 
-    // Only the visible settings page requests a read. An explicit toggle wins
-    // over an older result, including a pending first-time repair.
+    // Only the installed app opts into first-launch setup. Never register a
+    // disk image, offline renderer, command-line helper or local build.
+    func configureAtLaunch() async {
+        guard !defaults.bool(forKey: Self.initialSetupKey) else { return }
+        initialSetupRequested = true
+        await refreshInBackground()
+    }
+
+    // A settings read may already be in flight. An explicit toggle always wins.
     func refreshInBackground() async {
         guard !isChanging, pendingStatusRead == nil else { return }
         let ticket = UUID()
@@ -226,10 +258,14 @@ final class LoginItemManager: ObservableObject {
         let status = await worker.status()
         guard pendingStatusRead == ticket else { return }
         pendingStatusRead = nil
-        if needsInitialCheck {
-            needsInitialCheck = false
-            if status == .notRegistered && defaults.bool(forKey: Self.requestedDefaultsKey) {
-                await setEnabled(true)
+        if initialSetupRequested && !defaults.bool(forKey: Self.initialSetupKey) {
+            initialSetupRequested = false
+            let requested = defaults.object(forKey: Self.requestedDefaultsKey) as? Bool
+            // One migration only. After it, removing the item in macOS must
+            // persist even if the last value saved by the app was true.
+            defaults.set(true, forKey: Self.initialSetupKey)
+            if status == .notRegistered && requested != false {
+                await changeRegistration(true, userInitiated: false)
                 return
             }
         }
@@ -253,14 +289,18 @@ final class LoginItemManager: ObservableObject {
     }
 
     func setEnabled(_ shouldEnable: Bool) async {
+        await changeRegistration(shouldEnable, userInitiated: true)
+    }
+
+    private func changeRegistration(_ shouldEnable: Bool, userInitiated: Bool) async {
         guard !isChanging else { return }
         isChanging = true
         pendingStatusRead = nil
-        needsInitialCheck = false
+        defaults.set(true, forKey: Self.initialSetupKey)
         errorMessage = nil
         defaults.set(shouldEnable, forKey: Self.requestedDefaultsKey)
         enabled = shouldEnable
-        let result = await worker.setEnabled(shouldEnable)
+        let result = await worker.setEnabled(shouldEnable, userInitiated: userInitiated)
         errorMessage = result.error?.localizedDescription
         apply(result.status)
         isChanging = false
@@ -295,11 +335,13 @@ enum LoginItemCommandLine {
         do {
             switch command {
             case "--login-item-register":
+                defaults.set(true, forKey: LoginItemManager.initialSetupKey)
                 defaults.set(true, forKey: LoginItemManager.requestedDefaultsKey)
                 if service.status != .enabled && service.status != .requiresApproval {
                     try service.register()
                 }
             case "--login-item-unregister":
+                defaults.set(true, forKey: LoginItemManager.initialSetupKey)
                 defaults.set(false, forKey: LoginItemManager.requestedDefaultsKey)
                 if service.status == .enabled || service.status == .requiresApproval {
                     try service.unregister()

@@ -54,7 +54,7 @@ public enum UpdateInstaller {
     #!/bin/bash
     set -u
 
-    if [ "$#" -ne 5 ]; then
+    if [ "$#" -ne 6 ] || [ -z "$6" ]; then
         exit 2
     fi
 
@@ -63,6 +63,7 @@ public enum UpdateInstaller {
     APP_PATH="$3"
     WORK_DIR="$4"
     BACKUP_PATH="$5"
+    EXPECTED_VERSION="$6"
     MOUNTED=0
     OLD_MOVED=0
 
@@ -87,10 +88,13 @@ public enum UpdateInstaller {
         local plist="$candidate/Contents/Info.plist"
         local executable
         local bundle_id
+        local version
 
         [ -f "$plist" ] || return 1
         bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null) || return 1
         [ "$bundle_id" = "com.tokei.app" ] || return 1
+        version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null) || return 1
+        [ "$version" = "$EXPECTED_VERSION" ] || return 1
         executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist" 2>/dev/null) || return 1
         [ "$executable" = "Tokei" ] || return 1
         [ -f "$candidate/Contents/MacOS/$executable" ] || return 1
@@ -182,8 +186,38 @@ public enum UpdateSecurity {
         }
     }
 
+    public enum Resolution: Equatable {
+        case unreachable, incomplete, current, available(UpdateRelease)
+    }
+
+    /// Both feeds advertise full installers. Never take a partial step when a
+    /// newer tag is known, or accept two different artifacts for the same tag.
+    public static func resolve(
+        _ feeds: [[String: Any]], newerThan local: String, previouslyOffered: UpdateRelease?
+    ) -> Resolution {
+        let stable = feeds.filter { $0["draft"] as? Bool != true && $0["prerelease"] as? Bool != true }
+        let tags = stable.compactMap(releaseTag).filter { versionParts($0) != nil }
+        guard !tags.isEmpty else { return .unreachable }
+        let releases = stable.compactMap(validatedRelease)
+        guard let best = newestRelease(in: releases, newerThan: local) else {
+            return previouslyOffered != nil || tags.contains { isNewerVersion($0, than: local) }
+                ? .incomplete : .current
+        }
+        guard !tags.contains(where: { isNewerVersion($0, than: best.tag) }) else { return .incomplete }
+        var candidates = releases
+        if let previouslyOffered { candidates.append(previouslyOffered) }
+        for other in candidates {
+            if isNewerVersion(other.tag, than: best.tag) { return .incomplete }
+            if !isNewerVersion(best.tag, than: other.tag) && other.sha256 != best.sha256 {
+                return .incomplete
+            }
+        }
+        return .available(best)
+    }
+
     public static func validatedRelease(from json: [String: Any]) -> UpdateRelease? {
-        guard let tag = releaseTag(from: json) else { return nil }
+        guard let tag = releaseTag(from: json), versionParts(tag) != nil,
+              json["draft"] as? Bool != true, json["prerelease"] as? Bool != true else { return nil }
 
         let urlString: String?
         let digestString: String?
@@ -207,15 +241,30 @@ public enum UpdateSecurity {
     }
 
     public static func isAllowedMetadataURL(_ url: URL) -> Bool {
-        isAllowedHTTPSURL(url, hosts: metadataHosts)
+        guard isAllowedHTTPSURL(url, hosts: metadataHosts) else { return false }
+        switch url.host?.lowercased() {
+        case "api.github.com": return url.path == "/repos/cclank/tokei/releases/latest"
+        case "dl.lanshuagent.com": return url.path == "/tokei/latest.json"
+        default: return false
+        }
     }
 
     public static func isAllowedDownloadSourceURL(_ url: URL) -> Bool {
-        isAllowedHTTPSURL(url, hosts: downloadSourceHosts)
+        guard isAllowedHTTPSURL(url, hosts: downloadSourceHosts),
+              url.pathExtension.lowercased() == "dmg" else { return false }
+        let parts = url.pathComponents
+        switch url.host?.lowercased() {
+        case "dl.lanshuagent.com":
+            return parts.count == 3 && parts[1] == "tokei"
+        case "github.com":
+            return parts.count == 7 && parts[1...4] == ["cclank", "tokei", "releases", "download"]
+                && versionParts(parts[5]) != nil
+        default: return false
+        }
     }
 
     public static func isAllowedDownloadResponseURL(_ url: URL) -> Bool {
-        isAllowedHTTPSURL(url, hosts: downloadSourceHosts.union(downloadRedirectHosts))
+        isAllowedDownloadSourceURL(url) || isAllowedHTTPSURL(url, hosts: downloadRedirectHosts)
     }
 
     public static func normalizedSHA256(_ raw: String?) -> String? {
@@ -262,7 +311,9 @@ public enum UpdateSecurity {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.lowercased().hasPrefix("v") { value.removeFirst() }
         let components = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard !components.isEmpty else { return nil }
+        guard !components.isEmpty, components.allSatisfy({
+            !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) }
+        }) else { return nil }
         let numbers = components.compactMap { Int($0) }
         return numbers.count == components.count ? numbers : nil
     }

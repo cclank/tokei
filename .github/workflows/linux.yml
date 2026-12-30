@@ -6,6 +6,7 @@ on:
     paths:
       - "usage.30s.py"
       - "pricing*.json"
+      - "Tokei/Sources/Tokei/Resources/ToolArt/**"
       - "windows/**"
       - "tests/test_cross_platform_smoke.py"
       - ".github/workflows/linux.yml"
@@ -13,6 +14,7 @@ on:
     paths:
       - "usage.30s.py"
       - "pricing*.json"
+      - "Tokei/Sources/Tokei/Resources/ToolArt/**"
       - "windows/**"
       - "tests/test_cross_platform_smoke.py"
       - ".github/workflows/linux.yml"
@@ -90,14 +92,17 @@ jobs:
         run: |
           fixture="$(mktemp -d)"
           trap 'rm -rf "$fixture"' EXIT
-          env HOME="$fixture" XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data" \
+          env HOME="$fixture" XDG_CONFIG_HOME="$fixture/.config" XDG_DATA_HOME="$fixture/data" \
             TOKEI_AUTO_PRICING=0 dbus-run-session -- xvfb-run -a bash -euo pipefail -c '
               /usr/bin/tokei-desktop >"$1/tokei.log" 2>&1 &
               pid=$!
               trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
               for attempt in $(seq 1 45); do
                 if ! kill -0 "$pid" 2>/dev/null; then break; fi
-                if xdotool search --onlyvisible --name "^Tokei$" >/dev/null 2>&1; then exit 0; fi
+                if xdotool search --onlyvisible --name "^Tokei$" >/dev/null 2>&1; then
+                  grep -Fx "Exec=/usr/bin/tokei-desktop --autostart" "$HOME"/.config/autostart/*.desktop
+                  exit 0
+                fi
                 sleep 1
               done
               cat "$1/tokei.log"

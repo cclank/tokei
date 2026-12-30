@@ -41,6 +41,12 @@ private enum UpdaterSecurityCheck {
         try expect(!UpdateSecurity.isAllowedDownloadSourceURL(
             try url("https://github.com:444/cclank/tokei/Tokei.dmg")
         ), "unexpected port should be rejected")
+        try expect(!UpdateSecurity.isAllowedDownloadSourceURL(
+            try url("https://github.com/other/tokei/releases/download/v1.0.99/Tokei.dmg")
+        ), "another publisher on the same host is not a valid source")
+        try expect(!UpdateSecurity.isAllowedMetadataURL(
+            try url("https://api.github.com/repos/other/tokei/releases/latest")
+        ), "metadata redirects must stay on the official feeds")
 
         let githubJSON: [String: Any] = [
             "tag_name": "v1.0.14",
@@ -123,6 +129,19 @@ private enum UpdaterSecurityCheck {
         )
         try expect(createStatus == 0, "test DMG should be created")
 
+        let mismatch = try UpdateInstaller.createWorkspace(in: testRoot)
+        try fileManager.copyItem(at: workspace.dmgURL, to: mismatch.dmgURL)
+        try UpdateInstaller.script.write(to: mismatch.scriptURL, atomically: true, encoding: .utf8)
+        let mismatchStatus = try run(
+            "/bin/bash",
+            [mismatch.scriptURL.path, mismatch.dmgURL.path, mismatch.mountURL.path, installedApp.path,
+             mismatch.rootURL.path, mismatch.backupURL(for: installedApp).path, "1.0.1"]
+        )
+        try expect(mismatchStatus == 1, "signed but stale installer must not start an update loop")
+        try expect(try String(contentsOf: installedApp.appendingPathComponent("version.txt"),
+                              encoding: .utf8) == "old", "wrong version must not replace the old app")
+        try expect(!fileManager.fileExists(atPath: mismatch.rootURL.path), "remove rejected workspace")
+
         try UpdateInstaller.script.write(
             to: workspace.scriptURL,
             atomically: true,
@@ -132,7 +151,7 @@ private enum UpdaterSecurityCheck {
         let installStatus = try run(
             "/bin/bash",
             [workspace.scriptURL.path, workspace.dmgURL.path, workspace.mountURL.path,
-             installedApp.path, workspace.rootURL.path, backupURL.path]
+             installedApp.path, workspace.rootURL.path, backupURL.path, "1.0.0"]
         )
         try expect(installStatus == 0, "installer should replace a valid app")
         let installedVersion = try String(
@@ -167,7 +186,7 @@ private enum UpdaterSecurityCheck {
             "/bin/bash",
             [invalidWorkspace.scriptURL.path, invalidWorkspace.dmgURL.path,
              invalidWorkspace.mountURL.path, installedApp.path, invalidWorkspace.rootURL.path,
-             invalidWorkspace.backupURL(for: installedApp).path]
+             invalidWorkspace.backupURL(for: installedApp).path, "1.0.0"]
         )
         try expect(invalidStatus != 0, "installer should reject a tampered app")
         let preservedVersion = try String(
@@ -257,6 +276,36 @@ private enum UpdaterSecurityCheck {
             UpdateSecurity.newestRelease(in: [older], newerThan: "v2.0.0") == nil,
             "older releases should be ignored"
         )
+        func metadata(_ release: UpdateRelease) -> [String: Any] {
+            ["tag_name": release.tag, "download_url": release.downloadURL.absoluteString,
+             "sha256": release.sha256]
+        }
+        let first = metadata(older), latest = metadata(newer)
+        for sources in [[first, latest], [latest, first], [latest]] {
+            for installed in ["v0.1.0", "1.0.1", "v1.0.14"] {
+                try expect(UpdateSecurity.resolve(sources, newerThan: installed, previouslyOffered: older)
+                           == .available(newer), "skip intermediate versions, even for a stale button")
+            }
+            try expect(UpdateSecurity.resolve(sources, newerThan: newer.tag, previouslyOffered: nil)
+                       == .current, "a current app must not update again")
+        }
+        try expect(UpdateSecurity.resolve([first], newerThan: "1.0.1", previouslyOffered: newer)
+                   == .incomplete, "a stale feed cannot lower a known target")
+        try expect(UpdateSecurity.resolve([first, ["version": newer.tag]], newerThan: "1.0.1",
+                                          previouslyOffered: nil) == .incomplete,
+                   "an incomplete latest release must not trigger an intermediate install")
+        var wrong = latest
+        wrong["sha256"] = String(repeating: "b", count: 64)
+        try expect(UpdateSecurity.resolve([wrong, latest], newerThan: "1.0.1", previouslyOffered: nil)
+                   == .incomplete, "inconsistent digests must block installation")
+        try expect(UpdateSecurity.resolve([wrong], newerThan: "1.0.1", previouslyOffered: newer)
+                   == .incomplete, "the offered digest cannot change at click time")
+        try expect(UpdateSecurity.resolve([], newerThan: "1.0.1", previouslyOffered: older)
+                   == .unreachable, "failed refresh cannot install a cached offer")
+        var preview = latest
+        preview["prerelease"] = true
+        try expect(UpdateSecurity.resolve([first, preview], newerThan: "1.0.1", previouslyOffered: nil)
+                   == .available(older), "preview releases must be ignored")
     }
 
     private static func testShellEscaping() throws {

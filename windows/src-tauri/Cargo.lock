@@ -4205,6 +4205,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "windows-registry",
  "windows-sys 0.59.0",
 ]
 

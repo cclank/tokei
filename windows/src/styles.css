@@ -252,6 +252,39 @@ button.panel-brand {
   box-shadow: 0 9px 16px rgba(0, 0, 0, 0.42);
 }
 
+.card-heading {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 24px;
+  gap: 7px;
+}
+
+.tool-mark {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  font-weight: 800;
+}
+
+.card-sessions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  border-radius: 999px;
+  line-height: 1.2;
+}
+
+.card-heading > button {
+  margin-inline-start: auto;
+}
+
 .card-title {
   min-width: 0;
   line-height: 1.25;

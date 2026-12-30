@@ -1,6 +1,8 @@
 mod collector;
 mod doubaowork_quota;
 mod doubaowork_webview;
+#[cfg(any(windows, target_os = "linux", test))]
+mod login;
 mod panel;
 mod placement;
 mod power;
@@ -198,6 +200,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            #[cfg(any(windows, target_os = "linux"))]
+            login::configure(app.handle(), app.state::<StartupWindow>().manual);
             build_tray(app.handle())?;
             doubaowork_webview::initialize(app.handle());
 

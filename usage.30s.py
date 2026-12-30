@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=65
+# TOKEI_COLLECTOR_REVISION=66
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -1901,6 +1901,7 @@ def _load_ledger():
     if _LEDGER_CACHE["data"] is not None:
         return _LEDGER_CACHE["data"]
     _LEDGER_CACHE.pop("ag_replaced", None)
+    _LEDGER_CACHE.pop("codex_replaced", None)
     _LEDGER_CACHE["data"] = _load_ledger_from_disk()
     return _LEDGER_CACHE["data"]
 
@@ -2056,7 +2057,11 @@ def ledger_flush():
             stored = fresh["tools"].setdefault(tool, {})
             for dk, day in days.items():
                 kept = stored.get(dk)
-                if (tool == "codex" and kept
+                if tool == "codex" and dk in _LEDGER_CACHE.get("codex_replaced", {}):
+                    # Only retire the exact compacted snapshot checked outside the lock.
+                    if kept == _LEDGER_CACHE["codex_replaced"][dk]:
+                        stored[dk] = day
+                elif (tool == "codex" and kept
                         and _ledger_record_version(day) > _ledger_record_version(kept)):
                     # Reserve attribution upgrades may lower Codex totals. Replace the
                     # old mixed day before source merging can recreate its remainder.
@@ -2080,6 +2085,7 @@ def ledger_flush():
                     stored[dk] = day
         _save_ledger(fresh)
         _LEDGER_CACHE.pop("ag_replaced", None)
+        _LEDGER_CACHE.pop("codex_replaced", None)
         _LEDGER_CACHE["data"] = fresh
         _LEDGER_CACHE["dirty"] = False
         _LEDGER_CACHE["urgent"] = False
@@ -2429,7 +2435,7 @@ def _ledger_same(left, right, skip=()):
     return left == right
 
 
-def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=False):
+def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=False, archive_days=()):
     """对账:live_days={day: day_dict}(现存日志实时聚合,任意字段结构)。
 
     返回 {day: day_data} 的完整视图:
@@ -2469,7 +2475,7 @@ def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=Fal
                 merged[dk] = value
                 continue
             kept_sources = kept.get("_sources") if isinstance(kept, dict) else None
-            if (normalized_totals and kept and dk < source_cutoff and "_sources" not in kept
+            if ((normalized_totals or tool == "codex") and kept and dk < source_cutoff and "_sources" not in kept
                     and (tool != "codex" or ("cached" in kept and "reason" in kept))):
                 # Codex only consumes the counters. If every retained field is exactly accounted
                 # for, reconstructing a zero legacy remainder and its temporary sources adds nothing.
@@ -2477,7 +2483,10 @@ def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=Fal
                 live = next(snapshots)
                 for snapshot in snapshots:
                     live = _ledger_values(live, snapshot)
-                if live == kept:
+                # A partial rescan can shift events across hours. Subtracting
+                # its bins independently would erase the retained distribution.
+                if (live == kept or (dk in archive_days and _codex_preserve_archive(kept, live))
+                        or (tool == "codex" and _codex_fuller_day(kept, live))):
                     merged[dk] = kept
                     continue
             if isinstance(kept_sources, dict) and all(
@@ -5884,7 +5893,242 @@ def _codex_review_replays(file_cache, dedupe_paths):
     return changed
 
 
+def _codex_fuller_day(kept, live):
+    """A complete compacted day dominates a strict subset, never a new accounting version."""
+    if (_ledger_record_version(kept) < _ledger_record_version(live)
+            or any(kept.get(k, 0) < live.get(k, 0) for k in ("in", "cached", "out", "reason"))):
+        return False
+    total = _ledger_token_sum(kept, "codex")
+    hours = kept.get("hours") or []
+    return (len(hours) == 24 and sum(hours) == total
+            and total > _ledger_token_sum(live, "codex"))
+
+
+def _codex_preserve_archive(kept, live):
+    """Only replace a retained day with a strictly more complete archive.
+
+    A partial archive must not combine the older input and newer output or
+    replace the original hour distribution with its single write timestamp.
+    """
+    return (kept.get("in", 0) > live.get("in", 0)
+            or kept.get("out", 0) > live.get("out", 0)
+            or _ledger_token_sum(kept, "codex") == _ledger_token_sum(live, "codex"))
+
+
+def _codex_archive_boundary(events, parent, positions):
+    """Find the fork point when a paginated archive flattened all timestamps.
+
+    The parent must contain the exact running totals immediately before the
+    child's independent suffix and then take a different branch at that time.
+    No inference from the count or timestamp of the burst alone.
+    """
+    keys = [_codex_event_key(row) for row in events]
+    if any(not k or not all(type(v) is int and v >= 0 for v in k) for k in keys):
+        return None
+    if any(k[5] > k[4] or k[7] > k[6] or k[4] + k[6] <= 0 for k in keys):
+        return None
+    for previous, current in zip(keys, keys[1:]):
+        if any(current[i] - current[i + 4] != previous[i] for i in range(4)):
+            return None
+    split = next((i for i, k in enumerate(keys) if k[:4] not in positions), len(keys))
+    if split == len(keys) or any(k[:4] in positions for k in keys[split:]):
+        return None
+    first = keys[split]
+    before = tuple(first[i] - first[i + 4] for i in range(4))
+    anchor = positions.get(before)
+    if anchor is None or anchor + 1 >= len(parent) or anchor + 1 < split:
+        return None
+    # The inherited fragment must be contiguous, even if it starts in the
+    # middle of the parent or immediately after a context compaction.
+    if any(k != parent[anchor + 1 - split + i][0] for i, k in enumerate(keys[:split])):
+        return None
+    nxt, after = parent[anchor + 1]
+    if not nxt or any(nxt[i] - nxt[i + 4] != before[i] for i in range(4)):
+        return None
+    stamp = parse_ts(events[0][0])
+    previous = parent[anchor][1]
+    if (not stamp or not previous or not after or previous.timestamp() >= stamp.timestamp()
+            or after.timestamp() < previous.timestamp()
+            or abs(after.timestamp() - stamp.timestamp()) > 3):
+        return None
+    return split
+
+
+def _codex_archive_forks(files, groups):
+    """Recover verified child usage from old zstd rollouts; leave uncertain bursts alone."""
+    pending = {}
+    for path, entry in files.items():
+        parent = entry.get("forked_from_id")
+        n = entry.get("event_count", 0)
+        if (not parent or n < 5 or entry.get("drop_count") != n
+                or entry.get("first_event_ts") != entry.get("last_event_ts")
+                or entry.get("response_ids") or entry.get("unidentified_response")
+                or entry.get("history_base") is not None or not path.endswith(".jsonl.zst")
+                or len(groups.get(entry.get("session_id"), ())) != 1):
+            continue
+        owners = groups.get(parent, ())
+        if len(owners) != 1 or owners[0] == path:
+            continue
+        owner = files[owners[0]]
+        if owner.get("history_base") is not None or not owner.get("event_count"):
+            continue
+        stamp = [owner.get("file_id"), owner.get("first_event_ts"), owner.get("drop_count")]
+        if (owner.get("last_event_ts") or "") <= (entry.get("first_event_ts") or ""):
+            stamp.append(owner.get("sig"))
+        if entry.get("archive_checked") != stamp:
+            pending.setdefault(owners[0], []).append((path, stamp))
+
+    changed = False
+    for owner, children in pending.items():
+        source = files[owner]
+        start = source.get("drop_count", 0)
+        positions, parent = {}, []
+        try:
+            for row in _iter_codex_cached_events(owner, start, source["event_count"] - start):
+                key = _codex_event_key(row)
+                if key and len(row) > 11 and not _codex_is_reserve_model(row[11]):
+                    positions[key[:4]] = None if key[:4] in positions else len(parent)
+                parent.append((key, parse_ts(row[0])))
+        except OSError:
+            continue
+        if len(parent) != source["event_count"] - start:
+            continue
+        for path, stamp in children:
+            entry = files[path]
+            try:
+                events = list(_iter_codex_cached_events(path, limit=entry["event_count"]))
+            except OSError:
+                continue
+            if len(events) != entry["event_count"]:
+                continue
+            entry["archive_checked"] = stamp
+            changed = True
+            if any(len(e) < 13 or e[12] or e[0] != events[0][0] or e[1] != events[0][1]
+                   or _codex_is_reserve_model(e[11]) for e in events):
+                continue
+            end = entry.get("last_total") or {}
+            if tuple(events[-1][2:6]) != tuple(end.get(k) for k in (
+                    "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")):
+                continue
+            cut = _codex_archive_boundary(events, parent, positions)
+            if cut is None:
+                continue
+            days = {}
+            for event in events[cut:]:
+                _codex_add_event(days, event)
+            entry.update(archive_fork_day=events[0][1], drop_count=cut,
+                         deduped_days=days, dedupe_open=False)
+    return changed
+
+
+def _codex_fork_replays(files, groups):
+    """Match short, ID-less fork heads against the *middle* of the actual parent.
+
+    Old archives can start at any compaction boundary. A one-to-four-row
+    fragment left after prefix/burst filtering is ambiguous on its own.
+    Index only these candidates, then stream each relevant parent once.
+    """
+    pending = {}
+    changed = False
+    for path, entry in files.items():
+        parent = entry.get("forked_from_id")
+        if (not parent or entry.get("all_responses_indexed") or entry.get("history_base") is not None
+                or entry.get("unidentified_response") or entry.get("archive_fork_day")
+                or entry.get("review_replay_day") or entry.get("fork_replay")
+                or entry.get("event_count", 0) <= entry.get("drop_count", 0)):
+            continue
+        parents = groups.get(parent, ())
+        if (len(parents) != 1 or parents[0] == path
+                or len(groups.get(entry.get("session_id"), ())) != 1):
+            continue
+        source = files[parents[0]]
+        if not source.get("event_count") or source.get("history_base") is not None:
+            continue
+        # A later append to an already newer parent cannot precede the child's
+        # opening rows. Do not reread a large active parent for every refresh.
+        tail = source.get("last_event_ts") or ""
+        signature = [source.get("file_id"), source.get("first_event_ts"), source.get("drop_count")]
+        if tail[:19] <= (entry.get("first_event_ts") or "")[:19]:
+            signature.append(source.get("sig"))
+        if entry.get("fork_checked") == signature:
+            continue
+        start = entry.get("drop_count", 0)
+        first = parse_ts(entry.get("first_event_ts"))
+        if first is None:
+            continue
+        # Inspect only the first four candidate records and their successor.
+        head = []
+        try:
+            preview = list(_iter_codex_cached_events(path, start, 5))
+        except OSError:
+            continue
+        if len(preview) != min(5, entry["event_count"] - start):
+            continue
+        entry["fork_checked"] = signature
+        changed = True
+        for row in preview:
+            key, ts = _codex_event_key(row), parse_ts(row[0])
+            if (not key or not ts or len(row) < 13 or row[12]
+                    or _codex_is_reserve_model(row[11])
+                    or not all(type(v) is int and v >= 0 for v in key)
+                    or key[0] <= key[4] or not 0 <= ts.timestamp() - first.timestamp() < 1
+                    or (head and row[1] != head[0][1])):
+                break
+            head.append(row)
+        if not head or len(head) > 4:
+            continue
+        pending.setdefault(parents[0], []).append((path, start, head, preview))
+
+    for owner, children in pending.items():
+        wanted = {_codex_event_key(row) for _, _, head, _ in children for row in head}
+        positions = {}
+        source = files[owner]
+        skip = source.get("drop_count", 0)
+        try:
+            for index, row in enumerate(_iter_codex_cached_events(owner, skip, source["event_count"] - skip)):
+                key = _codex_event_key(row)
+                if key in wanted and len(row) > 11 and not _codex_is_reserve_model(row[11]):
+                    # An ambiguous parent position cannot prove a contiguous replay.
+                    positions[key] = (index, parse_ts(row[0])) if key not in positions else None
+        except OSError:
+            for path, *_ in children:
+                files[path].pop("fork_checked", None)
+            continue
+        for path, start, head, preview in children:
+            end, previous = start, None
+            for row in head:
+                match = positions.get(_codex_event_key(row))
+                if (not match or not match[1] or match[1].timestamp() >= parse_ts(row[0]).timestamp()
+                        or (previous is not None and match[0] != previous + 1)):
+                    break
+                end += 1
+                previous = match[0]
+            if end == start:
+                continue
+            count = end - start
+            if count < len(preview):
+                nxt = _codex_event_key(preview[count])
+                if not nxt or any(nxt[k] - nxt[k + 4] != head[count - 1][k + 2] for k in range(4)):
+                    continue
+            entry = files[path]
+            try:
+                days = _codex_days_from_cached_events(path, end, entry["event_count"])
+            except OSError:
+                entry.pop("fork_checked", None)
+                continue
+            entry["fork_replay"] = {
+                "start": start, "end": end, "day": head[0][1],
+                "tokens": sum(row[6] + row[8] for row in head[:count]),
+            }
+            entry["drop_count"] = end
+            entry["dedupe_open"] = end == entry["event_count"]
+            entry["deduped_days"] = days
+    return changed
+
+
 def _codex_cached_drop_count(file_path, entry, file_cache):
+    if entry.get("archive_fork_day"):
+        return entry["drop_count"], False
     by_sid = {
         candidate.get("session_id"): (path, candidate)
         for path, candidate in file_cache.items()
@@ -5919,6 +6163,11 @@ def _codex_cached_drop_count(file_path, entry, file_cache):
     if entry.get("review_replay_day") and not drop_count:
         drop_count = 1
         prefix_open = event_count == 1
+
+    if entry.get("fork_replay"):
+        # Subsequent appends are real requests. Do not reclassify them as a
+        # burst just because they immediately follow the confirmed head.
+        return max(drop_count, entry["fork_replay"]["end"]), prefix_open
 
     burst_count = _codex_cached_burst_count(file_path, drop_count, event_count)
     if burst_count:
@@ -6276,6 +6525,117 @@ def _codex_add_source_day(sources, identity, dk, row):
     source_days[dk] = snapshot
 
 
+def _codex_same_breakdown(a, b):
+    """Require all four counters, the 24 hours and every model, independent of repricing."""
+    def fields(day):
+        return (tuple(day.get(k, 0) for k in ("in", "cached", "out", "reason")),
+                day.get("hours"),
+                {m: tuple(v.get(k, 0) for k in ("in", "cr", "cw", "out", "reason"))
+                 for m, v in (day.get("models") or {}).items()})
+    return len(a.get("hours") or []) == 24 and fields(a) == fields(b)
+
+
+def _codex_replay_evidence(files, path, day):
+    """Recheck that the retained, original request is still counted, not just cached."""
+    entry = files[path]
+    fork = entry.get("fork_replay")
+    parent = entry.get("forked_from_id")
+    if not parent:
+        return []
+    if fork:
+        start, stop = fork["start"], fork["end"]
+        head = list(_iter_codex_cached_events(path, start, stop - start))
+        if len(head) != stop - start or stop > entry["drop_count"]:
+            return []
+    else:
+        first = _codex_review_head(path, entry)
+        head = [first] if first and _codex_initial_notification(path, first) else []
+    if not head or any(len(row) < 13 or row[1] != day or row[12] or not _codex_event_key(row) for row in head):
+        return []
+    for other, source in files.items():
+        if (other == path or not source.get("days")
+                or source.get("session_id") == entry.get("session_id")):
+            continue
+        if fork:
+            if source.get("session_id") != parent:
+                continue
+        elif source.get("forked_from_id") != parent or not source.get("response_ids"):
+            continue
+        skip = source.get("drop_count", 0)
+        index = 0
+        for row in _iter_codex_cached_events(other, skip, source["event_count"] - skip):
+            if len(row) < 13 or (not fork and (not row[12] or row[11] != "codex-auto-review")):
+                continue
+            if (_codex_event_key(row) != _codex_event_key(head[index])
+                    or row[1] not in source["days"] or _codex_is_reserve_model(row[11])
+                    or parse_ts(row[0]).timestamp() >= parse_ts(head[index][0]).timestamp()):
+                index = 0
+                continue
+            index += 1
+            if index == len(head):
+                return head
+    return []
+
+
+def _codex_repair_compacted_replays(files, main):
+    """A compacted day may still include confirmed replays as anonymous history.
+
+    Never replace a high-water day on a partial match. Ordinary deleted logs,
+    unpriced history and any concurrent ledger change must survive the upgrade.
+    """
+    stored = _load_ledger()["tools"].get("codex", {})
+    candidates = {}
+    for path, entry in files.items():
+        fork = entry.get("fork_replay")
+        day = fork["day"] if fork else entry.get("review_replay_day")
+        if (not day or not entry.get("drop_count") or day not in stored
+                or "_sources" in stored[day] or (not fork and not entry.get("first_keys"))):
+            continue
+        candidates.setdefault(day, []).append(path)
+    if not candidates:
+        return
+    live = {}
+    for days in main.values():
+        for day, row in days.items():
+            if day in candidates:
+                live.setdefault(day, []).append(row)
+    for day, rows in live.items():
+        old = stored[day]
+        excess = old.get("in", 0) + old.get("out", 0) - sum(
+            r.get("in", 0) + r.get("out", 0) for r in rows)
+        if excess <= 0:
+            continue
+        # Rule out unrelated retained history without opening any sidecars.
+        predicted = 0
+        for path in candidates[day]:
+            entry = files[path]
+            if entry.get("fork_replay"):
+                predicted += entry["fork_replay"]["tokens"]
+            else:
+                key = entry["first_keys"][0]
+                predicted += key[4] + key[6]
+        if predicted != excess or _ledger_record_version(old) > _CODEX_ACCOUNTING_VERSION:
+            continue
+        replay = {}
+        for path in candidates[day]:
+            try:
+                evidence = _codex_replay_evidence(files, path, day)
+            except (OSError, ValueError, TypeError, AttributeError, IndexError):
+                break  # A missing or invalid sidecar cannot justify reducing a day.
+            if not evidence:
+                break
+            for event in evidence:
+                _codex_add_event(replay, event)
+        else:
+            actual = {}
+            for row in rows:
+                actual = _ledger_values(actual, row)
+            if replay and _codex_same_breakdown(old, _ledger_values(actual, replay[day])):
+                _LEDGER_CACHE.setdefault("codex_replaced", {})[day] = old
+                stored[day] = actual
+                _ledger_mark_dirty([day])
+
+
 def _codex_split_sources(file_cache):
     main_sources, reserve_sources = {}, {}
     main_sessions, reserve_sessions = {}, {}
@@ -6291,8 +6651,32 @@ def _codex_split_sources(file_cache):
                     continue
                 sessions.setdefault(dk, set()).add(identity)
                 _codex_add_source_day(sources, identity, dk, row)
+                if sources is main_sources and entry.get("archive_fork_day") == dk:
+                    kept = _load_ledger()["tools"].get("codex", {}).get(dk, {})
+                    indexed = kept.get("_sources") or {}
+                    if indexed:
+                        prior = indexed.get(_codex_gap_key(identity))
+                        if prior and _codex_preserve_archive(prior, row):
+                            sources[identity][dk] = prior
+                        elif not prior and _ledger_token_sum(indexed.get("legacy", {}), "codex"):
+                            # Anonymous history might already include this entire child.
+                            del sources[identity][dk]
         # If the only event on this day was inherited, a previously counted
         # source needs an explicit zero. Missing sources are otherwise retained.
+        fork = entry.get("fork_replay")
+        if fork and fork["day"] not in main_sources.get(identity, {}):
+            start, stop, dk = fork["start"], fork["end"], fork["day"]
+            kept = _load_ledger()["tools"].get("codex", {}).get(dk, {})
+            source = (kept.get("_sources") or {}).get(hashlib.sha256(identity.encode()).hexdigest(), {})
+            if source.get("in") and len(entry.get("dedupe_peers") or ()) == 1:
+                inherited = {}
+                for event in _iter_codex_cached_events(path, start, stop - start):
+                    _codex_add_event(inherited, event)
+                if dk in inherited and _codex_same_breakdown(source, inherited[dk]):
+                    main_sources.setdefault(identity, {})[dk] = {
+                        "_accounting_version": _CODEX_ACCOUNTING_VERSION,
+                        "_ledger_version": _CODEX_ACCOUNTING_VERSION,
+                    }
         dk = entry.get("review_replay_day")
         if dk and dk not in main_sources.get(identity, {}):
             kept = _load_ledger()["tools"].get("codex", {}).get(dk, {})
@@ -7953,6 +8337,7 @@ def scan_codex(bounds, cache, local_only=False):
                 file_tier = None
                 tier_changes = []
                 response_ids = set()
+                unidentified_response = False
                 pending_responses = []
                 last_legacy_snapshot = None
                 perf_trigger = perf_first = None
@@ -7978,6 +8363,7 @@ def scan_codex(bounds, cache, local_only=False):
                 file_tier = entry.get("active_tier")
                 tier_changes = list(entry.get("tier_changes") or [])
                 response_ids = set(entry.get("response_ids") or [])
+                unidentified_response = entry.get("unidentified_response", False)
                 pending_responses = list(entry.get("pending_responses") or [])
                 last_legacy_snapshot = entry.get("last_legacy_snapshot")
                 perf_trigger, perf_first = (list(entry.get("perf_state") or []) + [None, None])[:2]
@@ -8047,6 +8433,8 @@ def scan_codex(bounds, cache, local_only=False):
                             "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")]
                         raw_id = payload.get("response_id")
                         response_id = hashlib.sha256(str(raw_id).encode()).hexdigest() if raw_id else None
+                        if not response_id:
+                            unidentified_response = True
                         if response_id and response_id in response_ids:
                             continue
                         if response_id:
@@ -8060,6 +8448,10 @@ def scan_codex(bounds, cache, local_only=False):
                             prior_events = events
                             if not prior_events and append_from is not None:
                                 prior_events = list(_iter_codex_cached_events(f))
+                                if (entry.get("fork_replay") or {}).get("end") == len(prior_events):
+                                    # The final notification is now a real child response.
+                                    entry.pop("fork_replay")
+                                    dedupe_paths.add(f)
                             if (response_id and prior_events
                                     and list(prior_events[-1][2:10]) == snapshot_key):
                                 prior_events[-1][12] = response_id
@@ -8248,6 +8640,10 @@ def scan_codex(bounds, cache, local_only=False):
             # or removed. Recheck the head if the next record adds an identity.
             if append_from is not None and entry.get("review_replay_day"):
                 fc[f]["review_replay_day"] = entry["review_replay_day"]
+            if unidentified_response:
+                fc[f]["unidentified_response"] = True
+            if append_from is not None and entry.get("fork_replay"):
+                fc[f]["fork_replay"] = entry["fork_replay"]
             if has_routes and append_from is not None and entry.get("route_log_sig"):
                 fc[f]["route_log_sig"] = entry["route_log_sig"]
                 if entry.get("route_pending") or len(response_ids) != len(entry.get("response_ids", ())):
@@ -8371,6 +8767,11 @@ def scan_codex(bounds, cache, local_only=False):
             entry["deduped_days"] = deduped_days
             cache["_dirty"] = True
 
+    if _codex_archive_forks(canonical_fc, session_groups):
+        cache["_dirty"] = True
+    if _codex_fork_replays(canonical_fc, session_groups):
+        cache["_dirty"] = True
+
     for f, entry in fc.items():
         days = entry.get("deduped_days", {}) if f in canonical_fc else {}
         if entry.get("days") != days:
@@ -8395,9 +8796,11 @@ def scan_codex(bounds, cache, local_only=False):
     if removed:
         _codex_recover_pending_day(removed, pending_day, session_groups, main_sources, reserve_sources)
 
+    _codex_repair_compacted_replays(canonical_fc, main_sources)
+    archive_days = {e["archive_fork_day"] for e in canonical_fc.values() if e.get("archive_fork_day")}
     # Preserve scanner day order for floating-point sums. All counters are already in the sources.
     merged_days = ledger_reconcile("codex", dict.fromkeys(main_sessions, {}), main_sources,
-                                   normalized_totals=True)
+                                   normalized_totals=True, archive_days=archive_days)
     merged_reserve_days = ledger_reconcile(
         "codex_reserve", dict.fromkeys(reserve_sessions, {}), reserve_sources, normalized_totals=True)
 

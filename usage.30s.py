@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=63
+# TOKEI_COLLECTOR_REVISION=64
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -3121,7 +3121,7 @@ def _claude_event_total(event):
     return sum(int(event.get(key, 0) or 0) for key in ("in", "out", "cr", "cw"))
 
 
-def _prefer_claude_event(candidate, existing):
+def _prefer_claude_event(candidate, existing, source, existing_source):
     candidate_sidechain = bool(candidate.get("sidechain"))
     existing_sidechain = bool(existing.get("sidechain"))
     if candidate_sidechain != existing_sidechain:
@@ -3134,7 +3134,11 @@ def _prefer_claude_event(candidate, existing):
     existing_cost = float(existing.get("cost", 0) or 0)
     if candidate_cost != existing_cost:
         return candidate_cost > existing_cost
-    return candidate.get("wf", 0) > existing.get("wf", 0)
+    if candidate.get("wf", 0) != existing.get("wf", 0):
+        return candidate.get("wf", 0) > existing.get("wf", 0)
+    # A cache rebuild can enumerate the same two transcripts in either order.
+    return (candidate.get("timestamp") or "", source, candidate.get("line", 0)) < (
+        existing.get("timestamp") or "", existing_source, existing.get("line", 0))
 
 
 def _dedupe_claude_events(file_events, on_mirror=None):
@@ -3142,64 +3146,75 @@ def _dedupe_claude_events(file_events, on_mirror=None):
     exact = {}
     by_message = {}
 
+    def merge(index, source, event):
+        existing_source, existing = selected[index]
+        prefer = _prefer_claude_event(event, existing, source, existing_source)
+        if event.get("mid") and (event.get("desktop") or existing.get("desktop")):
+            # Keep the owning transcript's provenance even when the cache
+            # has a later streamed counter. A removed mirror cannot become
+            # a second retained source after the next refresh.
+            if (on_mirror and source != existing_source and not event.get("sidechain")
+                    and not existing.get("sidechain")):
+                on_mirror(existing_source, source)
+            owner = source if existing.get("desktop") and not event.get("desktop") else existing_source
+            chosen = event if prefer else existing
+            request_id = event.get("request_id") or existing.get("request_id")
+            if not chosen.get("request_id") and request_id:
+                chosen = dict(chosen, request_id=request_id)
+            selected[index] = (owner, chosen)
+        elif prefer:
+            selected[index] = (source, event)
+
+    # Resolve streamed blocks by exact request first. Never overwrite a slot
+    # keyed by (mid, r1) with (mid, r2) just because r1 is a sidechain replay.
     for source, event in file_events:
-        message_id = event.get("mid")
-        request_id = event.get("request_id")
-        index = None
-        exact_key = None
-        if message_id:
-            exact_key = ("message", message_id, request_id)
-            index = exact.get(exact_key)
-            if index is None:
-                for candidate_index in by_message.get(message_id, []):
-                    existing = selected[candidate_index][1]
-                    # The desktop mirror can omit the request ID. Never collapse
-                    # two distinct, known request IDs on the basis of a message ID.
-                    mirror = ((event.get("desktop") or existing.get("desktop"))
-                              and (not request_id or not existing.get("request_id")))
-                    if event.get("sidechain") or existing.get("sidechain") or mirror:
-                        index = candidate_index
-                        break
-        elif event.get("event_id"):
-            exact_key = ("event", event["event_id"])
-            index = exact.get(exact_key)
-
-        if index is not None:
-            existing_source, existing = selected[index]
-            if (event.get("desktop") or existing.get("desktop")) and message_id:
-                # Keep the owning transcript's provenance even when the cache
-                # has a later streamed counter. A removed mirror cannot become
-                # a second retained source after the next refresh.
-                if (on_mirror and source != existing_source and not event.get("sidechain")
-                        and not existing.get("sidechain")):
-                    on_mirror(existing_source, source)
-                owner = source if existing.get("desktop") and not event.get("desktop") else existing_source
-                chosen = event if _prefer_claude_event(event, existing) else existing
-                if not chosen.get("request_id") and (request_id or existing.get("request_id")):
-                    chosen = dict(chosen, request_id=request_id or existing["request_id"])
-                selected[index] = (owner, chosen)
-                if exact_key is not None:
-                    exact[exact_key] = index
+        key = _claude_event_dedup_key(event)
+        if key is not None:
+            index = exact.get(key)
+            if index is not None:
+                merge(index, source, event)
                 continue
-            if _prefer_claude_event(event, selected[index][1]):
-                selected[index] = (source, event)
-                if exact_key is not None:
-                    exact[exact_key] = index
-            continue
-
-        index = len(selected)
+            exact[key] = len(selected)
+            if event.get("mid"):
+                by_message.setdefault(event["mid"], []).append(len(selected))
         selected.append((source, event))
-        if exact_key is not None:
-            exact[exact_key] = index
-        if message_id:
-            by_message.setdefault(message_id, []).append(index)
-    return selected
+
+    # Keep the original order of surviving slots for quota runs. A primary
+    # supersedes sidechain replays, but distinct primary request IDs survive.
+    for indices in by_message.values():
+        if len(indices) == 1:
+            continue
+        primary = [i for i in indices if not selected[i][1].get("sidechain")]
+        if primary:
+            for i in indices:
+                if selected[i][1].get("sidechain"):
+                    selected[i] = None
+            indices = primary
+        # A Desktop mirror can lack the request ID. Only attach it when there
+        # is one possible match, after all the known IDs have been resolved.
+        if len(indices) == 2:
+            a, b = indices
+            first, second = selected[a][1], selected[b][1]
+            if ((first.get("desktop") or second.get("desktop"))
+                    and (not first.get("request_id") or not second.get("request_id"))):
+                merge(a, *selected[b])
+                selected[b] = None
+        elif len(indices) > 2:
+            # An ID-less Desktop copy cannot distinguish multiple known
+            # requests. It must neither join unrelated sources nor add a call.
+            for i in indices:
+                event = selected[i][1]
+                if event.get("desktop") and not event.get("request_id"):
+                    selected[i] = None
+    return [pair for pair in selected if pair is not None]
 
 
 _CLAUDE_SIDE_FIELDS = ("in", "out", "cr", "cw", "cw5", "cw1", "ws")
 # v3 could keep a pre-alias summary in an unchanged shard and mark it as current.
 # v5 attributes gateway routing groups (group/…) to the actual served model.
-_CLAUDE_ACCOUNTING_VERSION = 5
+# v6 was used by builds with a fixed-depth workflow rule. Recompute day and
+# quota totals for those caches as well as for stock v5.
+_CLAUDE_ACCOUNTING_VERSION = 7
 
 
 def _claude_normalize_cost_usage(usage, spelling=None):
@@ -3211,8 +3226,10 @@ def _claude_normalize_cost_usage(usage, spelling=None):
         if not isinstance(u, dict):
             continue
         model = _claude_base_model(raw_model) or raw_model
-        if spelling:
-            model = spelling.get(_model_merge_key(model), model)
+        if spelling is not None:
+            # A background-only model has no message spelling. Use its first
+            # counter spelling consistently even across missing snapshots.
+            model = spelling.setdefault(_model_merge_key(model), model)
         cur = merged.get(model)
         if cur is None:
             merged[model] = dict(u)
@@ -3253,11 +3270,12 @@ def _claude_event_dedup_key(event):
 
 
 def _claude_subagent_parent(path):
-    """<项目>/<会话ID>/subagents/agent-*.jsonl → <项目>/<会话ID>.jsonl；不是子代理文件返回 None。"""
-    folder = os.path.dirname(path)
-    if os.path.basename(folder) != "subagents":
-        return None
-    return os.path.dirname(folder) + ".jsonl"
+    """Find the session above the outermost subagents directory, including workflows."""
+    path = os.path.normpath(path)
+    root = os.path.join(CLAUDE_DIR, "")
+    prefix = root if path.startswith(root) else ""
+    session, marker, _ = path[len(prefix):].partition(os.sep + "subagents" + os.sep)
+    return prefix + session + ".jsonl" if marker else None
 
 
 def _claude_inherited_cost_states(file_cache, subs):
@@ -3374,7 +3392,7 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
 
     Claude Code 只把主对话的回复写成 assistant 消息。Haiku 替主模型搜索、读网页，主模型压缩上下文
     这类调用不落成消息，用量只出现在会话结束时写的 cost-state 行里：按模型累计，续聊时从上一行恢复后
-    接着累加。逐段计算：本段增量 = 这一行 − 上一行（有数回落说明没有恢复、重新计数，整行就是本段），
+    接着累加。逐个模型计算本次与上次出现时的差额（已报告的计数回落则视为重新计数），
     减去本段里已经按消息记过的用量（含同会话子代理文件里同一时段的消息），剩下的记成一条侧调用事件，
     时间取本段最后读到的时刻。账本沿用同一份日志的来源标识，重扫不会重复入账。"""
     states = sorted((s for s in entry.get("costs") or [] if isinstance(s, dict)),
@@ -3399,7 +3417,10 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         model = _claude_base_model(e.get("model") or "unknown") or "unknown"
         spelling.setdefault(_model_merge_key(model), model)
 
+    # A snapshot can omit a model while its messages keep arriving. Retain
+    # both its baseline and the deductions since its last reported counter.
     prev = _claude_normalize_cost_usage(initial_base, spelling)
+    pending = {}
     prev_line, prev_at = 0, initial_at
     skip_keys = set(inherited_keys) if inherited_keys else set()
     for state in states:
@@ -3408,9 +3429,11 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         if not usage and prev_line == 0 and prev:
             continue
         restart = any(
-            int((usage.get(model) or {}).get(key, 0)) < int(before.get(key, 0))
-            for model, before in prev.items() for key in _CLAUDE_SIDE_FIELDS)
-        base = {} if restart else prev
+            int(usage[model].get(key, 0)) < int(prev[model].get(key, 0))
+            for model in usage.keys() & prev.keys() for key in _CLAUDE_SIDE_FIELDS)
+        if restart:
+            prev.clear()
+            pending.clear()
         if lines:
             segment = own[bisect_right(lines, prev_line):bisect_left(lines, line)]
         else:
@@ -3419,19 +3442,25 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
             segment.extend(e for t, e in timed_subs if (prev_at is None or t > prev_at) and t <= at)
         if skip_keys and not restart:
             segment = [e for e in segment if _claude_event_dedup_key(e) not in skip_keys]
-        logged = {}
         for _, e in _dedupe_claude_events((path, e) for e in segment):
             model_key = _claude_base_model(e.get("model") or "unknown") or "unknown"
             model_key = spelling.get(_model_merge_key(model_key), model_key)
-            route_group = e.get("route_group")
-            if _is_group_model(route_group) and route_group in usage:
-                model_key = route_group
-            total = logged.setdefault(model_key, dict.fromkeys(_CLAUDE_SIDE_FIELDS, 0))
+            # A later snapshot can report a routed call under the group or
+            # the served model. Defer that choice until one of them appears.
+            bucket = (model_key, e.get("route_group"))
+            total = pending.setdefault(bucket, dict.fromkeys(_CLAUDE_SIDE_FIELDS, 0))
             for key in _CLAUDE_SIDE_FIELDS:
                 total[key] += int(e.get(key) or 0)
             total["cost"] = total.get("cost", 0.0) + e["cost"]
+        logged = {}
+        for model, group in list(pending):
+            target = group if group in usage else model
+            if target in usage:
+                done = logged.setdefault(target, {})
+                for key, amount in pending.pop((model, group)).items():
+                    done[key] = done.get(key, 0) + amount
         for model, now in usage.items():
-            before = base.get(model) or {}
+            before = prev.get(model) or {}
             spent = {key: int(now.get(key, 0)) - int(before.get(key, 0))
                      for key in _CLAUDE_SIDE_FIELDS}
             done = logged.get(model) or {}
@@ -3465,7 +3494,8 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
                     if remaining_cost >= event["cost"] - 1e-9:
                         event["cost"] = max(event["cost"], remaining_cost)
             result.append(event)
-        prev, prev_line, prev_at = usage, line, at
+        prev.update(usage)
+        prev_line, prev_at = line, at
         skip_keys = set()
     return result
 

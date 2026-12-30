@@ -675,6 +675,7 @@ rotation,由 Tokei 抢先刷新会顶掉 Kimi Code 自己的登录态。因此�
 - 原套餐按接口返回的 Grok / Composer、第三方模型分池或请求次数显示。两个池的基数不同，不对百分比取平均。
 - 账号 Token 为输入、输出、缓存读和缓存写之和。明确标为 `clientType=sand` 的事件归 Grok Bot。有 `usageEventId` 时按该 ID 去重。只有数值相同的记录仍分别计数。
 - 账号明细从本年 1 月 1 日开始查询。分页失败时仅沿用同一登录最近一小时内的完整读数。账号用量在看板、分享汇总和年度小票中单列。
+- 桌面端 3.27 起把登录 Token 以 `cursor-safe-storage:v1:` 加密存放在 `state.vscdb`。macOS 上开启账号卡后，Tokei 通过钥匙串的 `Cursor Safe Storage` 项在内存中解密该 Token 再查询额度；首次读取时系统可能弹窗，选择“始终允许”后不再询问。拒绝授权或解密失败时显示加密登录提示，且一小时内不重复请求钥匙串。Windows / Linux 上该加密格式暂不解密，仍显示提示。明文 Token 的旧版登录路径不变，不读钥匙串。
 
 ### Grok Build CLI
 

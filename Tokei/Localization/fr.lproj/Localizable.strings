@@ -69,8 +69,10 @@
 "Grok 网页聊天" = "Chat web Grok";
 "Kimi Code 本地登录态" = "Session locale Kimi Code";
 "Tokei 只读查询额度。登录过期时，请在 Kimi Code CLI 中恢复登录。" = "Tokei consulte uniquement le quota. Si la session a expiré, reconnectez-vous dans Kimi Code CLI.";
-"Kimi 订阅" = "Abonnement Kimi";
+"Kimi 订阅" = "Forfait Kimi";
 "Provider 额度" = "Quota Provider";
+"清除 MiniMax 密钥" = "Effacer la clé MiniMax";
+"Token 统计读本机数据，无需配置。填入 Token Plan 的 Key（sk-cp-…）后才会联网查询 5 小时与周额度；中国区与国际区自动识别。" = "Tokei lit les tokens sur cet appareil sans configuration. Seule la saisie d’une clé Token Plan (sk-cp-…) active la consultation en ligne des quotas sur 5 h et par semaine. La région (Chine ou monde) est détectée automatiquement.";
 "Reserve 剩余" = "Réserve restante";
 "Sub2API URL 仅支持 HTTPS 或本机 HTTP" = "L'URL Sub2API supporte uniquement HTTPS ou HTTP local";
 "Tokei · 知度" = "Tokei · Utilisation IA";
@@ -248,7 +250,7 @@
 "常规额度外" = "Au-delà du quota régulier";
 "平均深度" = "Instantané de contexte du jour";
 "年" = "Total aujourd'hui";
-"应用活跃统计" = "Réponses du jour";
+"应用活跃统计" = "Statistiques d’activité";
 "开启后使用 Grok Bot 自身登录态查询官方额度和 Token，并按 5 分钟缓存。已有授权会保留；未授权或授权失效时后台静默停止。系统授权窗口仅在主动点击授权时显示，登录 Token 仅在助手进程内存中使用。" = "Une fois activé, utilise la session de Grok Bot pour consulter les quotas et tokens officiels, en cache pendant 5 minutes. Les autorisations existantes sont conservées ; les requêtes s'arrêtent silencieusement si l'autorisation manque ou expire. Une invite système apparaît uniquement après un clic sur Autoriser. Les jetons restent en mémoire de l'assistant.";
 "开放 API（api.x.ai）" = "API publique (api.x.ai)";
 "当前展示最近一次成功结果；登录态或网络恢复后会自动刷新。" = "Affichage du dernier résultat réussi ; s'actualise automatiquement dès que la connexion ou le réseau est rétabli.";
@@ -402,7 +404,7 @@
 "按本周期已记录用量与额度比例折算，估算随模型组合和设备覆盖变化。" = "L’estimation utilise la consommation enregistrée et la part du quota utilisée. Elle varie selon les modèles et les appareils comptabilisés.";
 "版本与更新" = "Version et mises à jour";
 "用 VS Code 打开" = "Ouvrir dans VS Code";
-"用于了解应用的活跃安装数量，默认开启，可随时关闭。每次启动仅尝试上报一次随机安装 ID、Tokei 版本及系统名称和主次版本。服务端记录首次和最近活跃时间，并保存最近一次来源 IP。不会上传账号、项目、对话、Token、费用或额度。关闭后停止发送，重新开启于下次启动生效；安装 ID 不参与多设备同步。" = "Utilisé pour évaluer le nombre d'installations actives. Activé par défaut, désactivable à tout moment. Envoie un ID aléatoire, version de Tokei et OS. Aucun compte, projet, jeton ou quota n'est téléversé.";
+"用于了解应用的活跃安装数量，默认开启，可随时关闭。每次启动仅尝试上报一次随机安装 ID、Tokei 版本及系统名称和主次版本。服务端记录首次和最近活跃时间，并保存最近一次来源 IP。不会上传账号、项目、对话、Token、费用或额度。关闭后停止发送，重新开启于下次启动生效；安装 ID 不参与多设备同步。" = "Ces statistiques comptent les installations actives. Elles sont activées par défaut. À chaque démarrage, Tokei tente une seule fois d’envoyer un identifiant d’installation aléatoire, sa version, le nom du système et ses versions majeure et mineure. Le serveur conserve les dates de première et de dernière activité et la dernière adresse IP source. Aucun compte, projet, échange, token, coût ou quota n’est envoyé. La désactivation interrompt les envois immédiatement. La réactivation prend effet au prochain démarrage. L’identifiant n’est pas synchronisé entre appareils.";
 "用到%@%%" = "%@%% utilisé";
 "用量结构" = "Structure d'utilisation";
 "用量统计不受影响；检测到订阅周期后会自动展示。" = "Statistiques non affectées ; affiché automatiquement dès la détection d'un cycle.";

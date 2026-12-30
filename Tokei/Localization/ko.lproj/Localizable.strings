@@ -71,6 +71,8 @@
 "Tokei 只读查询额度。登录过期时，请在 Kimi Code CLI 中恢复登录。" = "Tokei는 한도만 읽습니다. 로그인이 만료되면 Kimi Code CLI에서 다시 로그인하세요.";
 "Kimi 订阅" = "Kimi 구독";
 "Provider 额度" = "Provider 한도";
+"清除 MiniMax 密钥" = "MiniMax 키 삭제";
+"Token 统计读本机数据，无需配置。填入 Token Plan 的 Key（sk-cp-…）后才会联网查询 5 小时与周额度；中国区与国际区自动识别。" = "별도 설정 없이 이 기기에서 토큰 사용량을 집계합니다. Token Plan 키(sk-cp-…)를 입력한 경우에만 온라인으로 5시간 한도와 주간 한도를 조회합니다. 중국 리전과 글로벌 리전을 자동으로 구분합니다.";
 "Reserve 剩余" = "Reserve 남음";
 "Sub2API URL 仅支持 HTTPS 或本机 HTTP" = "Sub2API URL은 HTTPS 또는 로컬 HTTP만 지원합니다";
 "Tokei · 知度" = "Tokei · 지표";

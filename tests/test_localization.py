@@ -285,6 +285,20 @@ plain = "普通标签"
         missing = sorted(all_keys() - set(english))
         self.assertEqual(missing, [], "英文词表缺这些句子：\n" + "\n".join(missing))
 
+    def test_privacy_page_localizes_network_disclosures_and_key_removal(self):
+        english = load_strings("en")
+        activity, = [key for key in english if key.startswith("用于了解应用的活跃安装数量")]
+        minimax, = [key for key in english if key.startswith("Token 统计读本机")]
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                fallback = load_strings("zh-Hant") if language == "zh-Hant-HK" else {}
+                table = {**fallback, **load_strings(language)}
+                self.assertIn("IP", table[activity])
+                self.assertIn("Token Plan", table[minimax])
+                self.assertIn("MiniMax", table["清除 MiniMax 密钥"])
+                self.assertTrue(table["应用活跃统计"].strip())
+        self.assertIn("activité", load_strings("fr")["应用活跃统计"].casefold())
+
     def test_traditional_chinese_covers_mac_and_hong_kong_overrides(self):
         base = load_strings("zh-Hant")
         hk = load_strings("zh-Hant-HK")

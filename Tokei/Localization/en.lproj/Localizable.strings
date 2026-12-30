@@ -89,7 +89,7 @@
 "Grok 网页聊天" = "Grok web chat";
 "Kimi Code 本地登录态" = "Kimi Code local login session";
 "Tokei 只读查询额度。登录过期时，请在 Kimi Code CLI 中恢复登录。" = "Tokei only reads quota. If your login has expired, sign in again in Kimi Code CLI.";
-"Kimi 订阅" = "Kimi subscription";
+"Kimi 订阅" = "Kimi plan";
 "Loop滴神" = "Loop Legend";
 "Provider 额度" = "Provider Quota";
 "Reserve 剩余" = "Reserve remaining";

@@ -3308,49 +3308,31 @@ def _claude_reassigned(snapshot, kept):
     return extra > 0 and _claude_event_total(kept) - _claude_event_total(snapshot) <= extra
 
 
-def _claude_reconcile_settlements(fc, identity, sources, stored):
-    """Keep the smallest proven side charge for this exact cumulative checkpoint.
+def _claude_settle_side(entry, retained, source_id, line, at, model, spent, side, child):
+    """Limit the inferred charge to what remained after previously observed children.
 
-    Live quota events already reconcile against the parent when a child disappears.
-    Only the ledger also retains that child, on its original request day.
+    Only that exact statement can be matched. An append, a different model or a
+    genuine restart with different counters still produces its own charge.
     """
-    for path, entry in fc.items():
-        if not entry.get("settlements"):
-            continue
-        owner = identity(path, entry)
-        digest = hashlib.sha256(owner.encode()).hexdigest()
-        for dk, checkpoints in entry["settlements"].items():
-            prior = (stored.get(dk, {}).get("_sources") or {}).get(digest, {}).get("_claude_settled", {})
-            for key, (model, hour, side, credit) in checkpoints.items():
-                previous = prior.get(key) if isinstance(prior, dict) else None
-                if not isinstance(previous, dict) or any(
-                        type(previous.get(field)) not in (int, float) or previous[field] < 0
-                        for field in (*side, "credit")):
-                    previous = None
-                if not credit and not previous:
-                    continue
-                day = sources.setdefault(owner, {}).setdefault(dk, {
-                    "_accounting_version": _CLAUDE_ACCOUNTING_VERSION})
-                cap = dict(side, credit=credit)
-                if previous:
-                    cap["credit"] = max(credit, previous["credit"])
-                    amounts = day.get("models", {}).get(model, {})
-                    excess = 0
-                    for field in ("in", "out", "cr", "cw", "ws", "cost"):
-                        if field == "cost" and not excess and cap["ws"] == side["ws"]:
-                            continue  # Repricing an unchanged charge remains possible.
-                        delta = max(0, side[field] - previous[field])
-                        if not delta:
-                            continue
-                        cap[field] -= delta
-                        amounts[field] = max(0, amounts.get(field, 0) - delta)
-                        if field != "ws":
-                            day[field] = max(0, day.get(field, 0) - delta)
-                        if field not in ("ws", "cost"):
-                            excess += delta
-                    if excess and day.get("hours"):
-                        day["hours"][hour] = max(0, day["hours"][hour] - excess)
-                day.setdefault("_claude_settled", {})[key] = cap
+    dk = _usage_local_time(at).date().isoformat()
+    prior = (retained.get(dk, {}).get("_sources") or {}).get(source_id, {}).get("_claude_settled")
+    if not child and not prior:
+        return None
+    stamp = json.dumps([line, at, model, spent], sort_keys=True)
+    checkpoint = hashlib.sha256(stamp.encode()).hexdigest()
+    previous = prior.get(checkpoint) if isinstance(prior, dict) else None
+    cap = dict(side, credit=child)
+    if isinstance(previous, dict) and all(type(previous.get(k)) in (int, float) and previous[k] >= 0
+                                          for k in cap):
+        cap["credit"] = max(child, previous["credit"])
+        # Repricing an unchanged charge remains possible.
+        if any(side[k] > previous[k] for k in side if k != "cost"):
+            for k in side:
+                cap[k] = min(side[k], previous[k])
+    elif not child:
+        return None
+    entry.setdefault("settlements", {}).setdefault(dk, {})[checkpoint] = cap
+    return cap if any(cap[k] != side[k] for k in side) else None
 
 
 def _claude_inherited_cost_states(file_cache, subs):
@@ -3552,21 +3534,10 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
                     for key in ("in", "out", "cr", "cw", "ws")}
             if at is None:
                 continue
-            # Bind deductions to the actual statement, not just its date or model.
-            # A later statement or a restarted counter must be billed independently.
-            if not any(side.values()) and not done.get("child"):
-                continue
-            local = _usage_local_time(at)
-            dk = local.date().isoformat()
-            settlement = None
-            if done.get("child") or (retained.get(dk, {}).get("_sources") or {}).get(
-                    source_id, {}).get("_claude_settled"):
-                stamp = json.dumps([line, at, model, spent], sort_keys=True)
-                checkpoint = hashlib.sha256(stamp.encode()).hexdigest()
-                settlement = dict(side, cost=0.0)
-                settlements = entry.setdefault("settlements", {}).setdefault(dk, {})
-                settlements[checkpoint] = [model, local.hour, settlement, done.get("child", 0)]
             if not any(side.values()):
+                if done.get("child"):
+                    _claude_settle_side(entry, retained, source_id, line, at, model, spent,
+                                        dict(side, cost=0.0), done["child"])
                 continue
             event = {key: side[key] for key in ("in", "out", "cr", "cw")}
             # 先扣掉已知的消息缓存档位。剩余用量缺少档位时，未分类部分按 5m 计价。
@@ -3593,8 +3564,10 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
                     remaining_cost = latest_cost - previous_cost - done.get("cost", 0.0)
                     if remaining_cost >= event["cost"] - 1e-9:
                         event["cost"] = max(event["cost"], remaining_cost)
-            if settlement is not None:
-                settlement["cost"] = event["cost"]
+            settled = _claude_settle_side(entry, retained, source_id, line, at, model, spent,
+                                          dict(side, cost=event["cost"]), done.get("child", 0))
+            if settled is not None:
+                event["settled"] = settled
             result.append(event)
         prev.update(usage)
         prev_line, prev_at = line, at
@@ -3966,6 +3939,15 @@ def _accumulate_claude_run(events, aggregate):
         local = _usage_local_time(epoch)
         hour = local.hour
         day_key = local.date().isoformat()
+        # Quota runs contain only live events. The historical views also add the
+        # retained child on its original day, so apply the cap before aggregation.
+        amount = event["in"] + event["out"] + event["cr"] + event["cw"]
+        quota_days.setdefault(day_key, []).append([int(epoch), amount, _quota_cost_value(event["cost"])])
+        if event.get("settled"):
+            event = dict(event, **event["settled"])
+            amount = _claude_event_total(event)
+            if not amount and not event.get("ws") and not event["cost"]:
+                continue
         if not aggregate["proj"] and event.get("cwd"):
             aggregate["proj"] = event["cwd"]
         day = aggregate["days"].get(day_key)
@@ -3985,8 +3967,6 @@ def _accumulate_claude_run(events, aggregate):
         if timing:
             _perf_add(day.setdefault("perf", {}), model, event["out"], timing[0],
                       timing[1] if len(timing) > 1 else None)
-        amount = int(inp) + int(out) + int(cr) + int(cw)
-        quota_days.setdefault(day_key, []).append([int(epoch), amount, _quota_cost_value(cost)])
         aggregate["hours"][hour] += amount
         aggregate["day_hours"][day_key][hour] += amount
         aggregate["dh"].add(f"{day_key}:{hour}")
@@ -4232,6 +4212,7 @@ def _refresh_independent_claude(summary, info, files, changed, parsed_entries):
         # Independent sources each occupy one run. Other runs keep their original order.
         old["runs"][0][1] = local_view[path]["runs"][0][1]
         old["sig"] = entry["sig"]
+        daily.rows[path].pop("settlements", None)
         daily.rows[path].update({k: entry[k] for k in _DAY_VIEW_FIELDS["claude"] if k in entry})
         rows[path] = dict(daily.rows[path], sig=entry["sig"], perf_v=entry["perf_v"])
     source = canonical.stage()
@@ -4563,7 +4544,13 @@ def scan_claude(bounds, cache):
     # 仍在盘上的会话升级到新版口径后，若某天不再产生事件（例如旧版虚增的 [1m]/续接侧调用），
     # 用同来源 ID 的新版空记录替换旧版快照；已删除日志仍保留在账本中。
     stored_claude = _load_ledger()["tools"].get("claude") or {}
-    _claude_reconcile_settlements(fc, identity, claude_sources, stored_claude)
+    for path, entry in fc.items():
+        if not entry.get("settlements"):
+            continue
+        owner = claude_sources.setdefault(identity(path, entry), {})
+        for dk, checkpoints in entry["settlements"].items():
+            source = owner.setdefault(dk, {"_accounting_version": _CLAUDE_ACCOUNTING_VERSION})
+            source["_claude_settled"] = checkpoints
     if stored_claude:
         live_identities = {}
         for path, entry in fc.items():

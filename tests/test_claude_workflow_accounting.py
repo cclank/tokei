@@ -94,6 +94,14 @@ class ClaudeWorkflowAccountingTests(unittest.TestCase):
                     self.assertEqual(sum(quota), 130)
                     self.assertAlmostEqual(ranges["all"]["cost"],
                                            USAGE._claude_event_cost({"model": OPUS, "in": 130}))
+                    for summary in (False, True):
+                        cache = USAGE._load_scan_cache(scan_summary=summary)
+                        review = USAGE.build_wrapped("all", refresh=False, _cache=cache)
+                        self.assertEqual(review["total_tokens"], 130)
+                        daily = USAGE.build_daily_costs("all", refresh=False, _cache=cache)["daily"]
+                        self.assertEqual({d["date"]: d["tokens"] for d in daily},
+                                         {self.now.date().isoformat(): 30,
+                                          (self.now - timedelta(days=1)).date().isoformat(): 100})
         self.write("s.jsonl", assistant("later", self.now + timedelta(seconds=1), inp=15),
                    cost_state("s", {OPUS: {"in": 160}}), append=True)
         ranges, quota = self.scan()

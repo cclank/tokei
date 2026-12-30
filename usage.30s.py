@@ -14,7 +14,7 @@
 # Cursor / Zed / Sub2API / z.ai 额度默认关闭；开启卡片后才复用本机登录态或 Keychain
 # API Key 查询对应官方/自托管接口。Antigravity 额度只探测已运行的 127.0.0.1 服务。
 # OpenCode Go 额度默认关闭；开启后复用本机 OpenCode 服务或 Go API Key 查询官方额度。
-# Qoder IDE 的组织账单需单独授权；只在后台向 api.qoder.com 查询所配成员的 IDE 事件。
+# Qoder IDE 的组织账单需单独授权，仅在后台向指定区域的 Qoder 官方接口查询 IDE 扣费。
 # 价格目录与 OpenAI 官方公开价格默认在后台每天核对；不上传本地模型、日志或凭据。
 #   Claude Code: ~/.claude/projects/<proj>/<session>.jsonl  (assistant 行 message.usage,增量)
 #   Codex:       ~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst] (token_count 事件,含额度;
@@ -15877,6 +15877,7 @@ def _qoder_ide_ranges(bounds, entry):
 _QODER_IDE_PROFILE = os.path.join(LOCALAPPDATA if _IS_WINDOWS else os.path.join(HOME, ".config"),
                                   "tokei", "qoder-ide-usage.json")
 _QODER_IDE_INTERVAL = 30 * 60
+_QODER_IDE_HOSTS = {"global": "api.qoder.com", "cn": "api.qoder.com.cn"}
 
 
 def _qoder_cache_json(path):
@@ -15887,7 +15888,10 @@ def _qoder_cache_json(path):
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 512 * 1024:
             return {}
-        with open(path, "rb") as f:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as f:
+            if not os.path.samestat(info, os.fstat(f.fileno())):
+                return {}
             data = json.loads(f.read(512 * 1024 + 1))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, RecursionError):
@@ -15898,7 +15902,7 @@ def _qoder_profile_stamp(info):
     import stat
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 16384
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            or not _IS_WINDOWS and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+            or not _IS_WINDOWS and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in (0o400, 0o600))):
         return None
     # No secret in the foreground collector. Changing/removing the profile
     # immediately invalidates the previous member's cached display.
@@ -15916,23 +15920,28 @@ def _qoder_billing_profile():
         data = json.loads(f.read(16385))
     if not isinstance(data, dict) or data.get("enabled") is not True:
         return None
-    org, member, key = (data.get(k) for k in ("organization_id", "member_id", "api_key"))
-    if (set(data) != {"enabled", "organization_id", "member_id", "api_key"}
+    region, org, member, key = (data.get(k) for k in ("region", "organization_id", "member_id", "api_key"))
+    if (set(data) != {"enabled", "region", "organization_id", "member_id", "api_key"}
+            or not isinstance(region, str) or region not in _QODER_IDE_HOSTS
             or not all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s)
                        for s in (org, member))
             or not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key)):
         return None
-    return stamp, org, member, key
+    return stamp, region, org, member, key
+
+
+class _QoderPageLimit(ValueError):
+    """The requested interval has more records than the bounded worker can read."""
 
 
 def _qoder_ide_events(profile, start, end, deadline, pages):
     """Read a complete inclusive interval. Never publish a page prefix."""
     from decimal import Decimal
     from urllib.parse import urlencode
-    stamp, org, member, key = profile
+    stamp, region, org, member, key = profile
     if not 0 <= end - start < 7 * 86400000:
         raise ValueError("invalid interval")
-    url = f"https://api.qoder.com/v1/organizations/{org}/members/{member}/usage-events"
+    url = f"https://{_QODER_IDE_HOSTS[region]}/v1/organizations/{org}/members/{member}/usage-events"
     query = {"sources": "IDE", "startDate": start, "endDate": end, "maxResults": 100}
     seen, events = set(), {}
     for _ in range(pages):
@@ -15976,7 +15985,24 @@ def _qoder_ide_events(profile, start, end, deadline, pages):
             raise ValueError("invalid billing cursor")
         seen.add(cursor)
         query["nextToken"] = cursor
-    raise ValueError("too many billing pages")
+    raise _QoderPageLimit("too many billing pages")
+
+
+def _qoder_billing_state(path):
+    state = _qoder_cache_json(path)
+    updated, days = state.get("as_of"), state.get("days")
+    if (type(updated) is not int or not 0 < updated < 2**34
+            or not isinstance(days, dict) or len(days) > 36525):
+        return {}
+    for dk, value in days.items():
+        try:
+            if date.fromisoformat(dk).isoformat() != dk:
+                return {}
+        except ValueError:
+            return {}
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= 1e12):
+            return {}
+    return state
 
 
 def _qoder_ide_refresh():
@@ -15989,12 +16015,12 @@ def _qoder_ide_refresh():
         profile = _qoder_billing_profile()
         if not profile:
             return False
-        stamp, org, member, _ = profile
-        scope = hashlib.sha256((org + ":" + member).encode()).hexdigest()
+        stamp, region, org, member, _ = profile
+        scope = hashlib.sha256((region + ":" + org + ":" + member).encode()).hexdigest()
         path = os.path.join(root, scope + ".json")
         # A valid profile with an unavailable bill is different from opt-out.
         _atomic_write_json(os.path.join(root, "current.json"), {"stamp": stamp, "scope": scope})
-        state = _qoder_cache_json(path)
+        state = _qoder_billing_state(path)
         now = int(_time.time() * 1000)
         today = datetime.fromtimestamp(now / 1000).date()
         days = state.get("days", {})
@@ -16013,22 +16039,33 @@ def _qoder_ide_refresh():
                 raise ValueError("missing previously billed day")
             days.update({dk: totals.get(dk) for dk in keys})
 
-        # Refresh open settlements; backfill at most one additional six-day
-        # window per run. Older observations stay available without re-scans.
+        # A busy member's six-day bill may never fit in four pages. Narrow
+        # subsequent backfills without extra requests or storing page cursors.
         fetch(today - timedelta(days=1), today, 8)
-        for age in range(2, 36, 6):
+        span = state.get("backfill_days", 6)
+        if type(span) is not int or span not in (1, 3, 6):
+            span = 6
+        for age in range(2, 38):
             end = today - timedelta(days=age)
-            begin = end - timedelta(days=5)
-            if any((end - timedelta(days=n)).isoformat() not in days for n in range(6)):
-                try:
-                    fetch(begin, end, 4)
-                except (OSError, ValueError, RuntimeError):
-                    pass  # historical page gaps remain explicitly partial
-                break
+            if end.isoformat() in days:
+                continue
+            begin = end
+            for n in range(1, min(span, 38 - age)):
+                day = end - timedelta(days=n)
+                if day.isoformat() in days:
+                    break
+                begin = day
+            try:
+                fetch(begin, end, 4)
+            except _QoderPageLimit:
+                span = max(1, span // 2)
+            except (OSError, ValueError, RuntimeError):
+                pass  # historical page gaps remain explicitly partial
+            break
         if (_qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE)) != stamp
                 or _tokei_config().get("qoder_ide_enabled") is not True):
             return False
-        _atomic_write_json(path, {"days": days, "as_of": now // 1000})
+        _atomic_write_json(path, {"days": days, "as_of": now // 1000, "backfill_days": span})
         return True
     finally:
         os.close(fd)
@@ -16040,14 +16077,11 @@ def _qoder_ide_bills(state, bounds, now):
     today = bounds["today"].date()
     for dk, value in state["days"].items():
         day = date.fromisoformat(dk)
-        if day > today:
+        if day > today or value is None:
             continue
         for k in classify_date(day, bounds):
             count[k] = count.get(k, 0) + 1
-            if value is not None:
-                if type(value) not in (int, float) or not 0 <= value <= 1e12:
-                    raise ValueError("invalid cached credits")
-                sums[k] = sums.get(k, 0) + Decimal(str(value))
+            sums[k] = sums.get(k, 0) + Decimal(str(value))
     result = {}
     for k, total in sums.items():
         expected = (1 if k in ("today", "yesterday") else 7 if k == "last_week"
@@ -16089,14 +16123,13 @@ def _qoder_ide_billing(local_only=False):
                     os.close(fd)
         current = _qoder_cache_json(os.path.join(root, "current.json"))
         if current.get("stamp") == stamp and re.fullmatch("[a-f0-9]{64}", current.get("scope", "")):
-            state = _qoder_cache_json(os.path.join(root, current["scope"] + ".json"))
+            state = _qoder_billing_state(os.path.join(root, current["scope"] + ".json"))
             if not state:
                 return {"ranges": {}, "stale": True}
             return _qoder_ide_bills(state, range_bounds(), now)
     except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         pass
     return None
-
 
 
 # ---------- Hermes ----------

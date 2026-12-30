@@ -34,7 +34,7 @@ class QoderIdeBillingTests(unittest.TestCase):
         self.stamp = int(self.now.timestamp() * 1000)
 
     def provision(self, **kw):
-        obj = dict(enabled=True, organization_id="org_2", member_id="member_3", api_key="test-secret")
+        obj = dict(enabled=True, region="global", organization_id="org_2", member_id="member_3", api_key="test-secret")
         self.profile.write_text(json.dumps(dict(obj, **kw)))
         self.profile.chmod(0o600)
 
@@ -68,7 +68,8 @@ class QoderIdeBillingTests(unittest.TestCase):
             self.assertFalse(u._qoder_ide_refresh())
             self.assertIsNone(u._qoder_ide_billing())
             self.config.write_text('{"qoder_ide_enabled":true}')
-            for invalid in (dict(enabled=False), dict(member_id="../other"),
+            for invalid in (dict(enabled=False), dict(member_id="../other"), dict(region=None),
+                            dict(region=[]), dict(region="https://api.qoder.com.cn"), dict(region="auto"),
                             dict(api_key="a\r\nX-Foo: new"), dict(endpoint="https://invalid.local"),
                             dict(organization_id="a?x=1"), dict(member_id=True)):
                 self.provision(**invalid)
@@ -85,6 +86,28 @@ class QoderIdeBillingTests(unittest.TestCase):
             self.assertIsNone(u._qoder_ide_billing())
             popen.assert_not_called()
             web.assert_not_called()
+
+    def test_explicit_region_is_required_and_never_falls_back_or_shares_data(self):
+        self.refresh(dict(usages=[self.event()]))
+        spec = json.loads(self.profile.read_text())
+        spec.pop("region")
+        self.profile.write_text(json.dumps(spec))
+        with mock.patch.object(u, "_provider_json_request") as web:
+            self.assertFalse(u._qoder_ide_refresh())
+            web.assert_not_called()
+        self.provision(region="cn")
+        with mock.patch.object(u, "_provider_json_request", side_effect=TimeoutError) as web, \
+                self.assertRaises(TimeoutError):
+            u._qoder_ide_refresh()
+        web.assert_called_once()
+        self.assertEqual(urlsplit(web.call_args.args[0]).netloc, "api.qoder.com.cn")
+        self.assertEqual(u._qoder_ide_billing(True)["ranges"], {})
+        with mock.patch.object(u, "_provider_json_request", side_effect=[
+                {"usages": [self.event(credits=7)]}, {"usages": []}]) as web:
+            self.assertTrue(u._qoder_ide_refresh())
+        self.assertEqual({urlsplit(c.args[0]).netloc for c in web.call_args_list}, {"api.qoder.com.cn"})
+        self.assertEqual(u._qoder_ide_billing(True)["ranges"]["today"]["credits"], 7)
+        self.assertEqual(len(list(self.cache.glob("?" * 64 + ".json"))), 2)
 
     def test_nonblocking_single_background_attempt_without_other_credentials(self):
         with mock.patch.object(u.subprocess, "Popen") as popen, \
@@ -161,6 +184,33 @@ class QoderIdeBillingTests(unittest.TestCase):
             self.assertNotIn("today", ranges)
             self.assertEqual(ranges["yesterday"]["credits"], 0.1)
 
+    def test_absent_day_is_not_a_confirmed_zero_in_a_longer_range(self):
+        bounds = u.range_bounds()
+        days = {(bounds["last_week"] + timedelta(days=i)).date().isoformat(): 0 for i in range(7)}
+        keys = sorted(days)
+        days[keys[0]] = 3
+        state = {"days": days, "as_of": self.stamp // 1000}
+        observed = u._qoder_ide_bills(state, bounds, state["as_of"])["ranges"]
+        self.assertEqual(observed["last_week"], {"credits": 3, "partial": False})
+        days[keys[-1]] = None
+        observed = u._qoder_ide_bills(state, bounds, state["as_of"])["ranges"]
+        self.assertEqual(observed["last_week"], {"credits": 3, "partial": True})
+
+    def test_busy_backfill_narrows_next_window_without_publishing_a_page_prefix(self):
+        closed = self.event(eventId="past", credits=5,
+                            timestamp=int((self.now - timedelta(days=2)).timestamp() * 1000))
+        for span in (6, 3):
+            queries = self.refresh({"usages": [self.event()]}, *[
+                {"usages": [closed], "nextToken": str(i)} for i in range(4)])
+            self.assertEqual(len(queries), 5)
+            first = datetime.fromtimestamp(int(queries[1]["startDate"][0]) / 1000).date()
+            self.assertEqual(first, self.now.date() - timedelta(days=span + 1))
+            self.assertEqual(u._qoder_ide_billing(True)["ranges"]["all"]["credits"], 0.1)
+        queries = self.refresh({"usages": [self.event()]}, {"usages": [closed]})
+        first = datetime.fromtimestamp(int(queries[1]["startDate"][0]) / 1000).date()
+        self.assertEqual(first, self.now.date() - timedelta(days=2))
+        self.assertEqual(u._qoder_ide_billing(True)["ranges"]["all"]["credits"], 5.1)
+
     def test_desktop_json_preserves_tokens_and_excludes_member_bills_from_sync(self):
         self.refresh(dict(usages=[self.event()]))
         usage = {"qoder": {"ranges": {"today": {"in": 17, "out": 2}}}}
@@ -180,10 +230,12 @@ class QoderIdeBillingTests(unittest.TestCase):
     def test_damaged_or_oversize_cache_cannot_block_usage(self):
         self.refresh(dict(usages=[self.event()]))
         file = next(self.cache.glob("?" * 64 + ".json"))
-        file.write_text("[" * 600000)
-        self.assertEqual(u._qoder_ide_billing(True)["ranges"], {})
-        self.refresh(dict(usages=[self.event()]))
-        self.assertEqual(u._qoder_ide_billing(True)["ranges"]["today"]["credits"], 0.1)
+        for invalid in ("[" * 600000, '{"days":null}', '{"days":{},"as_of":true}',
+                        '{"days":{"bad":0.5},"as_of":10}', '{"days":{"2026-10-01":-1},"as_of":10}'):
+            file.write_text(invalid)
+            self.assertEqual(u._qoder_ide_billing(True)["ranges"], {})
+            self.refresh(dict(usages=[self.event()]))
+            self.assertEqual(u._qoder_ide_billing(True)["ranges"]["today"]["credits"], 0.1)
 
     def test_capped_pagination_and_opt_out_during_request(self):
         with mock.patch.object(u, "_provider_json_request", side_effect=[

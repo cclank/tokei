@@ -42,7 +42,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **豆包工作（Doubao Work）** | 已缓存的 Agent 新建会话数、历史保留；连接豆包账号后可查询当前时段和 7 天额度、重置时间；尚无精确 Token 和速率 |
 | **Qoder Desktop** | Token、缓存、会话、调用次数、模型、[可选的组织成员 IDE 实扣积分](docs/qoder-ide-credits.md) |
 | **QoderWork** | Token、调用次数、子 Agent、时长、上下文 |
-| **Qoder CLI** | 会话、调用、工具、活跃时长、估算 Token |
+| **Qoder CLI** | 会话、调用、工具、活跃时长、Credits，有精确 usage 时显示 Token |
 | **Qoder CN** | 国内版单独统计：会话、调用、活跃时长、Credits；有精确 usage 时显示 Token |
 | **Hermes** | Token、成本、缓存命中率、模型 |
 | **ZCode** | Token（输入/输出/缓存/推理）、成本、模型 |
@@ -58,8 +58,6 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **OpenCode** | Token、成本、缓存命中率、模型 |
 | **Qwen Code** | Token、思考量、成本、模型 |
 | **千问办公（QwenWork）** | 套餐与加购积分余额、团队共享资源包 |
-| **Qoder** | Token、调用次数、配额 |
-| **QoderWork** | Token、调用次数、配额 |
 | **Kimi Code** | CLI 和 Kimi 桌面端内置 Kimi Code 的 Token（输入/输出/缓存）、会话、模型、项目，另可读取 CLI 订阅额度 |
 | **Muse 桌面版**（macOS，默认关闭） | 主聊天的输入、输出、平均输出速度、首字延迟和本机历史统计 |
 | **Muse Code** | Token（输入/输出/缓存/推理）、成本、模型、项目 |
@@ -257,8 +255,6 @@ chmod +x ~/.tokei/tokei-sync.sh
 | OpenCode | `~/.local/share/opencode/opencode.db`，旧版回退 `storage/message/` |
 | Qwen Code | `~/.qwen/usage/token-usage-*.jsonl` + `~/.qwen/usage_record.jsonl` |
 | 千问办公（QwenWork） | `~/.qwenworkcn/mcp-adaptor.config` + `.status.json` 文件元数据 + 官方桌面端 `127.0.0.1` MCP（默认关闭；需客户端运行且已登录） |
-| Qoder | `~/.qodo-ai/sessions/*.jsonl` |
-| QoderWork | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
 | Kimi Code | 默认读取 `~/.kimi-code`、旧版 `~/.kimi` 和桌面应用数据目录下 `kimi-desktop/daimon-share/daimon/runtime/kimi-code/home` 的会话日志。额度由 CLI 登录态查询 `api.kimi.com/coding/v1/usages` |
 | Muse 桌面版 | 在「设置 → 显示卡片」打开 Muse。首次使用在 Muse 主聊天发送一次 `/usage on`，已开启可跳过。Tokei 从本机缓存自动统计 Token 和速度，历史保存在 `~/.tokei/muse_history.sqlite3`。无需辅助功能权限，关闭卡片即停止采集。 |
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` |

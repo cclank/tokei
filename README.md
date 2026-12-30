@@ -264,7 +264,7 @@ chmod +x ~/.tokei/tokei-sync.sh
 | Muse Code | `${TOKEI_MUSE_DIR:-~/.local/share/muse}/sessions/*/*/*/session.jsonl` |
 | Command Code | `${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/*/*.jsonl` |
 | Reasonix | macOS 和 Linux 默认 `~/.reasonix/stats/YYYY-MM-DD.jsonl`，Windows 默认 `%APPDATA%/reasonix/stats/` |
-| TRAE Code CLI | `~/.trae/cli/{sessions,archived_sessions}/` 中的 `rollout-*.jsonl`，不含 TRAE IDE 和 SOLO |
+| TRAE Code CLI | `~/.trae/cli/{sessions,archived_sessions}/` 下的 `rollout-*.jsonl`，支持 `TRAECLI_HOME` 自定义目录，不含 TRAE IDE 和 SOLO |
 | Qoder Desktop | `~/Library/Application Support/Qoder/SharedClientCache/cache/db/local.db` |
 | QoderWork | `~/Library/Application Support/QoderWork/data/agents.db` |
 | Qoder CLI | `~/.qoder/projects/**/*.jsonl` |

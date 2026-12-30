@@ -248,6 +248,7 @@ TTFT 取这些样本中有效的 `llmFirstTokenLatencyMs` 中位数。首字等�
 - 两者按事件的带时区时间归到本地日期。输入拆为未命中、缓存读和缓存写，输出拆为普通输出和推理，每个 Token 只加一次。仅统计有相符计数的记录，不按文本长度估算。未提供耗时的记录不显示速率。
 - Reasonix 依次使用 `REASONIX_STATE_HOME`、`REASONIX_HOME` 或平台默认目录下的 `stats/`。[字段定义](https://github.com/esengine/DeepSeek-Reasonix/blob/cd20bb50be3b1eac5fad0648373a158c35767ae4/internal/state/stats/record.go)中，缓存写入属于未命中输入，计费倍率不会增加 Token。排除回合标记、仅记失败次数的行、标明估算的行和分项无法核对的行。调用次数仅涵盖有用量的行，旧格式每行按一次调用。统计文件没有会话 ID，因此不显示会话数。
 - TRAE Code CLI 2.0 只计 [rollout 示例](https://github.com/Javis603/token-monitor/issues/347) 中的 `last_token_usage`。累计数仅用于识别同一会话的重复更新。缺少单次计数时不把会话累计量算到当天。归档和活动目录的同一会话只保留一份。不读取桌面端数据库或登录凭据。
+- 如果启动 Tokei 的进程设置了 [`TRAECLI_HOME`](https://docs.trae.cn/cli_troubleshooting?lang=zh)，改从该本机目录的 `sessions` 和 `archived_sessions` 读取。拒绝相对路径、UNC 共享及已知的 Codex 会话根目录。
 - 费用按 Tokei 的公开 API 价格估算，无法据此推算订阅账单或 TRAE 点数。仅保留日汇总、小时分布、模型和去重所需的标识，原文件清理后由本地账本保留历史用量。
 
 **Command Code** — 各 token 字段是独立桶:

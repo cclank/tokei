@@ -20525,6 +20525,46 @@ def _trae_cli_usage(row):
     return ts, model, values, 0, key
 
 
+def _trae_cli_root():
+    import stat
+
+    root = os.environ.get("TRAECLI_HOME")
+    if not root:
+        return os.path.join(HOME, ".trae", "cli")
+    # Only the CLI runtime location is relevant. Never expand a relative,
+    # UNC or device path, including an absolute path disguised after "~/".
+    if root.startswith("~/") or (_IS_WINDOWS and root.startswith("~\\")):
+        if root[2:].startswith(("/", "\\")) or _WINDOWS_ABS_PATH.match(root[2:]):
+            return None
+        root = os.path.join(HOME, root[2:])
+    if (not os.path.isabs(root) or root.replace("\\", "/").startswith("//")
+            or ".." in Path(root).parts or (_IS_WINDOWS and not _WINDOWS_ABS_PATH.match(root))):
+        return None
+    path = Path(os.path.normpath(root))
+    if not path.name or path.name.casefold() == ".codex":
+        return None
+    # Both tools use event_msg/token_count. Don't bill the same rollout twice.
+    codex_roots = {os.path.dirname(CODEX_DIR), os.path.dirname(CODEX_ARCHIVED_DIR),
+                   os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")}
+    for key in ("TOKEI_CODEX_DIR", "TOKEI_CODEX_ARCHIVED_DIR"):
+        codex_roots.update(os.path.dirname(_expand_path(p))
+                           for p in os.environ.get(key, "").split(os.pathsep) if p.strip())
+    if str(path).casefold() in {os.path.normpath(os.path.expanduser(p)).casefold() for p in codex_roots}:
+        return None
+    # Validate custom parents from the top down. A link several levels up
+    # could otherwise redirect the scan into a different provider's files.
+    try:
+        base = Path(HOME) if Path(HOME) in path.parents else Path(path.anchor)
+        for part in path.relative_to(base).parts:
+            base /= part
+            st = os.lstat(base)
+            if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+    except (OSError, ValueError):
+        return None
+    return str(path)
+
+
 def _usage_log_directories(tool):
     if tool == "reasonix":
         root = os.environ.get("REASONIX_STATE_HOME") or os.environ.get("REASONIX_HOME")
@@ -20533,9 +20573,12 @@ def _usage_log_directories(tool):
             root = os.path.join(roaming, "reasonix") if os.name == "nt" else os.path.join(HOME, ".reasonix")
         if os.path.isabs(root) and not root.startswith(("//", "\\\\")):
             yield os.path.join(root, "stats")
-    else:
+    elif tool == "trae_cli":
+        root = _trae_cli_root()
+        if not root:
+            return
         for name in ("sessions", "archived_sessions"):
-            yield os.path.join(HOME, ".trae", "cli", name)
+            yield os.path.join(root, name)
 
 
 def _usage_log_files(tool):

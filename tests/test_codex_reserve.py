@@ -590,14 +590,13 @@ class CodexLunaReserveTests(unittest.TestCase):
         self.assertIn("+ (usage.codex.reserveRanges?.get(key).cost ?? 0)", dashboard)
         self.assertIn("Self.sum([r.in, r.cached, r.out, reserve.in, reserve.cached, reserve.out])", menu_bar_tokens)
 
-    def test_expired_reserve_quota_resets_or_becomes_stale_from_consumption(self):
+    def test_expired_reserve_quota_waits_for_a_new_reading_regardless_of_local_usage(self):
         now = datetime.now(timezone.utc).replace(minute=30, second=0, microsecond=0)
         reset = int((now - timedelta(hours=1)).timestamp())
         limits = _reserve_rl()
         limits["primary"]["resets_at"] = reset
 
-        for consumed_after_reset, expected_used, expected_reset, expected_stale in (
-                (False, 0.0, None, False), (True, 10.0, reset, True)):
+        for consumed_after_reset in (False, True):
             with self.subTest(consumed_after_reset=consumed_after_reset), \
                  tempfile.TemporaryDirectory() as tmp:
                 USAGE._LEDGER_CACHE.update(data=None, dirty=False)
@@ -611,9 +610,9 @@ class CodexLunaReserveTests(unittest.TestCase):
                 result, _ = self._scan(tmp)
 
             quota = result["reserve_quota"]
-            self.assertEqual(quota["used_percent"], expected_used)
-            self.assertEqual(quota["resets_at"], expected_reset)
-            self.assertEqual(quota["stale"], expected_stale)
+            self.assertEqual(quota["used_percent"], 10.0)
+            self.assertEqual(quota["resets_at"], reset)
+            self.assertTrue(quota["stale"])
 
     def test_reserve_cost_uses_luna_pricing(self):
         luna = USAGE._codex_estimated_cost("gpt-5.6-luna", 1000, 900, 100)

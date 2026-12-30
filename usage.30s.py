@@ -4636,17 +4636,26 @@ def _atomic_write_json(path, data):
 def _window_from_codex_live(window):
     if not isinstance(window, dict):
         return None
-    used = window.get("used_percent")
-    reset_at = window.get("reset_at")
-    reset_after = window.get("reset_after_seconds")
-    if reset_at is None and reset_after is not None:
-        reset_at = int(datetime.now().timestamp() + float(reset_after))
-    out = {}
-    if used is not None:
-        out["used_percent"] = float(used)
+    used = _provider_number(window.get("used_percent"))
+    if used is None or not 0 <= used <= 100:
+        return None
+    reset_at = _provider_number(window.get("reset_at"))
+    if window.get("reset_at") is None and window.get("reset_after_seconds") is not None:
+        reset_after = _provider_number(window["reset_after_seconds"])
+        if reset_after is None or reset_after < 0:
+            return None
+        reset_at = datetime.now().timestamp() + reset_after
+    if window.get("reset_at") is not None and reset_at is None:
+        return None
+    out = {"used_percent": used}
     if window.get("limit_window_seconds") is not None:
-        out["window_minutes"] = int(round(float(window["limit_window_seconds"]) / 60))
+        seconds = _provider_number(window["limit_window_seconds"])
+        if seconds is None or seconds < 60:
+            return None
+        out["window_minutes"] = round(seconds / 60)
     if reset_at is not None:
+        if not 1 <= reset_at < 253402300800:
+            return None
         out["resets_at"] = int(reset_at)
     return out or None
 
@@ -4773,12 +4782,20 @@ def _codex_limits_exhausted_reset_at(limits, now_epoch=None):
     return min(exhausted_resets) if exhausted_resets else None
 
 
+def _codex_quota_cache_state():
+    cached = _load_json(CODEX_QUOTA_CACHE, {})
+    return cached if isinstance(cached, dict) else {}
+
+
 def _cached_codex_live_limits(max_age, allow_active_window=False, account_key=None,
                               auth_key=None, now_epoch=None):
-    cached = _load_json(CODEX_QUOTA_CACHE, {})
+    cached = _codex_quota_cache_state()
     fetched_at = cached.get("fetched_at")
     limits = cached.get("limits")
     if not fetched_at or not isinstance(limits, dict) or not limits:
+        return None
+    if any(limits.get(k) is not None and not isinstance(limits[k], dict)
+           for k in ("primary", "secondary", "monthly_quota")):
         return None
     cached_account_key = cached.get("account_key")
     if account_key and cached_account_key and cached_account_key != account_key:
@@ -4821,6 +4838,12 @@ def _codex_live_snapshot_is_current(live_updated, local_updated):
         return float(live_updated) >= local_epoch
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _codex_snapshot_has_reading(limits, at):
+    values = _codex_quota_values(limits, now_epoch=at)
+    return (any(values[k] is not None and not values[k + "_stale"] for k in ("p5", "pw"))
+            or (values.get("monthly_quota") or {}).get("stale") is False)
 
 
 def _decode_jwt_claims(token):
@@ -4999,7 +5022,7 @@ def fetch_codex_live_limits():
         _CODEX_QUOTA_TTL, account_key=account_key, auth_key=auth_key)
     if cached:
         return cached
-    cache_state = _load_json(CODEX_QUOTA_CACHE, {})
+    cache_state = _codex_quota_cache_state()
     # 失败退避:网络不可达(如公司代理拦截)时 5 分钟内不再联网重试,
     # 否则每轮 30s 刷新都会白等约 6s 超时
     last_failure = cache_state.get("last_failure_at", 0)
@@ -5026,18 +5049,21 @@ def fetch_codex_live_limits():
             raise ValueError("invalid Codex usage response")
         plan = data.get("plan_type")
         fetched_at = datetime.now().timestamp()
-        _atomic_write_json(CODEX_QUOTA_CACHE, {
-            "fetched_at": fetched_at,
-            "limits": limits,
-            "plan": plan,
-            "account_key": account_key,
-            "auth_key": auth_key,
-            "source": "live",
-        })
+        try:
+            _atomic_write_json(CODEX_QUOTA_CACHE, {
+                "fetched_at": fetched_at,
+                "limits": limits,
+                "plan": plan,
+                "account_key": account_key,
+                "auth_key": auth_key,
+                "source": "live",
+            })
+        except OSError:
+            pass  # A read-only cache must not discard a successful account reading.
         return limits, plan, fetched_at
     except Exception:
         try:
-            state = _load_json(CODEX_QUOTA_CACHE, {})
+            state = _codex_quota_cache_state()
             if state.get("account_key") not in (None, account_key):
                 state = {}
             state["last_failure_at"] = datetime.now().timestamp()
@@ -5467,7 +5493,7 @@ def _codex_duration_slot(limits, duration, legacy_name):
         if minutes == duration or (minutes is None and name == legacy_name):
             used, reset = slot.get("used_percent"), slot.get("resets_at")
             if (type(used) in (int, float) and 0 <= used <= 100
-                    and type(reset) in (int, float) and math.isfinite(reset) and reset > 0):
+                    and type(reset) in (int, float) and 0 < reset < 253402300800):
                 return name, slot
     return None, None
 
@@ -7683,6 +7709,8 @@ def scan_codex(bounds, cache, local_only=False):
                                 if _codex_backfill_reserve_mirror(f, events, entry, mirror):
                                     dedupe_paths.add(f)
                     rl = (o.get("payload") or {}).get("rate_limits")
+                    if not isinstance(rl, dict):
+                        rl = None  # Optional quota metadata must not drop a real token event.
                     if ts and rl:
                         if rl.get("limit_id") == "codex":
                             _codex_record_week_peak(week_peaks, rl, int(ts.timestamp()))
@@ -8035,7 +8063,11 @@ def scan_codex(bounds, cache, local_only=False):
     # live_updated 只在 if live 分支内有定义,先在外面兜底。
     limits_updated = _iso_to_epoch(selected_limits_ts)
     live = None if local_only else fetch_codex_live_limits()
-    if live and _codex_live_snapshot_is_current(live[2], selected_limits_ts):
+    # A resumed log can have a new timestamp but only expired or malformed windows.
+    # Fall back to the account snapshot as a whole, keeping its real observation time.
+    if live and (_codex_live_snapshot_is_current(live[2], selected_limits_ts)
+                 or (not _codex_snapshot_has_reading(latest_limits, limits_updated)
+                     and _codex_snapshot_has_reading(live[0], limits_updated))):
         latest_limits, live_plan, live_updated = live
         # The selected reading may be from a different account. Never
         # attach a previous log's plan to an unlabelled live window.
@@ -8051,7 +8083,7 @@ def scan_codex(bounds, cache, local_only=False):
             latest_limits = {**latest_limits, name: five}
             limits_updated = min(limits_updated, int(observed))
 
-    # 窗口翻篇后本机又消耗了多少 —— 用来区分「确实回满了」和「读数已经失真」。
+    # 本机消耗仅供统计。其他设备可能已经使用额度，不能由本机零用量推算余额。
     # now_epoch=0 让映射函数只做槽位归类,不触发过期处理。
     slots = _codex_quota_values(latest_limits, now_epoch=0)
     limits_consumed = {
@@ -8074,13 +8106,12 @@ def scan_codex(bounds, cache, local_only=False):
 
     reserve_quota = None
     if reserve_limits:
-        r_primary = (reserve_limits.get("primary") or {})
+        r_primary = reserve_limits.get("primary")
+        if not isinstance(r_primary, dict):
+            r_primary = {}
         is_week = r_primary.get("window_minutes") == 7 * 24 * 60
         pct_key, reset_key = ("pw", "rw") if is_week else ("p5", "r5")
-        initial = _codex_quota_values(reserve_limits, now_epoch=0)
-        consumed = _codex_used_since(merged_reserve_days, initial[reset_key])
-        normalized = _codex_quota_values(
-            reserve_limits, consumed={pct_key: consumed})
+        normalized = _codex_quota_values(reserve_limits)
         reserve_quota = {
             "used_percent": normalized[pct_key],
             "resets_at": normalized[reset_key],
@@ -8106,8 +8137,7 @@ def _codex_used_since(days, since_epoch):
     """since_epoch 之后本机消耗的 codex token;拿不到就返回 None。
 
     账本里 in 已含 cached,所以口径是 in+out(与 hours 一致)。起始那天按 hours[24]
-    从重置小时切起;宁可把重置那个整点全算进来,也不要漏报消耗——漏报会让一份
-    已经失真的额度读数被当成"还满着"。
+    从重置小时切起，包含重置所在的完整小时，仅作本机统计。
     """
     if not isinstance(days, dict) or not since_epoch:
         return None
@@ -8133,10 +8163,12 @@ def _codex_used_since(days, since_epoch):
 def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
     """Map Codex rate-limit slots by duration; primary/secondary roles can change.
 
-    consumed = {"p5": n, "pw": n}:该窗口 resets_at 之后本机又消耗了多少 token。
+    The legacy consumed argument cannot establish the balance of an account-wide window.
     """
     values = {"p5": None, "pw": None, "r5": None, "rw": None,
               "p5_stale": False, "pw_stale": False}
+    if not isinstance(limits, dict):
+        return values
     for slot_name in ("primary", "secondary"):
         slot = (limits or {}).get(slot_name) or {}
         if not isinstance(slot, dict) or not slot:
@@ -8144,12 +8176,18 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
         minutes = slot.get("window_minutes")
         if minutes in _CODEX_MONTH_MINUTES and not _codex_is_reserve_limits(limits):
             continue
+        used = _provider_number(slot.get("used_percent"))
+        reset = _provider_number(slot.get("resets_at"))
+        if used is None or not 0 <= used <= 100:
+            continue
+        if slot.get("resets_at") is not None and (reset is None or not 1 <= reset < 253402300800):
+            continue
         # Older logs use primary=5h and secondary=7d. Newer plans may expose
         # the 7d window as primary with no secondary, so duration is canonical.
         is_week = minutes == 7 * 24 * 60 or (minutes is None and slot_name == "secondary")
         pct_key, reset_key = ("pw", "rw") if is_week else ("p5", "r5")
-        values[pct_key] = slot.get("used_percent")
-        values[reset_key] = slot.get("resets_at")
+        values[pct_key] = used
+        values[reset_key] = int(reset) if reset is not None else None
 
     now_epoch = now_epoch if now_epoch is not None else int(datetime.now().timestamp())
     monthly = _codex_monthly_quota(limits, now_epoch, updated)
@@ -8164,13 +8202,8 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
                     and not -300 <= now_epoch - updated <= _QUOTA_EXHAUSTED_RECHECK_TTL):
                 values[f"{pct_key}_stale"] = True
             continue
-        # 窗口已经翻篇。此后一个 token 都没用 = 确实回满了;用过 = 这份读数已经
-        # 失真,标出来让界面说"已过期"。谎报满额比承认不知道危险得多(issue #63)。
-        if (consumed or {}).get(pct_key) == 0:
-            values[pct_key] = 0.0
-            values[reset_key] = None
-        elif values[pct_key] is not None:
-            values[f"{pct_key}_stale"] = True
+        # Retain the deadline so the UI can show “已重置” without inventing a 100% balance.
+        values[f"{pct_key}_stale"] = True
     return values
 
 

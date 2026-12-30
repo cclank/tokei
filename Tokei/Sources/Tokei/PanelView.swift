@@ -877,7 +877,7 @@ struct PanelView: View {
                          active: u.doubaoWork.hasActivity, tint: Theme.doubaoWork,
                          content: AnyView(doubaoWorkBlock(u.doubaoWork.ranges.get(sel)))),
             ToolCardItem(id: "qoder", name: "Qoder Desktop", visible: showQoder,
-                         active: qr.calls > 0 || qr.in + qr.cached + qr.out > 0,
+                         active: qr.calls > 0 || qr.in + qr.cached + qr.out > 0 || u.qoder.billing?.ranges[sel.rawValue] != nil,
                          tint: Theme.qoder, content: AnyView(qoderIdeBlock(u.qoder, qr))),
             ToolCardItem(id: "qoderwork", name: "QoderWork", visible: showQoderWork,
                          active: qwr.calls > 0 || qwr.totalTokens > 0,
@@ -2815,15 +2815,25 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHeadPlain("Qoder Desktop", tint: Theme.qoder, toolID: "qoder")
             let total = r.in + r.cached + r.out
-            if r.calls > 0 || total > 0 {
+            let bill = q.billing?.ranges[sel.rawValue]
+            if r.calls > 0 || total > 0 || bill != nil {
                 if total > 0 {
                     CostHeadline(value: Fmt.human(total), caption: L("%@ 总量", sel.label), tint: Theme.qoder)
                 }
                 metricGrid({
-                    var items: [Metric] = [
-                        .init("terminal", L("模型调用"), "\(r.calls)"),
-                        .init("person.2", L("会话"), "\(r.sessions)"),
-                    ]
+                    var items: [Metric] = []
+                    if let billing = q.billing {
+                        let title = bill?.partial == true ? L("成员积分 · 部分") : L("成员积分")
+                        let value = bill.map { $0.credits > 0 && $0.credits < 0.01
+                            ? "<0.01" : Fmt.credits($0.credits) } ?? "—"
+                        let updated = billing.as_of.map { L("上次更新 %@", Fmt.reset($0)) } ?? L("更新时间未知")
+                        items.append(.init("circle.hexagongrid.fill", title, value,
+                            help: L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。") + "\n" + updated))
+                    }
+                    if r.calls > 0 || total > 0 {
+                        items.append(.init("terminal", L("模型调用"), "\(r.calls)"))
+                        items.append(.init("person.2", L("会话"), "\(r.sessions)"))
+                    }
                     if r.sub_agents > 0 {
                         items.append(.init("point.3.connected.trianglepath.dotted", L("子agent"), "\(r.sub_agents)"))
                     }
@@ -2847,6 +2857,9 @@ struct PanelView: View {
                     }
                     return items
                 }(), tint: Theme.qoder)
+                if let billing = q.billing, billing.stale, bill != nil {
+                    staleQuotaFootnote(updated: billing.as_of, help: L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。"))
+                }
                 if let model = q.model, !model.isEmpty {
                     modelBadge(model, tint: Theme.qoder)
                 }

@@ -40,7 +40,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Grok Build CLI** | 本机 Token（输入/输出/缓存/推理）、会话、上下文、延迟和额度，可选实时查询 |
 | **Grok Bot** | 本地会话活动；授权后显示官方 Token、缓存、模型、成本与账号额度 |
 | **豆包工作（Doubao Work）** | 已缓存的 Agent 新建会话数、历史保留；连接豆包账号后可查询当前时段和 7 天额度、重置时间；尚无精确 Token 和速率 |
-| **Qoder Desktop** | Token、缓存、会话、调用次数、模型 |
+| **Qoder Desktop** | Token、缓存、会话、调用次数、模型、[可选的组织成员 IDE 实扣积分](docs/qoder-ide-credits.md) |
 | **QoderWork** | Token、调用次数、子 Agent、时长、上下文 |
 | **Qoder CLI** | 会话、调用、工具、活跃时长、估算 Token |
 | **Qoder CN** | 国内版单独统计：会话、调用、活跃时长、Credits；有精确 usage 时显示 Token |

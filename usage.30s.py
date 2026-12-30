@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=64
+# TOKEI_COLLECTOR_REVISION=65
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -14,6 +14,7 @@
 # Cursor / Zed / Sub2API / z.ai 额度默认关闭；开启卡片后才复用本机登录态或 Keychain
 # API Key 查询对应官方/自托管接口。Antigravity 额度只探测已运行的 127.0.0.1 服务。
 # OpenCode Go 额度默认关闭；开启后复用本机 OpenCode 服务或 Go API Key 查询官方额度。
+# Qoder IDE 的组织账单需单独授权；只在后台向 api.qoder.com 查询所配成员的 IDE 事件。
 # 价格目录与 OpenAI 官方公开价格默认在后台每天核对；不上传本地模型、日志或凭据。
 #   Claude Code: ~/.claude/projects/<proj>/<session>.jsonl  (assistant 行 message.usage,增量)
 #   Codex:       ~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst] (token_count 事件,含额度;
@@ -15781,6 +15782,233 @@ def _qoder_ide_ranges(bounds, entry):
     return {"ranges": B, "model": entry.get("model")}
 
 
+# Qoder Enterprise: separate, opt-in member billing. This is never inferred
+# from token_info, never added to the device ledger or published to peers.
+_QODER_IDE_PROFILE = os.path.join(LOCALAPPDATA if _IS_WINDOWS else os.path.join(HOME, ".config"),
+                                  "tokei", "qoder-ide-usage.json")
+_QODER_IDE_INTERVAL = 30 * 60
+
+
+def _qoder_cache_json(path):
+    # The largest file holds one number per day. Reject pipes, links and
+    # unbounded input on the foreground path even if the cache is damaged.
+    import stat
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 512 * 1024:
+            return {}
+        with open(path, "rb") as f:
+            data = json.loads(f.read(512 * 1024 + 1))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _qoder_profile_stamp(info):
+    import stat
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 16384
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not _IS_WINDOWS and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        return None
+    # No secret in the foreground collector. Changing/removing the profile
+    # immediately invalidates the previous member's cached display.
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size]
+
+
+def _qoder_billing_profile():
+    stamp = _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE))
+    if not stamp or _tokei_config().get("qoder_ide_enabled") is not True:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(_QODER_IDE_PROFILE, flags), "rb") as f:
+        if _qoder_profile_stamp(os.fstat(f.fileno())) != stamp:
+            return None
+        data = json.loads(f.read(16385))
+    if not isinstance(data, dict) or data.get("enabled") is not True:
+        return None
+    org, member, key = (data.get(k) for k in ("organization_id", "member_id", "api_key"))
+    if (set(data) != {"enabled", "organization_id", "member_id", "api_key"}
+            or not all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s)
+                       for s in (org, member))
+            or not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key)):
+        return None
+    return stamp, org, member, key
+
+
+def _qoder_ide_events(profile, start, end, deadline, pages):
+    """Read a complete inclusive interval. Never publish a page prefix."""
+    from decimal import Decimal
+    from urllib.parse import urlencode
+    stamp, org, member, key = profile
+    if not 0 <= end - start < 7 * 86400000:
+        raise ValueError("invalid interval")
+    url = f"https://api.qoder.com/v1/organizations/{org}/members/{member}/usage-events"
+    query = {"sources": "IDE", "startDate": start, "endDate": end, "maxResults": 100}
+    seen, events = set(), {}
+    for _ in range(pages):
+        remaining = deadline - _time.monotonic()
+        if (remaining <= 0 or _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE)) != stamp
+                or _tokei_config().get("qoder_ide_enabled") is not True):
+            raise ValueError("expired billing request")
+        page = _provider_json_request(url + "?" + urlencode(query),
+            headers={"Authorization": "Bearer " + key}, timeout=min(4, remaining),
+            max_bytes=512 * 1024)
+        rows = page.get("usages") if isinstance(page, dict) else None
+        if not isinstance(rows, list) or len(rows) > 100 or page.get("error"):
+            raise ValueError("invalid billing response")
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("source"), str):
+                raise ValueError("invalid billing source")
+            if row["source"] != "IDE":
+                continue
+            event, ts, credits = row.get("eventId"), row.get("timestamp"), row.get("credits")
+            if (row.get("memberId", member) != member
+                    or not isinstance(event, str) or not 0 < len(event) <= 256
+                    or type(ts) is not int or not start <= ts <= end
+                    or type(credits) not in (int, float) or not 0 <= credits <= 1e9):
+                raise ValueError("invalid IDE billing event")
+            finished = parse_ts(row.get("finishAt"))
+            revision = finished.timestamp() if finished and finished.tzinfo else 0
+            record = (ts, Decimal(str(credits)), revision)
+            prev = events.get(event)
+            if prev and (prev[0] != ts or prev[2] == revision and prev[1] != record[1]):
+                raise ValueError("ambiguous IDE event")
+            if not prev or prev[2] < revision:
+                events[event] = record
+        cursor = page.get("nextToken", "")
+        if cursor == "":
+            totals = {}
+            for ts, amount, _ in events.values():
+                day = datetime.fromtimestamp(ts / 1000).date().isoformat()
+                totals[day] = totals.get(day, 0) + amount
+            return {dk: float(total) for dk, total in totals.items()}
+        if not isinstance(cursor, str) or len(cursor) > 4096 or cursor in seen or not rows:
+            raise ValueError("invalid billing cursor")
+        seen.add(cursor)
+        query["nextToken"] = cursor
+    raise ValueError("too many billing pages")
+
+
+def _qoder_ide_refresh():
+    """Called only in a separate, restricted worker. Persist daily totals only."""
+    root = os.path.join(_USER_DIR, "cache", "qoder-ide")
+    fd = _try_update_lock(os.path.join(root, "refresh.lock"))
+    if fd is None:
+        return False
+    try:
+        profile = _qoder_billing_profile()
+        if not profile:
+            return False
+        stamp, org, member, _ = profile
+        scope = hashlib.sha256((org + ":" + member).encode()).hexdigest()
+        path = os.path.join(root, scope + ".json")
+        # A valid profile with an unavailable bill is different from opt-out.
+        _atomic_write_json(os.path.join(root, "current.json"), {"stamp": stamp, "scope": scope})
+        state = _qoder_cache_json(path)
+        now = int(_time.time() * 1000)
+        today = datetime.fromtimestamp(now / 1000).date()
+        days = state.get("days", {})
+        deadline = _time.monotonic() + 12
+
+        def fetch(first, last, pages):
+            # Local midnights (including DST); adjacent inclusive API windows
+            # must not share the midnight event.
+            start = int(datetime.combine(first, datetime.min.time()).timestamp()) * 1000
+            stop = datetime.combine(last + timedelta(days=1), datetime.min.time())
+            totals = _qoder_ide_events(profile, start, min(now, int(stop.timestamp()) * 1000 - 1),
+                                       deadline, pages)
+            keys = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
+            # An empty bill may mean unsettled usage. Do not erase a real bill.
+            if any(dk not in totals and days.get(dk) is not None for dk in keys):
+                raise ValueError("missing previously billed day")
+            days.update({dk: totals.get(dk) for dk in keys})
+
+        # Refresh open settlements; backfill at most one additional six-day
+        # window per run. Older observations stay available without re-scans.
+        fetch(today - timedelta(days=1), today, 8)
+        for age in range(2, 36, 6):
+            end = today - timedelta(days=age)
+            begin = end - timedelta(days=5)
+            if any((end - timedelta(days=n)).isoformat() not in days for n in range(6)):
+                try:
+                    fetch(begin, end, 4)
+                except (OSError, ValueError, RuntimeError):
+                    pass  # historical page gaps remain explicitly partial
+                break
+        if (_qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE)) != stamp
+                or _tokei_config().get("qoder_ide_enabled") is not True):
+            return False
+        _atomic_write_json(path, {"days": days, "as_of": now // 1000})
+        return True
+    finally:
+        os.close(fd)
+
+
+def _qoder_ide_bills(state, bounds, now):
+    from decimal import Decimal
+    sums, count = {}, {}
+    today = bounds["today"].date()
+    for dk, value in state["days"].items():
+        day = date.fromisoformat(dk)
+        if day > today:
+            continue
+        for k in classify_date(day, bounds):
+            count[k] = count.get(k, 0) + 1
+            if value is not None:
+                if type(value) not in (int, float) or not 0 <= value <= 1e12:
+                    raise ValueError("invalid cached credits")
+                sums[k] = sums.get(k, 0) + Decimal(str(value))
+    result = {}
+    for k, total in sums.items():
+        expected = (1 if k in ("today", "yesterday") else 7 if k == "last_week"
+                    else None if k == "all" else (today - bounds[k].date()).days + 1)
+        result[k] = {"credits": float(total), "partial": count[k] != expected}
+    return {"ranges": result, "as_of": state["as_of"],
+            "stale": not 0 <= now - state["as_of"] < _QODER_IDE_INTERVAL + 120}
+
+
+def _qoder_ide_billing(local_only=False):
+    # Do not touch credentials or launch anything on the normal, unconfigured path.
+    try:
+        stamp = _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE))
+        if not stamp or _tokei_config().get("qoder_ide_enabled") is not True:
+            return None
+        now = int(_time.time())
+        root = os.path.join(_USER_DIR, "cache", "qoder-ide")
+        attempt = os.path.join(root, "attempt.json")
+
+        def due():
+            last = _qoder_cache_json(attempt)
+            return last.get("stamp") != stamp or not 0 <= now - last.get("time", 0) < _QODER_IDE_INTERVAL
+
+        if not local_only and due():
+            fd = _try_update_lock(os.path.join(root, "schedule.lock"))
+            if fd is not None:
+                try:
+                    if due():
+                        _atomic_write_json(attempt, {"stamp": stamp, "time": now})
+                        env = {k: os.environ[k] for k in ("HOME", "USERPROFILE", "LOCALAPPDATA",
+                            "SYSTEMROOT", "SystemRoot", "TOKEI_WINDOWS_STATE_DIR", "TZ") if k in os.environ}
+                        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--refresh-qoder-ide"],
+                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=not _IS_WINDOWS,
+                            **_NO_WINDOW)
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+        current = _qoder_cache_json(os.path.join(root, "current.json"))
+        if current.get("stamp") == stamp and re.fullmatch("[a-f0-9]{64}", current.get("scope", "")):
+            state = _qoder_cache_json(os.path.join(root, current["scope"] + ".json"))
+            if not state:
+                return {"ranges": {}, "stale": True}
+            return _qoder_ide_bills(state, range_bounds(), now)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+
 # ---------- Hermes ----------
 # SQLite: ~/.hermes/state.db (旧布局) + ~/.hermes/profiles/*/state.db (profile 布局)
 # agent.log 每次 API 调用一行：
@@ -24750,6 +24978,9 @@ def _sync_safe_usage_payload(payload):
     gemini = snapshot.get("gemini")
     if isinstance(gemini, dict) and "profiles" in gemini:
         snapshot["gemini"] = {key: value for key, value in gemini.items() if key != "profiles"}
+    qoder = snapshot.get("qoder")
+    if isinstance(qoder, dict) and "billing" in qoder:
+        snapshot["qoder"] = {key: value for key, value in qoder.items() if key != "billing"}
     errors = snapshot.get("_errors")
     local_quota_errors = {"antigravity_quota", "opencode_go_quota", "kiro_quota", "skydive", "muse"}
     if isinstance(errors, dict) and local_quota_errors.intersection(errors):
@@ -24941,6 +25172,10 @@ def _annual_estimate(ledger, today):
 def main_json():
     local_only = "--local-only" in sys.argv
     d = compute(local_only=local_only, opencode_go_quota=not local_only, kiro_quota=not local_only)
+    if isinstance(d.get("qoder"), dict):
+        billing = _qoder_ide_billing(local_only)
+        if billing:
+            d["qoder"]["billing"] = billing
     d["_pricing"] = _pricing_metadata()
     # Keep the optional local hint out of shared snapshots and pricing requests.
     hint = (_annual_estimate(_LEDGER_CACHE.get("data"), date.today())
@@ -25467,7 +25702,10 @@ def _pricing_refresh_due(state, unknown=(), now=None):
 
 def _pricing_update_lock():
     """价格下载使用独立的非阻塞锁，避免拖慢用量扫描。"""
-    path = PRICING_UPDATE_STATE + ".lock"
+    return _try_update_lock(PRICING_UPDATE_STATE + ".lock")
+
+
+def _try_update_lock(path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -29113,6 +29351,12 @@ def _detect_local_servers(project_paths):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--refresh-qoder-ide"]:
+        try:
+            sys.exit(0 if _qoder_ide_refresh() else 1)
+        except Exception:
+            # Billing errors may contain account data. Never print them.
+            sys.exit(1)
     _PIPED_PROVIDER_KEYS = _read_provider_keys_from_stdin()
     if _IS_WINDOWS:
         # Windows 管道按系统代码页（GBK / cp1252）编码，中文和 ⚡ 这类符号会直接报错；

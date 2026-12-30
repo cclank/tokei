@@ -1039,3 +1039,6 @@
 "暂时无法获取 Kiro 额度，稍后会自动重试。" = "Crédits Kiro indisponibles. Tokei réessaiera bientôt.";
 "无法保存 Kiro 设置，请检查本机配置文件。" = "Impossible d’enregistrer les réglages Kiro. Vérifiez le fichier de configuration local.";
 "通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。" = "Consulte /usage dans votre session Kiro CLI toutes les 10 minutes. Le solde reste sur cet appareil.";
+"成员积分" = "Crédits membre";
+"成员积分 · 部分" = "Crédits · Partiel";
+"该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。" = "Crédits IDE facturés sur tous les appareils du membre, hors CLI. Un tiret indique une facture en attente ou indisponible.";

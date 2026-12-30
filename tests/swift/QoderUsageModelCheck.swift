@@ -52,6 +52,16 @@ struct QoderUsageModelCheck {
         try expect(desktop.in + desktop.cached + desktop.out == 105,
                    "Qoder Desktop keeps its own token contract")
 
+        var ide = QoderIdeStat(ranges: .empty, model: nil)
+        try expect(ide.billing == nil, "legacy usage has no invented credits")
+        ide.billing = try JSONDecoder().decode(QoderIdeBilling.self, from: Data("""
+            {"ranges":{"last_week":{"credits":0.25,"partial":true}},"as_of":123,"stale":true}
+            """.utf8))
+        let restored = try JSONDecoder().decode(QoderIdeStat.self, from: JSONEncoder().encode(ide))
+        let bill = restored.billing?.ranges[RangeKey.lastWeek.rawValue]
+        try expect(bill?.credits == 0.25 && bill?.partial == true, "IDE charges use the selected range")
+        try expect(restored.billing?.ranges["today"] == nil, "never reuse a different window")
+        try expect(restored.ranges.last_week.in == 0 && restored.billing?.stale == true, "local totals unchanged")
         print("qoder usage model checks passed")
     }
 }

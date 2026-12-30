@@ -757,9 +757,21 @@ struct QoderIdeRanges: Codable {
     }
 }
 
+/// A member's charges across devices are separate from the device token ranges.
+struct QoderIdeBilling: Codable {
+    struct Bill: Codable {
+        var credits: Double
+        var partial: Bool
+    }
+    var ranges: [String: Bill]
+    var as_of: Int?
+    var stale: Bool
+}
+
 struct QoderIdeStat: Codable {
     var ranges: QoderIdeRanges
     var model: String?
+    var billing: QoderIdeBilling? = nil
 }
 
 struct HermesRange: Codable {

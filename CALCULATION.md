@@ -347,7 +347,10 @@ Dashboard、Wrapped 或项目 token 总量。
 再按首尾 entry 边界去重。当前快照没有 Token、模型或成本字段，这三项保持未知，文本长度
 不会参与 Token 估算。
 
-**Qoder** — `inputTokens` / `outputTokens` 目前全为 0,仅 `durationMs` 和 `contextUsageRatio` 有值。
+**Qoder Desktop（IDE）** 从本机 `chat_message.token_info` 汇总输入、输出和缓存，缓存计入输入一次。
+单独授权后，成员积分取 Qoder 组织账单中来源为 `IDE` 的折后 `credits`，同一事件只计一次。
+该成员跨设备的实扣积分只在本机卡片显示，和 CLI、QoderWork 及美元估算分开。
+未配置时不查询组织账单。详见[口径和配置](docs/qoder-ide-credits.md)。
 
 **OpenClaw** — 新版从 `state/openclaw.sqlite` 的 `agent_databases` 动态发现每个 agent 的
 `openclaw-agent.sqlite`，只读取 `transcript_events.event_json` 中 role 为 assistant 且带

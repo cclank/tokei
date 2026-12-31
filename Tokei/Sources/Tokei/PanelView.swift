@@ -278,6 +278,7 @@ struct PanelView: View {
     @AppStorage("showKiro") private var showKiro = false
     @State private var kiroConfigError = false
     @AppStorage("showSub2API") private var showSub2API = false
+    @AppStorage("showOrcaRouter") private var showOrcaRouter = false
     @AppStorage("showZai") private var showZai = false
     @AppStorage("showGrok") private var showGrok = true
     @AppStorage("showGrokBot") private var showGrokBot = true
@@ -345,7 +346,7 @@ struct PanelView: View {
     private var toolVisibility: UsageToolVisibility {
         UsageToolVisibility(
             claude: showClaude, codex: showCodex, skydive: showSkydive, gemini: showGemini,
-            cursor: showCursor, zed: showZed, kiro: showKiro, sub2api: showSub2API, zai: showZai,
+            cursor: showCursor, zed: showZed, kiro: showKiro, sub2api: showSub2API, orcarouter: showOrcaRouter, zai: showZai,
             grok: showGrok,
             grokBot: showGrokBot,
             doubaoWork: showDoubaoWork,
@@ -365,7 +366,7 @@ struct PanelView: View {
 
     private var visibleCount: Int {
         [showClaude, showCodex, showSkydive && store.usage?.skydive.hasActivity == true,
-         showGemini, showCursor, showZed, showKiro, showSub2API, showZai,
+         showGemini, showCursor, showZed, showKiro, showSub2API, showOrcaRouter, showZai,
          showGrok, showGrokBot, showDoubaoWork, showQoder, showQoderWork, showQoderCli, showQoderCliCN, showHermes,
          showZcode, showMimoCode, showDevEcoCode,
          showOpenClaw, showPi, showWorkBuddy, showWorkBuddyAI, showDeepSeekHarness,
@@ -867,6 +868,11 @@ struct PanelView: View {
                          content: AnyView(providerQuotaBlock(
                             "Sub2API", quota: u.sub2api, tint: Theme.sub2api, toolID: "sub2api",
                             setupHint: L("请在设置的「Provider 额度」中保存 Base URL 与 Group API Key。")))),
+            ToolCardItem(id: "orcarouter", name: "OrcaRouter", visible: showOrcaRouter, active: showOrcaRouter,
+                         tint: Theme.orcarouter, presentation: .compactStatus,
+                         content: AnyView(providerQuotaBlock(
+                            "OrcaRouter", quota: u.orcarouter, tint: Theme.orcarouter, toolID: "orcarouter",
+                            setupHint: L("请在设置的「Provider 额度」中保存 OrcaRouter API Key。")))),
             ToolCardItem(id: "zai", name: "z.ai / GLM", visible: showZai,
                          active: u.zai.available || zaiUsage.totalTokens > 0,
                          tint: Theme.zai,
@@ -3935,6 +3941,9 @@ struct PanelView: View {
     @State private var sub2APIBaseURL = ""
     @State private var sub2APIKey = ""
     @State private var sub2APIKeyStored = false
+    @State private var orcaBaseURL = ""
+    @State private var orcaKey = ""
+    @State private var orcaKeyStored = false
     @State private var zaiRegion = "global"
     @State private var zaiKey = ""
     @State private var zaiKeyStored = false
@@ -4420,6 +4429,7 @@ struct PanelView: View {
                 }
             )),
             CardPreference("sub2api", "Sub2API", Theme.sub2api, $showSub2API),
+            CardPreference("orcarouter", "OrcaRouter", Theme.orcarouter, $showOrcaRouter),
             CardPreference("zai", "z.ai / GLM", Theme.zai, $showZai),
             CardPreference("grok-bot", "Grok Bot", Theme.grokBot, $showGrokBot),
             CardPreference("doubaowork", "Doubao Work", Theme.doubaoWork, $showDoubaoWork),
@@ -4524,6 +4534,10 @@ struct PanelView: View {
             Self.setProviderQuotaEnabled("sub2api", enabled)
             store.refresh()
         }
+        .onChange(of: showOrcaRouter) { enabled in
+            Self.setProviderQuotaEnabled("orcarouter", enabled)
+            store.refresh()
+        }
         .onChange(of: showZai) { enabled in
             Self.setProviderQuotaEnabled("zai", enabled)
             store.refresh()
@@ -4577,6 +4591,31 @@ struct PanelView: View {
                     Spacer()
                     settingsActionButton(icon: "trash", title: L("清除 Sub2API 密钥")) {
                         clearProviderToken(.sub2api)
+                    }
+                }
+            }
+
+            thinDivider
+
+            Text("OrcaRouter")
+                .font(.system(size: Theme.fontSize(10), weight: .semibold))
+                .foregroundStyle(Theme.orcarouter)
+            providerSettingsField(
+                label: "Base URL",
+                placeholder: "https://api.orcarouter.ai",
+                text: $orcaBaseURL
+            )
+            providerSettingsField(
+                label: "API Key",
+                placeholder: orcaKeyStored ? L("已保存，留空不修改") : "sk-orca-…",
+                text: $orcaKey,
+                secure: true
+            )
+            if orcaKeyStored {
+                HStack {
+                    Spacer()
+                    settingsActionButton(icon: "trash", title: L("清除 OrcaRouter 密钥")) {
+                        clearProviderToken(.orcarouter)
                     }
                 }
             }
@@ -4689,21 +4728,24 @@ struct PanelView: View {
         providerReadPending = inBackground
         providerConfigPending = inBackground
         let originalURL = sub2APIBaseURL
+        let originalOrcaURL = orcaBaseURL
         let originalRegion = zaiRegion
         let applySettings: ([String: String]) -> Void = { settings in
             guard providerReadID == id else { return }
             if sub2APIBaseURL == originalURL { sub2APIBaseURL = settings["sub2api_base_url"] ?? "" }
+            if orcaBaseURL == originalOrcaURL { orcaBaseURL = settings["orcarouter_base_url"] ?? "" }
             if zaiRegion == originalRegion { zaiRegion = settings["zai_region"] ?? "global" }
             providerConfigPending = false
         }
         let read = {
             (ProviderCredentialStore.token(for: .sub2api) != nil,
+             ProviderCredentialStore.token(for: .orcarouter) != nil,
              ProviderCredentialStore.token(for: .zai) != nil,
              ProviderCredentialStore.token(for: .minimax) != nil)
         }
-        let apply: ((Bool, Bool, Bool)) -> Void = { flags in
+        let apply: ((Bool, Bool, Bool, Bool)) -> Void = { flags in
             guard providerReadID == id else { return }
-            (sub2APIKeyStored, zaiKeyStored, miniMaxKeyStored) = flags
+            (sub2APIKeyStored, orcaKeyStored, zaiKeyStored, miniMaxKeyStored) = flags
             providerReadPending = false
         }
         if inBackground {
@@ -4725,22 +4767,34 @@ struct PanelView: View {
             providerSettingsResult = L("Sub2API URL 仅支持 HTTPS 或本机 HTTP")
             return
         }
+        let orcaURL = orcaBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard orcaURL.isEmpty || Self.validSub2APIBaseURL(orcaURL) else {
+            providerSettingsResult = L("OrcaRouter URL 仅支持 HTTPS 或本机 HTTP")
+            return
+        }
         let savedURL = SyncManager.setProviderSetting(
             baseURL.isEmpty ? nil : baseURL,
             forKey: "sub2api_base_url"
         )
+        let savedOrcaURL = SyncManager.setProviderSetting(
+            orcaURL.isEmpty ? nil : orcaURL,
+            forKey: "orcarouter_base_url"
+        )
         let savedRegion = SyncManager.setProviderSetting(zaiRegion, forKey: "zai_region")
         let savedSub2APIKey = sub2APIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || ProviderCredentialStore.setToken(sub2APIKey, for: .sub2api)
+        let savedOrcaKey = orcaKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || ProviderCredentialStore.setToken(orcaKey, for: .orcarouter)
         let savedZaiKey = zaiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || ProviderCredentialStore.setToken(zaiKey, for: .zai)
         let savedMiniMaxKey = miniMaxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || ProviderCredentialStore.setToken(miniMaxKey, for: .minimax)
-        guard savedURL, savedRegion, savedSub2APIKey, savedZaiKey, savedMiniMaxKey else {
+        guard savedURL, savedOrcaURL, savedRegion, savedSub2APIKey, savedOrcaKey, savedZaiKey, savedMiniMaxKey else {
             providerSettingsResult = L("保存失败")
             return
         }
         sub2APIKey = ""
+        orcaKey = ""
         zaiKey = ""
         miniMaxKey = ""
         loadProviderSettings()
@@ -5026,6 +5080,7 @@ struct PanelView: View {
             ("zed", "showZed", false),
             ("kiro", "showKiro", false),
             ("sub2api", "showSub2API", false),
+            ("orcarouter", "showOrcaRouter", false),
             ("zai", "showZai", false),
         ]
         for (provider, key, fallback) in settings {
@@ -5811,7 +5866,7 @@ struct PanelView: View {
 
         if let json = try? JSONSerialization.jsonObject(with: result.stdoutData) as? [String: Any] {
             let known = ["claude", "codex", "gemini", "antigravity", "cursor", "zed", "kiro",
-                         "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
+                         "sub2api", "orcarouter", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
                          "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
                          "codebuddy",

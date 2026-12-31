@@ -1159,3 +1159,10 @@
 "隐私" = "隱私";
 "维护" = "維護";
 "已选择额度来源，暂时没有可显示的读数。" = "已選擇額度來源，暫時沒有可顯示的讀數。";
+"OrcaRouter URL 仅支持 HTTPS 或本机 HTTP" = "OrcaRouter URL 僅支援 HTTPS 或本機 HTTP";
+"可花余额" = "可花餘額";
+"钱包余额" = "錢包餘額";
+"本月剩余" = "本月剩餘";
+"本次剩余" = "本次剩餘";
+"清除 OrcaRouter 密钥" = "清除 OrcaRouter 金鑰";
+"请在设置的「Provider 额度」中保存 OrcaRouter API Key。" = "請在設定的「Provider 額度」中保存 OrcaRouter API Key。";

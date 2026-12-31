@@ -67,6 +67,9 @@ export function ProviderQuotaSection() {
   const [sub2APIBaseURL, setSub2APIBaseURL] = useState("");
   const [sub2APIKey, setSub2APIKey] = useState("");
   const [sub2APIKeyStored, setSub2APIKeyStored] = useState(false);
+  const [orcaBaseURL, setOrcaBaseURL] = useState("");
+  const [orcaKey, setOrcaKey] = useState("");
+  const [orcaKeyStored, setOrcaKeyStored] = useState(false);
   const [zaiRegion, setZaiRegion] = useState<ZaiRegion>("global");
   const [zaiKey, setZaiKey] = useState("");
   const [zaiKeyStored, setZaiKeyStored] = useState(false);
@@ -77,15 +80,18 @@ export function ProviderQuotaSection() {
 
   /** 重新读一遍存储状态；返回 MiniMax 有没有 Key，保存后要据此开关联网查询。 */
   const load = useCallback(async (): Promise<boolean> => {
-    const [config, sub2api, zai, minimax] = await Promise.all([
+    const [config, sub2api, orcarouter, zai, minimax] = await Promise.all([
       readTokeiConfig().catch(() => ({}) as Record<string, unknown>),
       stored("sub2api"),
+      stored("orcarouter"),
       stored("zai"),
       stored("minimax"),
     ]);
     setSub2APIBaseURL(configString(config, "sub2api_base_url") ?? "");
+    setOrcaBaseURL(configString(config, "orcarouter_base_url") ?? "");
     setZaiRegion(configString(config, "zai_region") === "bigmodel-cn" ? "bigmodel-cn" : "global");
     setSub2APIKeyStored(sub2api);
+    setOrcaKeyStored(orcarouter);
     setZaiKeyStored(zai);
     setMiniMaxKeyStored(minimax);
     return minimax;
@@ -101,11 +107,17 @@ export function ProviderQuotaSection() {
       setResult(L("Sub2API URL 仅支持 HTTPS 或本机 HTTP"));
       return;
     }
+    const orcaURL = orcaBaseURL.trim();
+    if (orcaURL && !validSub2APIBaseURL(orcaURL)) {
+      setResult(L("OrcaRouter URL 仅支持 HTTPS 或本机 HTTP"));
+      return;
+    }
     setBusy(true);
     try {
-      await updateTokeiConfig({ sub2api_base_url: baseURL || null, zai_region: zaiRegion });
+      await updateTokeiConfig({ sub2api_base_url: baseURL || null, orcarouter_base_url: orcaURL || null, zai_region: zaiRegion });
       const keys: [SecretProvider, string][] = [
         ["sub2api", sub2APIKey],
+        ["orcarouter", orcaKey],
         ["zai", zaiKey],
         ["minimax", miniMaxKey],
       ];
@@ -113,6 +125,7 @@ export function ProviderQuotaSection() {
         if (value.trim()) await setSecret(provider, value.trim());
       }
       setSub2APIKey("");
+      setOrcaKey("");
       setZaiKey("");
       setMiniMaxKey("");
       const minimax = await load();
@@ -157,6 +170,19 @@ export function ProviderQuotaSection() {
         secure
       />
       {sub2APIKeyStored && <ClearButton title={L("清除 Sub2API 密钥")} onClick={() => void clear("sub2api")} />}
+
+      <ThinDivider />
+
+      <ProviderTitle name="OrcaRouter" tint={Theme.orcarouter} />
+      <ProviderField label="Base URL" placeholder="https://api.orcarouter.ai" value={orcaBaseURL} onChange={setOrcaBaseURL} />
+      <ProviderField
+        label="API Key"
+        placeholder={orcaKeyStored ? keptPlaceholder : "sk-orca-…"}
+        value={orcaKey}
+        onChange={setOrcaKey}
+        secure
+      />
+      {orcaKeyStored && <ClearButton title={L("清除 OrcaRouter 密钥")} onClick={() => void clear("orcarouter")} />}
 
       <ThinDivider />
 

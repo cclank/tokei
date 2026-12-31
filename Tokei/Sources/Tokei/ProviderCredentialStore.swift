@@ -5,6 +5,7 @@ import Security
 
 enum ProviderSecret: String {
     case sub2api
+    case orcarouter
     case zai
     case minimax
 }
@@ -51,7 +52,7 @@ enum ProviderCredentialStore {
 
 #if TOKEI_PROVIDER_CREDENTIAL_STORE_TEST
     static func purgeTestItems() {
-        for provider in [ProviderSecret.sub2api, .zai, .minimax] {
+        for provider in [ProviderSecret.sub2api, .orcarouter, .zai, .minimax] {
             var query = baseQuery(for: provider, service: service)
             applyNoUI(to: &query)
             _ = withoutKeychainUI { SecItemDelete(query as CFDictionary) }
@@ -134,6 +135,9 @@ enum ProviderCredentialStore {
         var result: [String: String] = [:]
         if providerQuotaEnabled("sub2api"), let token = token(for: .sub2api) {
             result["SUB2API_API_KEY"] = token
+        }
+        if providerQuotaEnabled("orcarouter"), let token = token(for: .orcarouter) {
+            result["ORCAROUTER_API_KEY"] = token
         }
         if providerQuotaEnabled("zai"), let token = token(for: .zai) {
             result["Z_AI_API_KEY"] = token

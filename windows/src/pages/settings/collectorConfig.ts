@@ -18,6 +18,7 @@ export const CARD_CONFIG_KEYS: Record<string, string> = {
   showZed: "zed_quota_enabled",
   showKiro: "kiro_quota_enabled",
   showSub2API: "sub2api_quota_enabled",
+  showOrcaRouter: "orcarouter_quota_enabled",
   showZai: "zai_quota_enabled",
 };
 

@@ -1060,3 +1060,10 @@
 "隐私" = "Accès";
 "维护" = "Outils";
 "已选择额度来源，暂时没有可显示的读数。" = "Sources sélectionnées. Aucune mesure disponible pour le moment.";
+"OrcaRouter URL 仅支持 HTTPS 或本机 HTTP" = "L'URL OrcaRouter supporte uniquement HTTPS ou HTTP local";
+"可花余额" = "Solde utilisable";
+"钱包余额" = "Solde du portefeuille";
+"本月剩余" = "Restant ce mois";
+"本次剩余" = "Restant pour cette exécution";
+"清除 OrcaRouter 密钥" = "Effacer la clé OrcaRouter";
+"请在设置的「Provider 额度」中保存 OrcaRouter API Key。" = "Enregistrez votre clé API OrcaRouter dans Réglages > Quotas des fournisseurs.";

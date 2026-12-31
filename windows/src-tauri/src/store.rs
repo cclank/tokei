@@ -20,6 +20,7 @@ static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 /// 与 Mac 版 ProviderCredentialStore.environmentOverrides 同一张表。
 pub(crate) const SECRETS: &[(&str, &str)] = &[
     ("sub2api", "SUB2API_API_KEY"),
+    ("orcarouter", "ORCAROUTER_API_KEY"),
     ("zai", "Z_AI_API_KEY"),
     ("minimax", "TOKEI_MINIMAX_API_KEY"),
 ];
@@ -104,12 +105,12 @@ fn read_config() -> Result<Map<String, Value>, String> {
 fn panel_setting(key: &str, value: &Value) -> bool {
     match key {
         "zai_region" => matches!(value.as_str(), Some("global" | "bigmodel-cn")),
-        "sub2api_base_url" => value.as_str().is_some_and(|s| {
+        "sub2api_base_url" | "orcarouter_base_url" => value.as_str().is_some_and(|s| {
             !s.contains(['@', '?', '#']) && !s.chars().any(char::is_control)
         }),
         "share_basic_activity" | "qoder_ide_enabled" | "antigravity_quota_enabled"
         | "devin_quota_enabled" | "minimax_quota_enabled" | "cursor_quota_enabled"
-        | "zed_quota_enabled" | "kiro_quota_enabled" | "sub2api_quota_enabled"
+        | "zed_quota_enabled" | "kiro_quota_enabled" | "sub2api_quota_enabled" | "orcarouter_quota_enabled"
         | "zai_quota_enabled" | "claude_cli_quota_enabled" | "grok_live_quota_enabled"
         | "grok_bot_quota_enabled" | "qwenwork_quota_enabled" | "doubaowork_quota_enabled"
         | "opencode_go_quota_enabled" => value.is_boolean(),
@@ -133,7 +134,7 @@ pub fn update_tokei_config(patch: Map<String, Value>) -> Result<Value, String> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut config = read_config()?;
     for (key, value) in patch {
-        if !panel_setting(&key, &value) && !(value.is_null() && key == "sub2api_base_url") {
+        if !panel_setting(&key, &value) && !(value.is_null() && matches!(key.as_str(), "sub2api_base_url" | "orcarouter_base_url")) {
             return Err("不允许修改该配置".into());
         }
         if value.is_null() {

@@ -10,6 +10,7 @@ struct UsageToolVisibility: Equatable {
     var zed = true
     var kiro = false
     var sub2api = true
+    var orcarouter = false
     var zai = true
     var grok = true
     var grokBot = true

@@ -89,7 +89,7 @@ def _linux_xdg_path(env_name, *parts):
 
 
 _PIPED_PROVIDER_KEYS = {}
-_PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY")
+_PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY", "ORCAROUTER_API_KEY")
 _MAC_PROVIDER_KEY_NAMES = _PROVIDER_KEY_NAMES + ("TOKEI_ZED_USER_ID", "TOKEI_ZED_ACCESS_TOKEN")
 
 
@@ -11507,6 +11507,7 @@ _PROVIDER_QUOTA_ENV = {
     "grok_bot": "TOKEI_GROK_BOT_QUOTA",
     "zed": "TOKEI_ZED_QUOTA",
     "sub2api": "TOKEI_SUB2API_QUOTA",
+    "orcarouter": "TOKEI_ORCAROUTER_QUOTA",
     "zai": "TOKEI_ZAI_QUOTA",
     "antigravity": "TOKEI_ANTIGRAVITY_QUOTA",
     "devin": "TOKEI_DEVIN_QUOTA",
@@ -13963,6 +13964,89 @@ def scan_sub2api_quota():
     return fetch_sub2api_quota() if _provider_quota_enabled("sub2api") else {}
 
 
+# ----- orcarouter -----
+
+def _orcarouter_balance_url(base_url=None):
+    if base_url is None or not str(base_url).strip():
+        return "https://api.orcarouter.ai/v1/tools/balance"
+    import ipaddress
+    from urllib.parse import urlsplit, urlunsplit
+
+    parsed = urlsplit(str(base_url).strip())
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname \
+            or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    if parsed.scheme == "http":
+        try:
+            loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            loopback = parsed.hostname.lower() == "localhost"
+        if not loopback:
+            return None
+    path = parsed.path.rstrip("/")
+    if path.endswith("/tools/balance"):
+        pass
+    elif path.endswith("/tools"):
+        path += "/balance"
+    elif path.endswith("/v1"):
+        path += "/tools/balance"
+    else:
+        path += "/v1/tools/balance"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def _normalize_orcarouter_quota(data, updated=None):
+    if not isinstance(data, dict) or data.get("success") is False:
+        return {}
+    payload = data.get("data") if isinstance(data.get("data"), dict) else data
+    details = []
+    for key, label in (("spendable_usd", "可花余额"), ("wallet_usd", "钱包余额"),
+                       ("agent_month_left_usd", "本月剩余"), ("run_left_usd", "本次剩余")):
+        value = _provider_number(payload.get(key))
+        if value is not None:
+            details.append({"label": label, "value": _provider_money(value)})
+    return {
+        "available": bool(details),
+        "plan": None,
+        "account": None,
+        "windows": [],
+        "details": details,
+        "source": "orcarouter",
+        "updated": int(updated if updated is not None else datetime.now().timestamp()),
+        "stale": False,
+    }
+
+
+def fetch_orcarouter_quota():
+    api_key = _provider_config_string("ORCAROUTER_API_KEY", "orcarouter_api_key")
+    base_url = _provider_config_string("ORCAROUTER_BASE_URL", "orcarouter_base_url")
+    balance_url = _orcarouter_balance_url(base_url)
+    if not api_key or not balance_url:
+        return {}
+    marker = _provider_credential_marker("orcarouter", api_key, balance_url)
+    cached = _cached_provider_quota("orcarouter", marker, _PROVIDER_QUOTA_TTL)
+    if cached:
+        return cached
+    try:
+        payload = _provider_json_request(
+            balance_url, headers={"Authorization": f"Bearer {api_key}"}, timeout=15)
+        if isinstance(payload, dict) and payload.get("success") is False:
+            raise PermissionError("orcarouter rejected the API key")
+        quota = _normalize_orcarouter_quota(payload)
+        _save_provider_quota_cache("orcarouter", marker, quota)
+        return quota
+    except Exception:
+        fallback = _cached_provider_quota(
+            "orcarouter", marker, _PROVIDER_QUOTA_FALLBACK_TTL, stale=True)
+        if fallback:
+            return fallback
+        raise
+
+
+def scan_orcarouter_quota():
+    return fetch_orcarouter_quota() if _provider_quota_enabled("orcarouter") else {}
+
+
 # ----- z.ai / GLM -----
 
 
@@ -15989,6 +16073,7 @@ def scan_provider_quotas(errors=None, *, opencode_go_quota=False, kiro_quota=Fal
         "grok_bot": scan_grok_bot_quota,
         "zed": scan_zed_quota,
         "sub2api": scan_sub2api_quota,
+        "orcarouter": scan_orcarouter_quota,
         "zai": scan_zai_quota,
         "antigravity": scan_antigravity_quota,
         "devin": scan_devin_quota,
@@ -25369,7 +25454,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, kiro_quota=False, projec
         kimi_plan = kimi_updated = None
         kimi_quota = _kimi_quota_values(None)
         provider_quotas = {name: {} for name in (
-            "zed", "sub2api", "zai", "antigravity", "devin", "minimax", "cursor", "grok_bot", "opencode_go")}
+            "zed", "sub2api", "orcarouter", "zai", "antigravity", "devin", "minimax", "cursor", "grok_bot", "opencode_go")}
         codex_reset_cards = {}
     else:
         plan = _safe_scan("claude_plan", scan_claude_plan, lambda: {}, errors) or {}
@@ -25436,6 +25521,7 @@ def _scan_usage(*, local_only, opencode_go_quota=False, kiro_quota=False, projec
         "zed": provider_quotas["zed"],
         **({"kiro": provider_quotas["kiro"]} if provider_quotas.get("kiro") else {}),
         "sub2api": provider_quotas["sub2api"],
+        "orcarouter": provider_quotas["orcarouter"],
         "zai": provider_quotas["zai"],
         "grok": {
             "ranges": kranges,

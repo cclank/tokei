@@ -1060,3 +1060,10 @@
 "隐私" = "保護";
 "维护" = "管理";
 "已选择额度来源，暂时没有可显示的读数。" = "取得元を選択済みです。表示できる使用枠のデータはまだありません。";
+"OrcaRouter URL 仅支持 HTTPS 或本机 HTTP" = "OrcaRouter URL は HTTPS またはローカル HTTP のみ対応しています";
+"可花余额" = "利用可能残高";
+"钱包余额" = "ウォレット残高";
+"本月剩余" = "今月の残り";
+"本次剩余" = "今回の残り";
+"清除 OrcaRouter 密钥" = "OrcaRouter キーを削除";
+"请在设置的「Provider 额度」中保存 OrcaRouter API Key。" = "設定の「Provider 额度」で OrcaRouter API キーを保存してください。";

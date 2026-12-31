@@ -348,6 +348,16 @@ export const sub2apiCard = providerQuotaCard({
   setupHint: () => L("请在设置的「Provider 额度」中保存 Base URL 与 Group API Key。"),
 });
 
+export const orcarouterCard = providerQuotaCard({
+  id: "orcarouter",
+  key: "orcarouter",
+  name: "OrcaRouter",
+  visibleKey: "showOrcaRouter",
+  tint: Theme.orcarouter,
+  activeWhenVisible: true,
+  setupHint: () => L("请在设置的「Provider 额度」中保存 OrcaRouter API Key。"),
+});
+
 export const zaiCard = providerQuotaCard({
   id: "zai",
   key: "zai",

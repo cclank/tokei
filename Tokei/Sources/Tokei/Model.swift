@@ -1810,6 +1810,7 @@ struct Usage: Codable {
     @Boxed var zed: ProviderQuotaStat
     @Boxed var kiro: ProviderQuotaStat
     @Boxed var sub2api: ProviderQuotaStat
+    @Boxed var orcarouter: ProviderQuotaStat
     @Boxed var zai: ProviderQuotaStat
 
     enum CodingKeys: String, CodingKey {
@@ -1820,7 +1821,7 @@ struct Usage: Codable {
         case openclaw, pi, workbuddy, workbuddyAI = "workbuddy_ai"
         case codebuddy
         case deepseekHarness = "deepseek_harness", opencode, qwencode
-        case qwenwork, kimicode, musecode, cmdcode, reasonix, trae_cli, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, kiro, sub2api, zai
+        case qwenwork, kimicode, musecode, cmdcode, reasonix, trae_cli, copilot, prime_agent, devin, minimax, antigravity, cursor, zed, kiro, sub2api, orcarouter, zai
     }
 
     init(from decoder: Decoder) throws {
@@ -1869,6 +1870,7 @@ struct Usage: Codable {
         zed = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zed) ?? ProviderQuotaStat()
         kiro = (try? c.decode(ProviderQuotaStat.self, forKey: .kiro)) ?? ProviderQuotaStat()
         sub2api = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .sub2api) ?? ProviderQuotaStat()
+        orcarouter = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .orcarouter) ?? ProviderQuotaStat()
         zai = try c.decodeIfPresent(ProviderQuotaStat.self, forKey: .zai) ?? ProviderQuotaStat()
     }
 }

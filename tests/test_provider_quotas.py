@@ -922,6 +922,51 @@ class ProviderQuotaTests(unittest.TestCase):
 
         self.assertEqual(quota["details"][0]["value"], "$5.00")
 
+    def test_orcarouter_balance_url_and_mapping(self):
+        self.assertEqual(
+            USAGE._orcarouter_balance_url(),
+            "https://api.orcarouter.ai/v1/tools/balance",
+        )
+        self.assertEqual(
+            USAGE._orcarouter_balance_url("https://api.example.com/v1"),
+            "https://api.example.com/v1/tools/balance",
+        )
+        self.assertEqual(
+            USAGE._orcarouter_balance_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/v1/tools/balance",
+        )
+        self.assertIsNone(USAGE._orcarouter_balance_url("http://api.example.com"))
+        self.assertIsNone(USAGE._orcarouter_balance_url("https://user:pass@api.example.com"))
+
+        quota = USAGE._normalize_orcarouter_quota({
+            "success": True,
+            "data": {"wallet_usd": 12.4, "spendable_usd": 9.5,
+                     "agent_month_left_usd": 41.2},
+        })
+        self.assertTrue(quota["available"])
+        self.assertEqual(
+            [(row["label"], row["value"]) for row in quota["details"]],
+            [("可花余额", "$9.50"), ("钱包余额", "$12.40"), ("本月剩余", "$41.20")],
+        )
+        self.assertEqual(USAGE._normalize_orcarouter_quota({"success": False}), {})
+
+    def test_orcarouter_fetch_sends_bearer_key_and_defaults_off(self):
+        def request(url, **kwargs):
+            self.assertEqual(url, "https://api.orcarouter.ai/v1/tools/balance")
+            self.assertTrue(kwargs["headers"]["Authorization"].startswith("Bearer sk-orca-"))
+            self.assertEqual(kwargs["timeout"], 15)
+            return {"success": True, "data": {"wallet_usd": 5, "spendable_usd": 5}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.isolate_cache(Path(tmp))
+            with mock.patch.dict(USAGE.os.environ, {"ORCAROUTER_API_KEY": "sk-orca-test"}), \
+                    mock.patch.object(USAGE, "_provider_json_request", side_effect=request):
+                quota = USAGE.fetch_orcarouter_quota()
+                self.assertFalse(USAGE._provider_quota_enabled("orcarouter"))
+                self.assertEqual(USAGE.scan_orcarouter_quota(), {})
+
+        self.assertEqual(quota["details"][0]["value"], "$5.00")
+
     def test_zai_maps_session_weekly_and_mcp_limits(self):
         payload = {
             "code": 200,

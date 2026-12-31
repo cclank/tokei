@@ -128,6 +128,7 @@ enum UsageShareImage {
         case "z.ai", "z.ai / GLM": return Theme.zai
         case "Zed": return Theme.zed
         case "Sub2API": return Theme.sub2api
+        case "OrcaRouter": return Theme.orcarouter
         case "Grok", "Grok Build CLI": return Theme.grok
         case "Grok Bot": return Theme.grokBot
         case "Doubao Work": return Theme.doubaoWork

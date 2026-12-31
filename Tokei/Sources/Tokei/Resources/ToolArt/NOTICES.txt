@@ -24,6 +24,7 @@ minimax.svg from minimax.svg
 muse.svg from muse.svg
 openclaw.svg from openclaw.svg
 opencode.svg from opencode.svg
+orcarouter.svg is an original geometric mark drawn for Tokei (no Lobe Icons source)
 pi.svg from pi.svg
 qoder.svg from qoder.svg
 qwencode.svg from qwen.svg

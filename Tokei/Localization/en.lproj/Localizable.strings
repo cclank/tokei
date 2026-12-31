@@ -1182,3 +1182,10 @@
 "隐私" = "Privacy";
 "维护" = "Tools";
 "已选择额度来源，暂时没有可显示的读数。" = "Sources selected. No quota readings are available yet.";
+"OrcaRouter URL 仅支持 HTTPS 或本机 HTTP" = "OrcaRouter URL supports HTTPS or local HTTP only";
+"可花余额" = "Spendable balance";
+"钱包余额" = "Wallet balance";
+"本月剩余" = "Left this month";
+"本次剩余" = "Left this run";
+"清除 OrcaRouter 密钥" = "Clear OrcaRouter key";
+"请在设置的「Provider 额度」中保存 OrcaRouter API Key。" = "Save your OrcaRouter API key in Settings > Provider quotas.";

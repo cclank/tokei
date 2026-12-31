@@ -20,7 +20,7 @@ class CollectorSecurityTests(unittest.TestCase):
         # are included. Constructed URLs and user-supplied endpoints still need manual review.
         reviewed = set("""
             aistudio.google.com antigravity.google api-docs.deepseek.com api.anthropic.com
-            api.github.com api.kimi.com api.minimax.io api.openai.com api.z.ai api2.cursor.sh
+            api.github.com api.kimi.com api.orcarouter.ai api.minimax.io api.openai.com api.z.ai api2.cursor.sh
             auth.x.ai chatgpt.com cli-chat-proxy.grok.com cloud.zed.dev console.opencode.ai
             cursor.com developers.openai.com dl.lanshuagent.com doubao.com github.com
             help.openai.com open.bigmodel.cn openai.com opencode.ai openrouter.ai

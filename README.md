@@ -36,6 +36,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 | **Zed** | Edit Predictions、订阅周期、账号与套餐 |
 | **Kiro** | 月度 Credits 已用量、剩余量、用量占比和重置日期，赠送余额单列。默认关闭 |
 | **Sub2API** | 日/周/月额度、限流窗口、余额、请求与 Token 摘要 |
+| **OrcaRouter** | 可花余额、钱包余额与月度剩余（卡片默认关闭） |
 | **z.ai / GLM** | 近 30 天账号 Token、按模型统计、会话/周期/MCP 额度、BigModel CN 余额 |
 | **Grok Build CLI** | 本机 Token（输入/输出/缓存/推理）、会话、上下文、延迟和额度，可选实时查询 |
 | **Grok Bot** | 本地会话活动；授权后显示官方 Token、缓存、模型、成本与账号额度 |
@@ -141,7 +142,7 @@ Tokei 是一款 **macOS 菜单栏应用**，实时追踪 20+ 款 AI 编程工具
 - Doubao Work 会话统计默认只读 IndexedDB。按 Agent 会话的创建时间统计“新建会话”，普通聊天不计入；仅覆盖客户端已缓存的会话。Tokei 缓存及账本仅保留哈希会话标识和时间信息，清理源缓存后已采集的统计仍保留；多设备同步按标识去重。可选的“豆包工作额度查询”默认关闭：主动连接并登录豆包官网后，Tokei 在自己的持久网站会话中每 5 分钟静默刷新当前账号额度，不导入其他应用的 Cookie 或登录凭据，失效时不自动打开登录窗口。额度只保存百分比和时间，不参与多设备相加；当前没有可核对的 Token、成本和生成耗时
 - 千问办公额度默认关闭；开启后仅调用官方桌面端的 `127.0.0.1` MCP，由已运行并登录的千问办公查询官方额度
 - Tokei 不读取或解密千问办公的 `auth-v2.dat`、浏览器 Cookie 或 `.status.json` 账号资料；仅用 `.status.json` 文件元数据使切换账号后的额度缓存失效，也不会自动启动千问办公
-- Grok Build 账号、Zed、Sub2API、z.ai 卡片默认关闭，开启后才查询额度。Sub2API 与 z.ai API Key 保存于 macOS Keychain，不写入 `config.json` 或额度缓存
+- Grok Build 账号、Zed、Sub2API、OrcaRouter、z.ai 卡片默认关闭，开启后才查询额度。Sub2API、OrcaRouter 与 z.ai API Key 保存于 macOS Keychain，不写入 `config.json` 或额度缓存
 - MiniMax Code 的 Token 统计只读本机运行时库与日志，不联网；额度查询默认关闭，只有在「设置 → Provider 额度」填入 Token Plan Key 后才调用 MiniMax 官方 remains 接口（Key 存 macOS Keychain）。Tokei 不读取、不复用 MiniMax Code 的登录态
 - Grok Build 账号卡沿用桌面端的本地登录状态和原 Cursor 开关。Zed 以禁止交互的方式读取现有 Keychain 登录态，不会弹出授权框
 - Kiro 需先安装并登录 [Kiro CLI](https://kiro.dev/docs/getting-started/installation/)，在「设置 → 显示卡片」中开启。Tokei 每 10 分钟通过本机 CLI 查询 [`/usage`](https://kiro.dev/docs/reference/slash-commands/#usage)。CLI 自行使用登录状态访问 Kiro，Tokei 不读取登录密钥。只显示套餐 Credits，不计入 Token、成本或跨设备同步
@@ -217,6 +218,7 @@ bash install.sh --repo git@github.com:OWNER/PRIVATE-REPO.git --name my-server
 | Zed | `~/.config/zed/settings.json` + Zed Keychain 登录态 + Cloud API（卡片默认关闭） |
 | Kiro | 本机 Kiro CLI 的 `whoami` 退出状态和 `/usage` 月度明细。需要支持 `--v2` 的 CLI 版本。仅 IDE 登录不保证 CLI 已登录 |
 | Sub2API | macOS Keychain API Key + 自定义 Base URL 的 `/v1/usage`（卡片默认关闭） |
+| OrcaRouter | macOS Keychain API Key + `api.orcarouter.ai/v1/tools/balance`（可自定义 Base URL，卡片默认关闭） |
 | z.ai / GLM | macOS Keychain API Key + Global/BigModel CN quota / model-usage API（卡片默认关闭） |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/logs/unified.jsonl`（含真实 token + billing 额度）+ `sessions/*/*/{summary,signals}.json`；可选实时账单接口（设置里默认关闭） |
 | Grok Bot | `~/Library/Application Support/Grok Bot/sand-client-persistence/*.{blob,kblob}`（本地活动），可选 Sand 官方明细与额度查询（默认关闭），支持离线导入 Grok Dashboard 账单 |
@@ -469,7 +471,7 @@ Tokei is a **macOS menu bar app** that tracks usage, cost, and quotas across **2
 
 **Features:** Real-time monitoring (30s refresh, seven menu bar styles, three density modes) · Cost estimation (317 models, OpenRouter pricing) · Dashboard (daily chart, weekly heatmap) · Time ranges (today/week/month/year) · Project-level tracking · Multi-device sync (Git-based, Mac + Linux) · Annual Wrapped · Keep awake · Sit reminder · Privacy-first (local usage logs, explicit quota controls) · [Compare with CodexBar](https://tokei.lanshuagent.com#compare)
 
-**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, Reasonix, TRAE Code CLI 2.0, QwenWork, Devin, MiniMax Code
+**Supported tools:** Claude Code, Codex CLI, Skydive (macOS), Gemini CLI / Antigravity, Grok Build account (formerly Cursor), Zed, Sub2API, OrcaRouter, z.ai / GLM, Grok Build CLI, Grok Bot, Doubao Work (cached Agent conversations and optional account quota), Qoder Desktop, QoderWork, Qoder CLI, Qoder CN, Hermes, ZCode, MiMoCode, DevEco Code, OpenClaw, Pi Coding Agent CLI, Prime Agent, WorkBuddy, WorkBuddy Intl., CodeBuddy Code, DeepSeek Harness, OpenCode, Qwen Code, Kimi Code, Muse desktop (macOS, opt-in via `/usage on`), Muse Code, Command Code, Reasonix, TRAE Code CLI 2.0, QwenWork, Devin, MiniMax Code
 
 Meet [the contributors behind Tokei](https://tokei.lanshuagent.com/contributors/?lang=en). Before opening a PR, see the [contribution and security review guide](AGENTS.md) (in Chinese).
 

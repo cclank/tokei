@@ -53,6 +53,7 @@ enum Theme {
     static let zed = Color(red: 0.93, green: 0.38, blue: 0.30)      // Zed 珊瑚红
     static let kiro = Color(red: 0.63, green: 0.49, blue: 0.98)
     static let sub2api = Color(red: 0.18, green: 0.78, blue: 0.85)  // API 青
+    static let orcarouter = Color(red: 0.98, green: 0.55, blue: 0.25)
     static let zai = Color(red: 0.38, green: 0.67, blue: 0.98)      // GLM 蓝
     static let grok   = Color(red: 0.65, green: 0.68, blue: 0.75)   // 冷灰银
     static let grokBot = Color(red: 0.95, green: 0.40, blue: 0.64)  // 星莓红

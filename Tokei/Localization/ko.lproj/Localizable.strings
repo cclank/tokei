@@ -1060,3 +1060,10 @@
 "隐私" = "개인정보";
 "维护" = "도구";
 "已选择额度来源，暂时没有可显示的读数。" = "사용량 출처를 선택했습니다. 아직 표시할 데이터가 없습니다.";
+"OrcaRouter URL 仅支持 HTTPS 或本机 HTTP" = "OrcaRouter URL은 HTTPS 또는 로컬 HTTP만 지원합니다";
+"可花余额" = "사용 가능 잔액";
+"钱包余额" = "지갑 잔액";
+"本月剩余" = "이번 달 잔여";
+"本次剩余" = "이번 실행 잔여";
+"清除 OrcaRouter 密钥" = "OrcaRouter 키 지우기";
+"请在设置的「Provider 额度」中保存 OrcaRouter API Key。" = "설정의 「Provider 额度」에서 OrcaRouter API 키를 저장하세요.";

@@ -1,0 +1,75 @@
+func L(_ text: String) -> String { text }
+
+// All inputs are synthetic. Never return a real DMG, even if validation changes.
+final class FeedFixture: URLProtocol {
+    static let lock = NSLock()
+    static var checks = 0
+    static var downloads = [String]()
+    static var version = "v98.0.0"
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        Self.lock.lock()
+        if url.pathExtension == "dmg" {
+            Self.downloads.append(url.lastPathComponent)
+            Self.lock.unlock()
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
+        precondition(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache")
+        precondition(UpdateSecurity.isAllowedMetadataURL(url))
+        Self.checks += 1
+        let tag = url.host == "api.github.com" ? Self.version : "v97.0.0"
+        Self.lock.unlock()
+        let data = try! JSONSerialization.data(withJSONObject: [
+            "tag_name": tag, "download_url": "https://dl.lanshuagent.com/tokei/Tokei-\(tag).dmg",
+            "sha256": String(repeating: "a", count: 64)
+        ])
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    static func inspect(_ check: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        check()
+    }
+}
+
+@main
+enum UpdateFlowCheck {
+    static func main() {
+        typealias Stub = FeedFixture
+        func wait(until matches: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while !matches() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(matches(), "updater did not settle")
+        }
+        for join in [false, true] {
+            let updater = Updater()
+            Stub.inspect { Stub.checks = 0; Stub.downloads = []; Stub.version = "v98.0.0" }
+            updater.checkForUpdate(userInitiated: true)
+            wait { if case .available("v98.0.0", _, _) = updater.state { return true }; return false }
+            Stub.inspect {
+                precondition(Stub.checks == 2 && Stub.downloads.isEmpty, "check alone cannot install")
+                Stub.version = "v99.0.1"
+            }
+            if join { updater.checkForUpdate() }
+            for _ in 0..<5 { updater.performUpdate() }
+            precondition(updater.state == .checking && updater.lastCheckUserInitiated)
+            wait { if case .failed = updater.state { return true }; return false }
+            Stub.inspect {
+                precondition(Stub.checks == 4 && Stub.downloads == ["Tokei-v99.0.1.dmg"])
+            }
+        }
+        print("single verified download per action")
+    }
+}

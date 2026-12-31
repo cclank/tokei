@@ -86,7 +86,7 @@ class CodexSystemTLSTests(unittest.TestCase):
     def test_no_fallback_on_bad_host_expiry_untrusted_roots_http_or_other_platforms(self):
         errors = [certificate_error(code) for code in (10, 18, 20, 62)]
         errors += [urllib.error.URLError("offline"), urllib.error.HTTPError(
-            USAGE._CODEX_USAGE_URL, 401, "", {}, None)]
+            USAGE._CODEX_USAGE_URL, 401, "", {}, io.BytesIO())]
         self.addCleanup(errors[-1].close)
         for platform, error in [("darwin", e) for e in errors] + [
                 ("linux", certificate_error(92)), ("win32", certificate_error(92))]:
@@ -97,6 +97,24 @@ class CodexSystemTLSTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.URLError):
                     USAGE._codex_verified_get(USAGE._CODEX_USAGE_URL, self.auth, 256)
                 run.assert_not_called()
+
+    def test_bodyless_error_keeps_its_status_on_both_transports(self):
+        for status in (401, 429):
+            for fallback in (False, True):
+                original = (certificate_error(92) if fallback else
+                            urllib.error.HTTPError(USAGE._CODEX_RESET_CARDS_URL, status, "", {}, None))
+                reply = subprocess.CompletedProcess([], 0, stdout=f"\n{status}".encode())
+                with self.subTest(status=status, fallback=fallback), \
+                        mock.patch.object(USAGE, "sys", platform="darwin"), \
+                        mock.patch("urllib.request.getproxies", return_value={}), \
+                        mock.patch("urllib.request.OpenerDirector.open", side_effect=original), \
+                        mock.patch.object(USAGE.subprocess, "run", return_value=reply) as run:
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        USAGE._codex_verified_get(USAGE._CODEX_RESET_CARDS_URL, self.auth, 256)
+                    self.assertEqual(caught.exception.code, status)
+                    self.assertEqual(run.call_count, int(fallback))
+                    if fallback:
+                        self.assertTrue(caught.exception.closed)
 
     def test_invalid_headers_unexpected_destination_or_response_are_rejected(self):
         with mock.patch("urllib.request.OpenerDirector.open") as opener, mock.patch.object(USAGE.subprocess, "run") as run:

@@ -1,25 +1,32 @@
 name: Windows
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
     paths:
       - "usage.30s.py"
+      - "install.sh"
+      - "scripts/**"
       - "doubaowork-quota.js"
       - "pricing.json"
       - "Tokei/**"
       - "tests/**"
       - "windows/**"
-      - ".github/workflows/windows.yml"
+      - ".github/workflows/**"
   pull_request:
     paths:
       - "usage.30s.py"
+      - "install.sh"
+      - "scripts/**"
       - "doubaowork-quota.js"
       - "pricing.json"
       - "Tokei/**"
       - "tests/**"
       - "windows/**"
-      - ".github/workflows/windows.yml"
+      - ".github/workflows/**"
   workflow_dispatch:
 
 jobs:
@@ -31,8 +38,10 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       # 采集脚本在干净的临时 HOME 里跑一遍所有入口：这是 Windows 版能用的底线。
@@ -40,7 +49,7 @@ jobs:
         run: python -m unittest tests.test_cross_platform_smoke -v
       - name: Windows privacy and credentials tests
         run: |
-          python -m pip install cryptography==50.0.1
+          python -m pip install --only-binary=:all: --require-hashes -r tests/requirements-ci.txt
           python -m unittest tests.test_windows_native_bridge tests.test_windows_native_collector tests.test_windows_startup.StartupCollectorTests -v
 
   # 通用测试在三个平台执行；Swift/AppKit 检查只在 macOS 执行。
@@ -54,14 +63,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
-          version: 11
-      - uses: actions/setup-node@v4
+          version: 11.7.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           check-latest: true
@@ -69,13 +80,22 @@ jobs:
           cache-dependency-path: windows/pnpm-lock.yaml
       - name: Install frontend test dependencies
         working-directory: windows
-        run: pnpm install --frozen-lockfile
-      - name: Install crypto test dependency
-        run: python -m pip install cryptography==50.0.1
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Install verified test wheels
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tests/requirements-ci.txt
       - name: Full test suite
         env:
           PYTHONUTF8: "1"
         run: python -m unittest discover -s tests
+      - name: Verify Mac sync destinations and snapshot isolation
+        if: runner.os == 'macOS'
+        run: |
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          env -i HOME="$fixture" CFFIXED_USER_HOME="$fixture" TMPDIR="$fixture" \
+            PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 \
+            /bin/bash Tokei/Tests/run-sync-integration-checks.sh
       - name: Shared quota observer tests
         run: node --test tests/test_doubaowork_quota_js.cjs
 
@@ -88,21 +108,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Install synthetic credential test dependency
-        run: python -m pip install cryptography==50.0.1
       - name: Real Keychain ACL upgrade and no-prompt acceptance
         env:
           TOKEI_RUN_REAL_KEYCHAIN_TESTS: "1"
           TOKEI_KEYCHAIN_SOAK_SECONDS: "620"
           TOKEI_KEYCHAIN_REPORT_DIR: ${{ runner.temp }}/tokei-keychain-results
         run: python -m unittest tests.test_grok_bot_real_keychain -v
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: grok-keychain-${{ matrix.os }}
@@ -115,21 +134,23 @@ jobs:
     needs: [collector, full-suite, keychain-compatibility]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          version: 11
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.7.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           check-latest: true
           cache: pnpm
           cache-dependency-path: windows/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: windows/src-tauri
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -139,12 +160,17 @@ jobs:
         shell: pwsh
         env:
           EMBED_PYTHON: "3.12.10"
+          EMBED_PYTHON_SHA256: "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
         run: |
           $version = $env:EMBED_PYTHON
           $target = "windows/src-tauri/python"
           Invoke-WebRequest "https://www.python.org/ftp/python/$version/python-$version-embed-amd64.zip" -OutFile python-embed.zip
+          if ((Get-FileHash python-embed.zip -Algorithm SHA256).Hash -ne $env:EMBED_PYTHON_SHA256) {
+            throw "Unexpected Python embedded runtime digest"
+          }
           Expand-Archive python-embed.zip -DestinationPath $target
-          python -m pip install zstandard cryptography==50.0.1 --only-binary=:all: --platform win_amd64 --python-version 3.12 --implementation cp --target "$target/Lib/site-packages"
+          python -m pip install --require-hashes -r windows/requirements-embed.txt --only-binary=:all: --platform win_amd64 --python-version 3.12 --implementation cp --target "$target/Lib/site-packages"
+          if ($LASTEXITCODE -ne 0) { throw "Embedded Python dependency verification failed" }
           $pth = Get-ChildItem $target -Filter "python*._pth" | Select-Object -First 1
           $lines = (Get-Content $pth.FullName) -replace '^#\s*import site', 'import site'
           $lines + 'Lib\site-packages' | Set-Content $pth.FullName -Encoding ascii
@@ -161,7 +187,7 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: windows
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Native window and privacy tests
         working-directory: windows/src-tauri
@@ -174,7 +200,7 @@ jobs:
         working-directory: windows
         run: pnpm tauri build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tokei-windows-installer
           path: windows/src-tauri/target/release/bundle/nsis/*.exe

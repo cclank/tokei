@@ -1,0 +1,62 @@
+Tokei product marks
+
+Monochrome paths from Lobe Icons 1.107.0, @lobehub/icons-static-svg
+https://github.com/lobehub/lobe-icons
+Only local path geometry and opacity are used. Display size and color are set by Tokei.
+
+antigravity.svg from antigravity.svg
+claude.svg from claude.svg
+cmdcode.svg from commandcode.svg
+codebuddy.svg from codebuddy.svg
+codex.svg from codex.svg
+copilot.svg from githubcopilot.svg
+deepseek_harness.svg from deepseek.svg
+devin.svg from devin.svg
+doubaowork.svg from doubao.svg
+gemini.svg from gemini.svg
+grok.svg from grok.svg
+grok-bot.svg from grokbot.svg
+hermes.svg from hermesagent.svg
+kimicode.svg from kimi.svg
+kiro.svg from kiro.svg
+mimocode.svg from xiaomimimo.svg
+minimax.svg from minimax.svg
+muse.svg from muse.svg
+openclaw.svg from openclaw.svg
+opencode.svg from opencode.svg
+pi.svg from pi.svg
+qoder.svg from qoder.svg
+qwencode.svg from qwen.svg
+sub2api.svg from sub2api.svg
+trae_cli.svg from trae.svg
+workbuddy.svg from workbuddy.svg
+zai.svg from zai.svg
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Zed Industries mark from Simple Icons (CC0 1.0)
+https://github.com/simple-icons/simple-icons/blob/develop/icons/zedindustries.svg
+https://creativecommons.org/publicdomain/zero/1.0/
+
+DevEco Code, Prime Agent, Reasonix, Skydive and ZCode use custom Tokei symbols.
+Product names and trademarks belong to their respective owners.

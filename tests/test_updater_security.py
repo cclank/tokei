@@ -113,10 +113,15 @@ class UpdaterSecurityTests(unittest.TestCase):
         # 本地验证版也能手动检查：设置页不再用「本地验证版」字样顶掉检查按钮。
         self.assertNotIn("if Updater.isLocalBuild {", section)
 
-        # 版本号旁边直接是带文字的「检查更新」，检查、升级、下载进度都在这个按钮上。
+        # 通用页保留完整更新区，其他页保留顶部按钮，避免同页显示两次。
+        pane = panel[panel.index("private var settingsPane:"):panel.index("private func settingsPair<")]
+        self.assertEqual(pane.count("settingsUpdateSection"), 1)
+        self.assertIn("settingsUpdateSection", pane.split("case .general:", 1)[1].split("case .cards:", 1)[0])
         header_start = panel.index("var settingsHeader: some View")
         header = panel[header_start:panel.index("func settingsSection<C: View>", header_start)]
-        version = header.index('Text("\\(Updater.releaseTag) · \\(Self.buildVersion)")')
+        version = header.index("Text(Updater.releaseTag)")
+        self.assertIn(".help(Self.buildVersion)", header)
+        self.assertIn("if settingsCategory != .general { headerUpdateControl }", header)
         self.assertLess(version, header.index("headerUpdateControl", version))
         control_start = panel.index("private var headerUpdateControl: some View")
         control = panel[control_start:panel.index("private func headerUpdateButton", control_start)]

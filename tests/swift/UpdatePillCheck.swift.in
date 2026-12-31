@@ -1,0 +1,86 @@
+import AppKit
+import SwiftUI
+
+func L(_ text: String, _ args: CVarArg...) -> String { String(format: text, arguments: args) }
+
+enum Theme {
+    static let claude = Color.orange
+    static let tSecondary = Color.gray
+    static func fontSize(_ points: CGFloat) -> CGFloat { points }
+}
+
+final class Updater: ObservableObject {
+    enum State {
+        case idle, checking, upToDate, available(String, URL, String), downloading(Double), installing, failed(String)
+    }
+    static let shared = Updater()
+    let lastCheckUserInitiated = true
+    var updates = 0
+    var retries = 0
+    @Published var state: State = .idle
+    func performUpdate() { updates += 1 }
+    func checkForUpdate(userInitiated: Bool) { if userInitiated { retries += 1 } }
+}
+
+// Dispatch only into this invisible panel. No global clicks, network, or real updater.
+@main
+struct PillCheck {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.finishLaunching()
+        let window = NSPanel(contentRect: NSRect(x: 90, y: 130, width: 140, height: 80),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.alphaValue = 0.001
+        window.ignoresMouseEvents = true
+        window.isReleasedWhenClosed = false
+        let updater = Updater.shared
+        var number = 0
+
+        func settle(_ interval: TimeInterval = 0.012) {
+            let end = Date().addingTimeInterval(interval)
+            while Date() < end { RunLoop.main.run(until: min(end, Date().addingTimeInterval(0.01))) }
+        }
+
+        func click(_ x: CGFloat, _ y: CGFloat = 0) {
+            number += 1
+            let now = ProcessInfo.processInfo.systemUptime
+            func mouse(_ type: NSEvent.EventType, _ time: TimeInterval) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: CGPoint(x: 70 + x, y: 40 + y),
+                                   modifierFlags: [], timestamp: time, windowNumber: window.windowNumber,
+                                   context: nil, eventNumber: number, clickCount: 1, pressure: 1)!
+            }
+            window.sendEvent(mouse(.leftMouseDown, now))
+            window.sendEvent(mouse(.leftMouseUp, now + 0.01))
+            settle()
+        }
+
+        let points: [CGFloat] = [-11, -8, -5, 0, 5, 8, 11]
+        for animated in [true, false] {
+            updater.state = .available("v2.0.0", URL(fileURLWithPath: "/"), "fixture")
+            let host = NSHostingView(rootView: UpdatePill(visible: animated).frame(width: 140, height: 80))
+            window.contentView = host
+            window.orderFrontRegardless()
+            host.layoutSubtreeIfNeeded()
+            settle(0.16)
+            for y in points {
+                for x in points {
+                    let before = updater.updates
+                    click(x, y)
+                    precondition(updater.updates == before + 1, "missed (\(x), \(y)), animated \(animated)")
+                }
+            }
+            let before = updater.updates
+            click(19)
+            click(-19)
+            precondition(updater.updates == before, "must not intercept adjacent actions")
+            updater.state = .failed("fixture")
+            settle(0.08)
+            let retries = updater.retries
+            for x: CGFloat in [-9, 0, 9] { click(x) }
+            precondition(updater.retries == retries + 3)
+        }
+        window.orderOut(nil)
+        print("upgrade hits \(updater.updates), retry hits \(updater.retries)")
+    }
+}

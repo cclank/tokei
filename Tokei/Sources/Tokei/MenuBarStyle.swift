@@ -3,6 +3,7 @@ import SwiftUI
 
 enum MenuBarStyle: String, CaseIterable, Identifiable {
     case system
+    case products
     case color
     case symbols
     case dots
@@ -17,6 +18,7 @@ enum MenuBarStyle: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .system: return L("经典白")
+        case .products: return L("产品图标")
         case .color: return L("彩色")
         case .symbols: return L("刻度")
         case .dots: return L("圆点")
@@ -88,6 +90,33 @@ enum MenuBarQuotaSource: String, CaseIterable, Identifiable {
     case antigravityArgonWeek
 
     var id: String { rawValue }
+
+    var productID: String {
+        switch self {
+        case .claude5h, .claudeWeek, .claudeFable: return "claude"
+        case .codex5h, .codexWeek: return "codex"
+        case .kimi5h, .kimiSubscription: return "kimicode"
+        case .grok: return "grok"
+        case .antigravityGeminiWeek, .antigravityGemini5h, .antigravityClaudeGPTWeek,
+             .antigravityClaudeGPT5h, .antigravityArgonWeek: return "antigravity"
+        }
+    }
+
+    // Only needed when two readings share a mark.
+    var compactWindow: String {
+        switch self {
+        case .claude5h, .codex5h, .kimi5h: return "5h"
+        case .claudeWeek, .codexWeek: return "7d"
+        case .claudeFable: return "F"
+        case .kimiSubscription: return "S"
+        case .grok: return ""
+        case .antigravityGeminiWeek: return "G7d"
+        case .antigravityGemini5h: return "G5h"
+        case .antigravityClaudeGPTWeek: return "C7d"
+        case .antigravityClaudeGPT5h: return "C5h"
+        case .antigravityArgonWeek: return "A7d"
+        }
+    }
 
     var label: String {
         antigravityWindowID == nil ? settingsLabel : "Antigravity \(settingsLabel)"
@@ -268,6 +297,14 @@ enum MenuBarMetricKind: Equatable {
     case quota(MenuBarQuotaSource)
     case total
     case tokens(MenuBarTokenSource, MenuBarTokenPeriod)
+
+    var productID: String? {
+        switch self {
+        case .quota(let source): return source.productID
+        case .tokens(let source, _): return source.rawValue
+        case .total: return nil
+        }
+    }
 
     var displayName: String {
         switch self {
@@ -781,11 +818,13 @@ enum MenuBarTitleRenderer {
             leadingImage = MenuBarArtwork.signature(active: true)
         }
 
+        let sameProduct = style == .products && visibleMetrics.count == 2
+            && visibleMetrics[0].kind.productID == visibleMetrics[1].kind.productID
         for (index, metric) in visibleMetrics.enumerated() {
             if title.length > 0 {
                 appendSeparator(style == .compact && index > 0 ? " · " : "  ", to: title)
             }
-            appendDecorated(metric, to: title, style: style)
+            appendDecorated(metric, to: title, style: style, distinguishWindow: sameProduct)
         }
 
         if fallbackIcon && visibleMetrics.isEmpty && leadingImage == nil {
@@ -808,10 +847,23 @@ enum MenuBarTitleRenderer {
     }
 
     private static func appendDecorated(_ metric: MenuBarMetric, to title: NSMutableAttributedString,
-                                        style: MenuBarStyle) {
+                                        style: MenuBarStyle, distinguishWindow: Bool) {
         let familyColor = metric.stale ? metric.kind.nsColor.withAlphaComponent(staleAlpha)
                                        : metric.kind.nsColor
         switch style {
+        case .products:
+            if let mark = productMark(metric.kind, size: 14, stale: metric.stale) {
+                appendArtwork(mark, to: title)
+                appendSpace(to: title)
+            }
+            if distinguishWindow, case .quota(let source) = metric.kind {
+                title.append(NSAttributedString(string: source.compactWindow + " ", attributes: [
+                    .font: NSFont.systemFont(ofSize: 9, weight: .medium),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                    .baselineOffset: 1,
+                ]))
+            }
+            appendValue(metric, color: textColor(.labelColor, opacity: 1), to: title)
         case .symbols:
             appendArtwork(metric.isTokenUsage ? tokenGlyph(color: familyColor)
                           : MenuBarArtwork.gauge(remaining: metric.remaining, color: familyColor,
@@ -877,6 +929,10 @@ enum MenuBarTitleRenderer {
         switch style {
         case .system:
             return MenuBarArtwork.brand(color: .white)
+        case .products:
+            guard let mark = productMark(kind, size: 16, stale: false) else { return MenuBarArtwork.brand() }
+            mark.isTemplate = true
+            return mark
         case .compact:
             return MenuBarArtwork.brand(color: nil)
         case .color:
@@ -919,6 +975,25 @@ enum MenuBarTitleRenderer {
             return lowest
         }
         return metrics.first
+    }
+
+    private static func productMark(_ kind: MenuBarMetricKind, size: CGFloat, stale: Bool) -> NSImage? {
+        guard let glyph = ProductArtwork.image(kind.productID) else { return nil }
+        // Status item attachments are not template-tinted by AppKit. Isolate the
+        // mask so the tint cannot affect text or the menu bar behind the icon.
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            glyph.draw(in: rect, from: .zero, operation: .sourceOver, fraction: stale ? staleAlpha : 1)
+            // Vibrant light can resolve labelColor at just 70% opacity. Apply
+            // the freshness factor once, to the mask, in either appearance.
+            NSColor.labelColor.withAlphaComponent(1).setFill()
+            rect.fill(using: .sourceIn)
+            context.endTransparencyLayer()
+            return true
+        }
+        image.cacheMode = .never
+        return image
     }
 
     static func tokenGlyph(color: NSColor, size: CGFloat = 11) -> NSImage {
@@ -1006,6 +1081,21 @@ struct MenuBarStylePreview: View {
             case .system, .color:
                 brandMark
                 textSamples
+            case .products:
+                ForEach(visibleSamples) { sample in
+                    HStack(spacing: 3) {
+                        ToolCardMarker(toolID: sample.kind.productID, tint: .primary,
+                                       size: density == .icon ? 16 : 12)
+                        if density != .icon {
+                            if visibleSamples.count == 2,
+                               visibleSamples[0].kind.productID == visibleSamples[1].kind.productID,
+                               case .quota(let source) = sample.kind {
+                                Text(source.compactWindow).font(.system(size: 8)).foregroundStyle(Theme.tSecondary)
+                            }
+                            value(sample)
+                        }
+                    }
+                }
             case .symbols:
                 ForEach(visibleSamples) { sample in
                     gauge(sample, showValue: density != .icon)
@@ -1041,7 +1131,7 @@ struct MenuBarStylePreview: View {
             templateImage(MenuBarArtwork.starTrail())
         case .palm:
             Image(nsImage: MenuBarArtwork.palm())
-        case .symbols, .dots, .compact:
+        case .symbols, .dots, .compact, .products:
             templateImage(MenuBarArtwork.brand())
         }
     }
@@ -1097,7 +1187,7 @@ struct MenuBarStylePreview: View {
     private func value(_ sample: Sample) -> some View {
         if style == .system {
             Text(sample.value).foregroundStyle(.white)
-        } else if style == .artistic || style == .palm {
+        } else if style == .artistic || style == .palm || style == .products {
             Text(sample.value).foregroundStyle(Theme.tSecondary)
         } else {
             Text(sample.value).foregroundStyle(sample.kind.themeColor)

@@ -18,6 +18,38 @@ except ImportError:
 
 
 class SyncSnapshotSafetyTests(unittest.TestCase):
+    def test_serialization_keeps_totals_without_local_identifiers(self):
+        secret = "/private/fixture"
+        source_id = "a" * 64
+        record = {"in": 100, "cached": 10, "out": 20, "cost": 1.5,
+                  "sessions": [secret, source_id], "projects": {secret: {"in": 100, "sessions": [secret]}},
+                  "_sources": {source_id: {"in": 80, "cwd": secret, "projects": [secret]},
+                               "legacy": {"in": 20, "sid": secret}}}
+        period = {"projects": [{"name": secret, "tokens": 120}], "day_projects": {"d": [secret]},
+                  "peak_days": [{"tokens": 120, "projects": [secret]}], "project_count": 1}
+        payload = {"claude": {"session_name": secret, "session_total": 120},
+                   "_errors": {"codex": secret}, "_annual_estimate": {"cost": 1.5},
+                   "_ledger": {"tools": {"codex": {"d": record}}},
+                   "_dashboard": {"wrapped": {"all": period}}}
+        before = json.dumps(payload)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(USAGE._write_sync_snapshot(tmp, "fixture", payload))
+            raw = Path(tmp, "fixture.json").read_text()
+            self.assertNotIn(secret, raw)
+            snapshot = json.loads(raw)
+        self.assertEqual(before, json.dumps(payload))
+        self.assertNotIn("_errors", snapshot)
+        self.assertNotIn("_annual_estimate", snapshot)
+        self.assertEqual(USAGE._sync_public_snapshot(snapshot), snapshot)
+        safe = snapshot["_ledger"]["tools"]["codex"]["d"]
+        self.assertEqual((safe["in"], safe["out"], safe["cost"]), (100, 20, 1.5))
+        self.assertEqual(safe["sessions"][1], source_id)
+        self.assertEqual(sum(s["in"] for s in safe["_sources"].values()), 100)
+        self.assertIn("legacy", safe["_sources"])
+        alias = snapshot["_dashboard"]["wrapped"]["all"]["projects"][0]["name"]
+        self.assertIn(alias, safe["projects"])
+        self.assertEqual(safe["_sources"][source_id]["projects"], [alias])
+
     def test_app_auto_sync_runs_after_launch_and_reports_git_result(self):
         root = Path(__file__).resolve().parents[1]
         main = (root / "Tokei/Sources/Tokei/main.swift").read_text()
@@ -120,6 +152,38 @@ class SyncSnapshotSafetyTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             USAGE.main_json()
             writer.assert_called_once()
+
+    def test_headless_sync_uses_only_local_readouts(self):
+        with mock.patch.object(USAGE, "compute", return_value={}) as scan, \
+             mock.patch.object(USAGE, "_load_json", return_value={}), \
+             mock.patch.object(USAGE, "_load_ledger", return_value={}), \
+             mock.patch.object(USAGE, "_load_quota_anchors", return_value={}), \
+             mock.patch.object(USAGE, "_write_configured_sync_snapshot", return_value=True):
+            self.assertEqual(USAGE.write_sync_snapshot(local_only=True), 0)
+            scan.assert_called_once_with(local_only=True)
+
+    def test_mac_sync_keeps_local_claude_readout_without_credentials(self):
+        import os
+        import time
+        now = int(time.time())
+        allowed = {"q5": 34, "q5_reset": now + 90, "q_updated": now}
+        payload = dict(allowed, session_id="private", auth="private")
+        with mock.patch.object(USAGE, "compute", side_effect=lambda **kw: {"claude": {"ranges": {}}}) as scan, \
+             mock.patch.object(USAGE, "_load_json", return_value={}), \
+             mock.patch.object(USAGE, "_load_ledger", return_value={}), \
+             mock.patch.object(USAGE, "_load_quota_anchors", return_value={}), \
+             mock.patch.object(USAGE, "_write_configured_sync_snapshot", return_value=True) as writer, \
+             mock.patch.dict(os.environ, {"TOKEI_CLAUDE_QUOTA_JSON": json.dumps(payload)}):
+            self.assertEqual(USAGE.write_sync_snapshot(local_only=True), 0)
+            scan.assert_called_once_with(local_only=True)
+            result = writer.call_args.args[0]["claude"]
+            self.assertEqual({k: result[k] for k in allowed}, allowed)
+            self.assertFalse(result["q5_stale"])
+            self.assertNotIn("private", json.dumps(result))
+            for invalid in ({"q5": "private"}, {"q7": -1}, {"q5_reset": {"value": "private"}},
+                            {"q_updated": float("inf")}, {"qf": 101}):
+                os.environ["TOKEI_CLAUDE_QUOTA_JSON"] = json.dumps(dict(payload, **invalid))
+                self.assertIsNone(USAGE._claude_quota_from_environment())
 
     def test_explicit_sync_snapshot_reports_writer_result(self):
         with mock.patch.object(USAGE, "compute", return_value={}), \

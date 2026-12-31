@@ -191,12 +191,16 @@ class AutoPricingTests(unittest.TestCase):
         self.assertTrue(U._pricing_refresh_due(state))
 
     def test_background_worker_is_detached_and_requests_are_coalesced(self):
-        with mock.patch.object(U.subprocess, "Popen", return_value=mock.Mock(pid=123)) as spawn:
+        with mock.patch.dict(os.environ, {"TOKEI_ZED_ACCESS_TOKEN": "fixture", "PYTHONPATH": "unneeded"}), \
+             mock.patch.object(U.subprocess, "Popen", return_value=mock.Mock(pid=123)) as spawn:
             self.assertTrue(U._schedule_pricing_refresh(self.snapshot()))
             self.assertFalse(U._schedule_pricing_refresh(self.snapshot()))
         self.assertEqual(spawn.call_count, 1)
         args, kwargs = spawn.call_args
         self.assertEqual(args[0][-1], "--auto-update-prices")
+        self.assertEqual(args[0][1], "-I")
+        self.assertNotIn("TOKEI_ZED_ACCESS_TOKEN", kwargs["env"])
+        self.assertNotIn("PYTHONPATH", kwargs["env"])
         self.assertNotIn("gpt-9.1-terra", str(args))
         self.assertEqual(kwargs["stdout"], U.subprocess.DEVNULL)
         self.assertEqual(kwargs["start_new_session"], not U._IS_WINDOWS)
@@ -249,7 +253,7 @@ class AutoPricingTests(unittest.TestCase):
         response.__enter__.return_value = response
         response.geturl.return_value = U._OPENAI_PRICING_URL
         response.read.return_value = PAGE.encode()
-        with mock.patch("urllib.request.urlopen", return_value=response) as get:
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=response) as get:
             self.assertIn("openai/gpt-9.1-terra", U._fetch_openai_prices())
         request = get.call_args.args[0]
         self.assertEqual(request.full_url, U._OPENAI_PRICING_URL)
@@ -257,7 +261,7 @@ class AutoPricingTests(unittest.TestCase):
         self.assertNotIn("Authorization", request.headers)
         response.read.assert_called_once_with(2 * 1024 * 1024 + 1)
         response.read.return_value = b"x" * (2 * 1024 * 1024 + 1)
-        with mock.patch("urllib.request.urlopen", return_value=response), self.assertRaises(ValueError):
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=response), self.assertRaises(ValueError):
             U._fetch_openai_prices()
 
     def test_invalid_official_cache_cannot_supply_nonfinite_prices(self):

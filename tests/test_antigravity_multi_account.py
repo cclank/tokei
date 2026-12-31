@@ -349,7 +349,9 @@ class AntigravityMultiAccountTests(unittest.TestCase):
                     },
                 },
             }), encoding="utf-8")
-            env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+            env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+                   if k in os.environ}
+            env.update(HOME=str(home), USERPROFILE=str(home), TOKEI_WINDOWS_STATE_DIR=str(tokei_dir))
             proc = subprocess.run(
                 [sys.executable, str(ROOT / "usage.30s.py"), "--remove-antigravity-account",
                  hashlib.sha256(b"one@gmail.com").hexdigest()],

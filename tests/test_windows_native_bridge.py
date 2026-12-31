@@ -201,10 +201,17 @@ class BridgeTests(unittest.TestCase):
 
     def test_grok_disabled_gate_prevents_decryption_and_network(self):
         self.authorize()
+        marker = B.grok_grant_path().read_bytes()
         (self.root / "config.json").write_text('{"grok_bot_quota_enabled":false}')
-        with mock.patch.object(B, "decrypt_secret", side_effect=AssertionError("must not decrypt")):
+        with mock.patch.object(B, "decrypt_secret", side_effect=AssertionError("must not decrypt")), \
+                mock.patch.object(B, "grok_metadata", side_effect=AssertionError("must not read account")), \
+                mock.patch.object(B, "matching_grant", side_effect=AssertionError("must not read grant")):
+            self.assertEqual(B.grok_status(), {"status": "disabled"})
             with self.assertRaisesRegex(B.BridgeError, "disabled"):
                 B.fetch_grok_data(requester=mock.Mock(side_effect=AssertionError("must not send")))
+        (self.root / "config.json").write_text('{"grok_bot_quota_enabled":true}')
+        self.assertEqual(B.grok_status(), {"status": "authorized"})
+        self.assertEqual(B.grok_grant_path().read_bytes(), marker)
 
     def test_expired_grok_login_cannot_be_authorized(self):
         self.token = "header." + base64.urlsafe_b64encode(json.dumps({"sub": "auth|fixture", "exp": 1}).encode()).decode().rstrip("=") + ".sig"

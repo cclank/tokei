@@ -1,7 +1,4 @@
-// 数据面板专用的动画与滚动条样式（不改全局 styles.css），由 DashboardPage 挂一次。
-// dash-badge-*：新解锁的成就徽章轻弹入（spring response 0.45 / damping 0.5）+ 金光扫过（BadgeView）；
-// dash-confetti-fall：跨 token 里程碑时彩屑从顶部落下并淡出（ConfettiView）。
-const CSS = `
+/* Dashboard-only scrollbars and badge animations. Load from the application bundle. */
 .dash-hscroll {
   overflow-x: auto;
   overflow-y: hidden;
@@ -36,9 +33,4 @@ const CSS = `
 @keyframes dash-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
-}
-`;
-
-export function DashboardStyles() {
-  return <style>{CSS}</style>;
 }

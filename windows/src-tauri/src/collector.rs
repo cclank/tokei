@@ -114,6 +114,20 @@ pub(crate) fn is_wrapped_year(args: &[String]) -> bool {
             && year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The panel has no reason to invoke the collector's maintenance or sync CLI.
+pub(crate) fn panel_args_allowed(args: &[String]) -> bool {
+    match args {
+        [cmd] => matches!(cmd.as_str(), "--quota-detail" | "--projects" | "--update-prices" | "--update-unknown"),
+        [cmd, flag] => (cmd == "--projects" && flag == "--prefer-cache")
+            || (cmd == "--json" && flag == "--no-sync-snapshot"),
+        [cmd, flag, mode] if cmd == "--json" => flag == "--no-sync-snapshot" && mode == "--local-only",
+        [cmd, flag, period] if cmd == "--dashboard" && flag == "--period" => {
+            matches!(period.as_str(), "1d" | "7d" | "30d" | "365d" | "all") || is_wrapped_year(args)
+        }
+        _ => is_wrapped_year(args),
+    }
+}
+
 /// 跑一次采集脚本，返回 stdout（UTF-8）。
 pub(crate) fn run(
     app: &AppHandle,
@@ -228,24 +242,20 @@ fn configure_credentials(command: &mut Command, credentials: &CollectorCredentia
     if !credentials.opencode_go_enabled {
         command.env(OPENCODE_GO_QUOTA, "0");
     }
+    for (_, name) in crate::store::SECRETS {
+        command.env_remove(name);
+    }
     if cfg!(target_os = "linux") {
-        for (_, name) in crate::store::SECRETS {
-            command.env_remove(name);
-        }
         command.env("TOKEI_GROK_BOT_QUOTA", "0");
-        if credentials.keys.is_empty() {
-            return None;
-        }
-        let payload = serde_json::to_vec(&credentials.keys)
-            .ok()
-            .filter(|bytes| bytes.len() <= 64 * 1024)?;
-        command.env(PROVIDER_KEYS_STDIN, "1").stdin(Stdio::piped());
-        return Some(payload);
     }
-    for (name, value) in &credentials.keys {
-        command.env(name, value);
+    if credentials.keys.is_empty() {
+        return None;
     }
-    None
+    let payload = serde_json::to_vec(&credentials.keys)
+        .ok()
+        .filter(|bytes| bytes.len() <= 64 * 1024)?;
+    command.env(PROVIDER_KEYS_STDIN, "1").stdin(Stdio::piped());
+    Some(payload)
 }
 
 fn run_runtime(
@@ -341,6 +351,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_allow_known_panel_invocations() {
+        for (args, expected) in [
+            (vec!["--json", "--no-sync-snapshot"], true),
+            (vec!["--dashboard", "--period", "all"], true),
+            (vec!["--dashboard", "--period", "2026", "--separate-cursor"], true),
+            (vec!["--projects", "--prefer-cache"], true),
+            (vec!["--json"], false),
+            (vec!["--json", "--write-sync"], false),
+            (vec!["--dashboard", "--period", "--write-sync"], false),
+            (vec!["--clear-antigravity-history"], false),
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(panel_args_allowed(&args), expected);
+        }
+    }
+
+    #[test]
     fn yearly_receipt_reads_only_local_history() {
         let mut args = vec!["--dashboard".into(), "--period".into(), "2026".into()];
         assert!(is_wrapped_year(&args));
@@ -379,7 +406,7 @@ mod portable_tests {
     use super::*;
 
     #[test]
-    fn linux_provider_key_stays_out_of_child_environment_and_go_override_is_ignored() {
+    fn provider_key_stays_out_of_child_environment_and_go_override_is_ignored() {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../usage.30s.py");
         let mut command = Command::new(if cfg!(windows) { "python" } else { "/usr/bin/python3" });
         command
@@ -400,11 +427,7 @@ with tempfile.TemporaryDirectory() as fixture:
     collector._PIPED_PROVIDER_KEYS = collector._read_provider_keys_from_stdin()
     assert collector._provider_config_string("SUB2API_API_KEY", "sub2api_api_key") == "fixture-only"
     assert "TOKEI_OPENCODE_GO_API_KEY" not in collector._PIPED_PROVIDER_KEYS
-    private_keys = ["TOKEI_OPENCODE_GO_API_KEY"]
-    if sys.platform == "win32":
-        assert os.environ["SUB2API_API_KEY"] == "fixture-only"
-    else:
-        private_keys.append("SUB2API_API_KEY")
+    private_keys = ["TOKEI_OPENCODE_GO_API_KEY", "SUB2API_API_KEY"]
     assert not set(private_keys) & os.environ.keys()
     subprocess.run(
         [sys.executable, "-c", "import os, sys; assert not set(sys.argv[1:]) & os.environ.keys()", *private_keys],

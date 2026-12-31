@@ -215,12 +215,14 @@ enum ProviderCredentialStore {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let serverURL = settings?.serverURL?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let serviceURL = [credentialsURL, serverURL, "https://zed.dev"]
-            .compactMap { value -> String? in
-                guard let value, !value.isEmpty else { return nil }
-                return value
-            }
-            .first ?? "https://zed.dev"
+        // A settings file cannot select another application's keychain item.
+        let trusted = ["https://zed.dev", "https://staging.zed.dev", "https://cloud.zed.dev"]
+        func trustedURL(_ value: String) -> Bool {
+            trusted.contains { value == $0 || value == $0 + "/" }
+        }
+        if let serverURL, !serverURL.isEmpty, !trustedURL(serverURL) { return nil }
+        let serviceURL = [credentialsURL, serverURL].compactMap { $0 }.first { !$0.isEmpty } ?? "https://zed.dev"
+        guard trustedURL(serviceURL) || serviceURL == "zed-preview-key" else { return nil }
 
         if let credentials = queryZedCredentials(
             itemClass: kSecClassInternetPassword,

@@ -1,6 +1,6 @@
 // 设置页的复用部件，逐个对应 Mac 版 PanelView 的 settingsSection / settingsActionButton /
 // settingsToggleRow / settingsStackedValue / settingsRow / providerSettingsField。
-import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { type CSSProperties, type ReactNode } from "react";
 import {
   ALargeSmall,
   Bug,
@@ -15,7 +15,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Icon } from "../../ui/Icon";
-import { fill, fs, gradient, rgba, T, Theme, type RGB } from "../../ui/theme";
+import { ToolMark } from "../../ui/kit";
+import { fill, fs, rgba, T, Theme, type RGB } from "../../ui/theme";
 import "./settings.css";
 
 /** Icon.tsx 里没有的 SF Symbols，设置页自己映射。 */
@@ -38,7 +39,7 @@ export function SIcon({ name, size, color, strokeWidth = 2.2 }: { name: string; 
   return <Icon name={name} size={size} color={color} strokeWidth={strokeWidth} style={{ flex: "none" }} />;
 }
 
-/** 一块设置：圆底图标 + 标题，下面是内容（settingsSection）。 */
+/** 一块设置：图标 + 标题，下面是内容（settingsSection）。 */
 export function SettingsSection({ icon, title, children }: { icon: string; title: string; children: ReactNode }) {
   return (
     <div
@@ -46,10 +47,10 @@ export function SettingsSection({ icon, title, children }: { icon: string; title
       style={{
         display: "flex",
         flexDirection: "column",
-        gap: 8,
-        padding: 10,
-        borderRadius: 9,
-        background: "rgba(0, 0, 0, 0.16)",
+        gap: 10,
+        padding: 12,
+        borderRadius: 14,
+        background: "rgba(0, 0, 0, 0.12)",
         boxShadow: "inset 0 0 0 0.7px rgba(255, 255, 255, 0.06)",
         minWidth: 0,
       }}
@@ -63,13 +64,12 @@ export function SettingsSection({ icon, title, children }: { icon: string; title
             display: "grid",
             placeItems: "center",
             flex: "none",
-            background: rgba(Theme.claude, 0.1),
             color: rgba(Theme.claude, 0.95),
           }}
         >
           <SIcon name={icon} size={fs(10)} strokeWidth={2.6} />
         </span>
-        <span style={{ fontSize: fs(12), fontWeight: 600, color: T.secondary }}>{title}</span>
+        <span style={{ fontSize: fs(12.5), fontWeight: 600, color: T.primary }}>{title}</span>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>{children}</div>
     </div>
@@ -151,92 +151,24 @@ export function ToggleRow({
 }
 
 /** 「显示卡片」「额度来源」网格里的一格：色点 + 名称 + 开关（settingsRow）。 */
-export function TintToggleRow({
-  name,
-  tint,
-  on,
-  onChange,
-}: {
+export function TintToggleRow({ name, toolID, tint, on, onChange }: {
   name: string;
+  toolID: string;
   tint: RGB;
   on: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 6,
-        height: 34,
-        padding: "0 8px",
-        borderRadius: 7,
-        background: fill(0.04),
-        minWidth: 0,
-      }}
-    >
-      <span
-        style={{
-          width: 6,
-          height: 6,
-          borderRadius: 3,
-          flex: "none",
-          background: gradient(tint),
-          boxShadow: `0 0 2px ${rgba(tint, 0.4)}`,
-        }}
-      />
-      <FitText text={name} size={fs(11)} />
+    <div className="st-tool-row">
+      <ToolMark toolID={toolID} tint={tint} compact />
+      <span style={{ fontSize: fs(11), fontWeight: 500, color: T.primary }}>{name}</span>
       <Switch on={on} onChange={onChange} label={name} />
     </div>
   );
 }
 
-/** 一行放不下时先缩小字号（最小 0.72 倍，同 minimumScaleFactor），再放不下才省略。 */
-const widthCallbacks = new WeakMap<Element, (width: number) => void>();
-let labelObserver: ResizeObserver | undefined;
-
-function observeLabelWidth(element: Element, callback: (width: number) => void) {
-  labelObserver ??= new ResizeObserver(entries => {
-    for (const entry of entries) widthCallbacks.get(entry.target)?.(entry.contentRect.width);
-  });
-  widthCallbacks.set(element, callback);
-  labelObserver.observe(element);
-  return () => {
-    labelObserver?.unobserve(element);
-    widthCallbacks.delete(element);
-  };
-}
-
-function FitText({ text, size }: { text: string; size: number }) {
-  const box = useRef<HTMLSpanElement>(null);
-  const ruler = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    const outer = box.current, inner = ruler.current;
-    if (!outer || !inner) return;
-    let available = 0, natural = 0;
-    const fit = () => {
-      if (!available || !natural) return;
-      const next = size * Math.max(0.72, Math.min(1, available / natural));
-      if (outer.style.fontSize !== next + "px") outer.style.fontSize = next + "px";
-    };
-    const stopBox = observeLabelWidth(outer, width => { available = width; fit(); });
-    const stopRuler = observeLabelWidth(inner, width => { natural = width; fit(); });
-    return () => { stopBox(); stopRuler(); };
-  }, [text, size]);
-  return (
-    <span ref={box} title={text} style={{
-      position: "relative", flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis",
-      whiteSpace: "nowrap", fontSize: size, fontWeight: 500, color: T.primary,
-    }}>
-      {text}
-      <span aria-hidden="true" ref={ruler}
-        style={{ position: "absolute", visibility: "hidden", width: "max-content", fontSize: size }}>{text}</span>
-    </span>
-  );
-}
-
 export function ToggleGrid({ children }: { children: ReactNode }) {
-  return <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 7 }}>{children}</div>;
+  return <div className="st-tool-grid">{children}</div>;
 }
 
 /** 小标题在上、控件在下（settingsStackedValue）。 */

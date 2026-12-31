@@ -81,6 +81,36 @@ class CodexAuditTests(unittest.TestCase):
         self.assertIsNone(result["coverage"])
         self.assertEqual(result["compared_days"], 0)
 
+    def test_decreases_are_not_account_gaps_and_missing_dates_are_not_zeros(self):
+        old = {"_ledger": {"v": 1, "tools": {
+            "codex": {self.yesterday: {"in": 150, "cached": 100, "out": 9}, self.earlier: {"in": 10, "out": 2}},
+            "codex_reserve": {self.yesterday: {"in": 8, "out": 1}}}}, "_device": "sensitive"}
+        self.save("old.json", old)
+        with mock.patch.object(audit.Path, "home", return_value=self.home), \
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError), \
+                mock.patch.object(sys, "argv", ["audit", "--json", "--previous", str(self.folder / "old.json")]), \
+                contextlib.redirect_stdout(io.StringIO()) as text:
+            audit.main()
+        output = json.loads(text.getvalue())
+        self.assertIsNone(output["delta"])
+        self.assertEqual(output["history"]["missing_dates"], [self.earlier])
+        self.assertEqual(output["history"]["decrease_tokens"], 20)
+        self.assertEqual(output["history"]["decreases"][0]["date"], self.yesterday)
+        self.assertNotIn("sensitive", text.getvalue())
+
+    def test_previous_reports_accept_only_consistent_daily_values(self):
+        report = audit.compare(audit.local_counts(self.folder), (20, {self.earlier: 20}))
+        old = audit.previous_counts(report)
+        self.assertEqual(old, {self.yesterday: 148, self.today: 11})
+        self.assertEqual(audit.local_history(report, old)["decrease_tokens"], 0)
+        report["daily"].append(report["daily"][0])
+        with self.assertRaises(ValueError):
+            audit.previous_counts(report)
+        report["daily"].pop()
+        report["local_total"] += 1
+        with self.assertRaises(ValueError):
+            audit.previous_counts(report)
+
     def test_bad_input_cannot_silently_create_an_account_gap(self):
         row = {"startDate": self.today, "tokens": 7}
         for raw in ({"summary": {}, "dailyUsageBuckets": [row, row]},

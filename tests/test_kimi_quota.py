@@ -202,7 +202,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
         """CLI 的登录态很短命。过期后发请求必然 401,更重要的是不能代刷 refresh_token。"""
         self.write_creds(expires_in_seconds=-60)
         self.write_cache(age_seconds=USAGE._KIMI_QUOTA_TTL + 10)
-        with mock.patch("urllib.request.urlopen") as opener:
+        with mock.patch("urllib.request.OpenerDirector.open") as opener:
             result = USAGE.fetch_kimi_live_limits()
         opener.assert_not_called()
         self.assertIsNotNone(result)
@@ -217,7 +217,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
     def test_fresh_matching_cache_short_circuits_network(self):
         self.write_creds(expires_in_seconds=1800)
         self.write_cache(age_seconds=1)
-        with mock.patch("urllib.request.urlopen") as opener:
+        with mock.patch("urllib.request.OpenerDirector.open") as opener:
             limits, plan, _ = USAGE.fetch_kimi_live_limits()
         opener.assert_not_called()
         self.assertEqual(plan, "LEVEL_INTERMEDIATE")
@@ -228,7 +228,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
         self.write_creds(expires_in_seconds=7200)
         # 缓存时间超过 300s TTL，但 5h 额度已用满且 resets_at 在 1 小时后
         self.write_cache(age_seconds=USAGE._KIMI_QUOTA_TTL + 500, used=100.0)
-        with mock.patch("urllib.request.urlopen") as opener:
+        with mock.patch("urllib.request.OpenerDirector.open") as opener:
             limits, plan, _ = USAGE.fetch_kimi_live_limits()
         opener.assert_not_called()
         self.assertEqual(plan, "LEVEL_INTERMEDIATE")
@@ -269,7 +269,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
             def geturl(self_inner): return USAGE._KIMI_USAGE_URL
             def read(self_inner, *a): return fresh_res
 
-        with mock.patch("urllib.request.urlopen", return_value=Res()) as opener:
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=Res()) as opener:
             limits, plan, _ = USAGE.fetch_kimi_live_limits()
         opener.assert_called_once()
         self.assertAlmostEqual(limits["five_hour"]["used_percent"], 25.0)
@@ -279,7 +279,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
         self.write_cache(age_seconds=1, used=73.0)
         self.write_creds(expires_in_seconds=1800, token="token-b")
 
-        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")) as opener:
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("offline")) as opener:
             result = USAGE.fetch_kimi_live_limits()
 
         opener.assert_called_once()
@@ -298,7 +298,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
         self.write_cache(age_seconds=USAGE._KIMI_QUOTA_TTL + 10, used=73.0)
         self.write_creds(expires_in_seconds=-60, token="token-b")
 
-        with mock.patch("urllib.request.urlopen") as opener:
+        with mock.patch("urllib.request.OpenerDirector.open") as opener:
             result = USAGE.fetch_kimi_live_limits()
 
         opener.assert_not_called()
@@ -320,7 +320,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
             def geturl(self_inner): return USAGE._KIMI_USAGE_URL
             def read(self_inner, *a): return payload
 
-        with mock.patch("urllib.request.urlopen", return_value=Res()) as opener:
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=Res()) as opener:
             limits, _, _ = USAGE.fetch_kimi_live_limits()
 
         opener.assert_called_once()
@@ -336,7 +336,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
             def geturl(self_inner): return USAGE._KIMI_USAGE_URL
             def read(self_inner, *a): return payload
 
-        with mock.patch("urllib.request.urlopen", return_value=Res()):
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=Res()):
             limits, plan, fetched = USAGE.fetch_kimi_live_limits()
         self.assertAlmostEqual(limits["subscription"]["used_percent"], 90.0)
         self.assertEqual(plan, "LEVEL_INTERMEDIATE")
@@ -364,7 +364,7 @@ class KimiQuotaFetchTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {
             "KIMI_CODE_BASE_URL": "https://api.kimi.ai/coding/v1/",
         }):
-            with mock.patch("urllib.request.urlopen", return_value=Res()) as opener:
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=Res()) as opener:
                 limits, _, _ = USAGE.fetch_kimi_live_limits()
 
         request = opener.call_args.args[0]
@@ -376,9 +376,18 @@ class KimiQuotaFetchTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {
             "KIMI_CODE_BASE_URL": "https://api.kimi.ai:not-a-port/coding/v1",
         }):
-            with mock.patch("urllib.request.urlopen") as opener:
+            with mock.patch("urllib.request.OpenerDirector.open") as opener:
                 self.assertIsNone(USAGE.fetch_kimi_live_limits())
         opener.assert_not_called()
+
+    def test_untrusted_destinations_are_rejected_before_opening_credentials(self):
+        for base in ("http://api.kimi.com", "https://example.org", "https://api.kimi.com.example.org",
+                     "https://api.kimi.com:8080", "https://name@api.kimi.com", "https://api.kimi.ai/a",
+                     "https://api.kimi.ai/?a=b", "https://api.kimi.ai/#fragment", "https://["):
+            with self.subTest(base=base), mock.patch.dict(os.environ, {"KIMI_CODE_BASE_URL": base}), \
+                    mock.patch.object(USAGE, "_kimi_auth_context", side_effect=AssertionError), \
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError):
+                self.assertIsNone(USAGE.fetch_kimi_live_limits())
 
     def test_redirect_off_host_is_rejected(self):
         self.write_creds(expires_in_seconds=1800)
@@ -389,13 +398,13 @@ class KimiQuotaFetchTests(unittest.TestCase):
             def geturl(self_inner): return "https://evil.example.com/usages"
             def read(self_inner, *a): return json.dumps(sample()).encode()
 
-        with mock.patch("urllib.request.urlopen", return_value=Res()):
+        with mock.patch("urllib.request.OpenerDirector.open", return_value=Res()):
             self.assertIsNone(USAGE.fetch_kimi_live_limits())
 
     def test_network_failure_falls_back_to_cache_and_backs_off(self):
         self.write_creds(expires_in_seconds=1800)
         self.write_cache(age_seconds=USAGE._KIMI_QUOTA_TTL + 10)
-        with mock.patch("urllib.request.urlopen", side_effect=OSError("boom")):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("boom")):
             result = USAGE.fetch_kimi_live_limits()
         self.assertIsNotNone(result)
         with open(self.cache) as fh:
@@ -404,12 +413,12 @@ class KimiQuotaFetchTests(unittest.TestCase):
     def test_disabled_by_env(self):
         self.write_creds(expires_in_seconds=1800)
         with mock.patch.dict(os.environ, {"TOKEI_KIMI_LIVE_QUOTA": "0"}):
-            with mock.patch("urllib.request.urlopen") as opener:
+            with mock.patch("urllib.request.OpenerDirector.open") as opener:
                 self.assertIsNone(USAGE.fetch_kimi_live_limits())
             opener.assert_not_called()
 
     def test_no_credentials_returns_none(self):
-        with mock.patch("urllib.request.urlopen") as opener:
+        with mock.patch("urllib.request.OpenerDirector.open") as opener:
             self.assertIsNone(USAGE.fetch_kimi_live_limits())
         opener.assert_not_called()
 

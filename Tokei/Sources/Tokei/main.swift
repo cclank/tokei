@@ -527,6 +527,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         store.primeCachedUsage()
         store.refresh()
         store.sitReminder.updateRunning()
+        if !Updater.isLocalBuild, LoginItemManager.isInstalled(Bundle.main.bundleURL) {
+            Task { @MainActor in await LoginItemManager.shared.configureAtLaunch() }
+        }
         Updater.shared.checkForUpdate()
         ActivityReporter.shared.reportLaunchIfNeeded(appVersion: Updater.releaseTag)
         autoFetchPricing()
@@ -843,11 +846,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                          "page=\(mode.rawValue, privacy: .public) ceiling=\(Double(ceiling))")
         defer { log.endInterval("Measure panel", interval) }
         if mode == .settings {
-            return PanelPlacement.measure([SettingsColumn.leading, .trailing], ceiling: ceiling,
-                                          layoutBeforeFitting: false) { column in
-                PanelView(store: store, layout: panelLayout, scrollable: false, measuring: .today,
-                          mode: .settings, settingsColumn: column)
-            }
+            // Every category shares the same scroll viewport. Avoid building
+            // settings controls or reading preferences for a size probe.
+            return CGSize(width: PanelView.settingsWidth, height: min(680, ceiling))
         }
         if mode != .cards {
             return PanelPlacement.measure([RangeKey.today], ceiling: ceiling) { range in
@@ -945,8 +946,45 @@ enum Shot {
             let store = Store(offline: isOffline)
             store.usage = usage
             store.lastUpdated = L("预览")
-            let content = PanelView(store: store, scrollable: false, initialRange: range)
+            let category = isOffline && PanelView.initialMode == .settings
+                ? CommandLine.arguments.firstIndex(of: "--settings-tab").flatMap { i in
+                    CommandLine.arguments.indices.contains(i + 1)
+                        ? SettingsCategory(rawValue: CommandLine.arguments[i + 1]) : nil
+                } : nil
+            let content = PanelView(store: store, scrollable: false, initialRange: range,
+                                    initialSettingsCategory: category ?? .general)
                 .background(Color(red: 0.22, green: 0.23, blue: 0.26))
+            if isOffline, PanelView.initialMode == .settings {
+                // ImageRenderer draws a placeholder for NSControl-backed pickers and switches.
+                let controller = NSHostingController(rootView: content.fixedSize(horizontal: false, vertical: true))
+                controller.sizingOptions = []
+                let proposal = CGSize(width: PanelView.settingsWidth, height: 8000)
+                let height = controller.sizeThatFits(in: proposal).height
+                let size = NSSize(width: PanelView.settingsWidth, height: ceil(height))
+                let host = controller.view
+                host.frame = NSRect(origin: .zero, size: size)
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                                      styleMask: [.borderless], backing: .buffered, defer: false)
+                window.appearance = NSAppearance(named: .darkAqua)
+                window.contentView = host
+                RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+                host.layoutSubtreeIfNeeded()
+                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+                        pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
+                    fputs("No settings render target at \(host.bounds.size)\n", stderr)
+                    exit(1)
+                }
+                rep.size = host.bounds.size
+                host.cacheDisplay(in: host.bounds, to: rep)
+                guard let png = rep.representation(using: .png, properties: [:]),
+                      (try? png.write(to: URL(fileURLWithPath: path))) != nil else {
+                    fputs("Could not write settings preview\n", stderr)
+                    exit(1)
+                }
+                return
+            }
             let renderer = ImageRenderer(content: content)
             renderer.scale = 2
             if let cg = renderer.cgImage {

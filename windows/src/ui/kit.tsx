@@ -8,7 +8,9 @@ import { CARD_RADIUS, fill, fs, gradient, rgba, T, Theme, type RGB } from "./the
 
 const MONO = "var(--mono)";
 
-export function Card({ tint, children }: { tint: RGB; children: ReactNode }) {
+const ToolID = createContext("");
+
+export function Card({ tint, children, toolID = "" }: { tint: RGB; children: ReactNode; toolID?: string }) {
   // 毛玻璃上的浮起卡片：淡色填充 + 左上到右下渐隐的描边 + 柔和投影（Design.swift Card）。
   const layer = (color: string) => `linear-gradient(${color}, ${color}) padding-box`;
   return (
@@ -25,7 +27,7 @@ export function Card({ tint, children }: { tint: RGB; children: ReactNode }) {
         ].join(", "),
       }}
     >
-      {children}
+      <ToolID.Provider value={toolID}>{children}</ToolID.Provider>
     </div>
   );
 }
@@ -54,7 +56,32 @@ export function Tip({ text, children }: { text?: string | null; children: ReactN
   return <span title={text || undefined} style={{ display: "contents" }}>{children}</span>;
 }
 
-/** 卡头：色点 + 名称 + 会话数徽标（+ 右侧的复制按钮由调用方给）。 */
+const aliases: Readonly<Record<string, string>> = {
+  qoderwork: "qoder", qodercli: "qoder", qodercli_cn: "qoder", "workbuddy-ai": "workbuddy",
+  cursor: "grok", qwenwork: "qwencode", musecode: "muse",
+};
+
+/** Only bundled product assets. The identifier comes from the desktop card registry. */
+export function ToolMark({ toolID, tint, compact = false }: { toolID?: string; tint: RGB; compact?: boolean }) {
+  const card = useContext(ToolID);
+  const id = toolID ?? card;
+  if (!/^[a-z0-9_-]+$/.test(id)) return <Icon name="terminal" size={14} color={rgba(tint)} />;
+  const mask = `url("/marks/${aliases[id] ?? id}.svg") center / contain no-repeat`;
+  const size = compact ? 14 : 16;
+  return (
+    <span aria-hidden="true" className="tool-mark" style={compact ? { width: size, height: size } : {
+      background: rgba(tint, 0.13), border: "1px solid " + rgba(tint, 0.24),
+    }}>
+      <span style={{ width: size, height: size, background: rgba(tint), WebkitMask: mask, mask }} />
+    </span>
+  );
+}
+
+function CardNumber({ value }: { value: string }) {
+  if (!/[亿億]$/u.test(value)) return <>{value}</>;
+  return <>{value.slice(0, -1)}<span style={{ fontSize: "0.83em", verticalAlign: "0.075em" }}>{value.slice(-1)}</span></>;
+}
+
 /** 卡片列表给每张卡的卡头右侧按钮（复制此工具用量图），卡片自己不用管。 */
 export const CardHeadTrailing = createContext<ReactNode>(null);
 
@@ -70,37 +97,27 @@ export function CardHead({
   trailing?: ReactNode;
 }) {
   const provided = useContext(CardHeadTrailing);
+  const countLabel = L("%@ 会话", sessions);
   return (
-    <HStack gap={7}>
-      <span
-        style={{
-          width: 8,
-          height: 8,
-          borderRadius: 4,
-          background: gradient(tint),
-          boxShadow: `0 0 3px ${rgba(tint, 0.6)}`,
-          flex: "none",
-        }}
-      />
-      <span className="card-title" style={{ fontSize: fs(14), fontWeight: 700, color: T.primary }}>{title}</span>
+    <div className="card-heading">
+      <ToolMark tint={tint} />
+      <span role="heading" aria-level={2} className="card-title" style={{ fontSize: fs(14), fontWeight: 700, color: T.primary }}>{title}</span>
       {sessions > 0 && (
         <span
+          role="img" title={countLabel} aria-label={countLabel} className="card-sessions"
           style={{
             fontSize: fs(10),
-            fontWeight: 700,
             color: rgba(tint),
-            padding: "1.5px 5px",
-            borderRadius: 999,
-            background: rgba(tint, 0.12),
-            flexShrink: 0,
+            padding: title.length < 17 ? "2px 6px" : "2px 4px",
+            background: rgba(tint, 0.1),
           }}
         >
+          {(title.length < 17 || sessions < 10000) && <Icon name="bubble.left" size={fs(10)} />}
           {sessions}
         </span>
       )}
-      <Spacer />
       {trailing ?? provided}
-    </HStack>
+    </div>
   );
 }
 
@@ -108,7 +125,7 @@ export function CardHead({
 export function CostHeadline({ value, caption }: { value: string; caption: string }) {
   return (
     <HStack gap={7} align="baseline">
-      <span style={{ fontSize: fs(23), fontWeight: 700, color: "#fff", fontVariantNumeric: "tabular-nums" }}>{value}</span>
+      <span style={{ fontSize: fs(23), fontWeight: 700, color: "#fff", fontVariantNumeric: "tabular-nums" }}><CardNumber value={value} /></span>
       <span style={{ fontSize: fs(10), color: T.tertiary }}>{caption}</span>
     </HStack>
   );
@@ -151,7 +168,7 @@ export function MetricCell({ m, tint }: { m: Metric; tint: RGB }) {
           {m.help && <Icon name="info.circle" size={fs(8.5)} strokeWidth={2} />}
         </span>
         <span style={{ fontSize: fs(12.5), fontWeight: 600, fontFamily: MONO, color: T.primary, overflowWrap: "anywhere" }}>
-          {m.value}
+          <CardNumber value={m.value} />
         </span>
       </div>
     </div>

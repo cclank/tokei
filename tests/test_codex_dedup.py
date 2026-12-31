@@ -932,6 +932,321 @@ class CodexScanDedupTests(unittest.TestCase):
                     self.assertEqual(sum(row[2] for row in rows), expected)
                     self.assertAlmostEqual(sum(row[3] for row in rows), data["cost"])
 
+    def test_compacted_review_replay_requires_complete_current_evidence(self):
+        # Once source IDs expire an inherited sibling snapshot used to survive
+        # as a "legacy" remainder. A missing original is never a correction.
+        prior, a, b = (300, 170, 28, 3), (100, 80, 10, 2), (50, 40, 5, 1)
+        ab = tuple(x + y for x, y in zip(prior, b))
+        now = datetime.now().astimezone().replace(hour=10, minute=0, second=0, microsecond=0)
+        now -= timedelta(days=USAGE._LEDGER_SOURCES_RETAIN_DAYS + 5)
+        day = now.date().isoformat()
+        t1, t2, t3 = ((now + timedelta(seconds=i)).isoformat() for i in (1, 2, 3))
+        ctx = self.turn_context(t1, "codex-auto-review")
+        for case in ("exact", "lost-original", "unrelated", "hours", "model", "concurrent"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan.json")), \
+                    mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
+                USAGE._LEDGER_CACHE["data"] = None
+                a_path = Path(tmp) / "rollout-a.jsonl"
+                b_path = Path(tmp) / "rollout-b.jsonl"
+                a_path.write_text("\n".join([self.session_meta("a", "root"), ctx,
+                                             self.review_record(t1, "a", "ra", prior, a)]) + "\n")
+                b_path.write_text("\n".join([self.session_meta("b", "root"), ctx,
+                                             self.token_count(t2, prior, a),
+                                             self.review_record(t3, "b", "rb", ab, b)]) + "\n")
+                cache = {}
+
+                def tokens():
+                    data = USAGE.scan_codex(USAGE.range_bounds(), cache, local_only=True)["ranges"]["all"]
+                    return data["in"] + data["out"]
+
+                with mock.patch.object(USAGE, "_codex_review_replays", return_value=False):
+                    self.assertEqual(tokens(), 275)
+                USAGE.ledger_flush()
+                disk = Path(USAGE._LEDGER_FILE)
+                old = json.loads(disk.read_text())
+                kept = old["tools"]["codex"][day]
+                self.assertNotIn("_sources", kept)
+                if case == "unrelated":
+                    kept["in"] += 111
+                if case == "hours":
+                    kept["hours"][10] -= 110
+                    kept["hours"][11] += 110
+                if case == "model":
+                    kept["models"]["unknown"] = kept["models"].pop("codex-auto-review")
+                if case == "lost-original":
+                    # First establish a corrected cache, then remove the only
+                    # authoritative source, leaving one valid copy in history.
+                    tokens()
+                    USAGE.ledger_flush()
+                    a_path.unlink()
+                    kept["in"] -= 100
+                    kept["cached"] -= 80
+                    kept["out"] -= 10
+                    kept["reason"] -= 2
+                    kept["hours"][10] -= 110
+                    for k, value in (("in", 20), ("cr", 80), ("out", 10), ("reason", 2)):
+                        kept["models"]["codex-auto-review"][k] -= value
+                disk.write_text(json.dumps(old))
+                USAGE._LEDGER_CACHE["data"] = None
+                expected = {"unrelated": 386, "hours": 275, "model": 275}.get(case, 165)
+                self.assertEqual(tokens(), expected)
+                if case == "concurrent":
+                    kept["in"] += 19
+                    disk.write_text(json.dumps(old))
+                    expected = 294
+                USAGE.ledger_flush()
+                USAGE._LEDGER_CACHE["data"] = None
+                current = USAGE._load_ledger()["tools"]["codex"][day]
+                self.assertEqual(current["in"] + current["out"], expected)
+                for _ in range(2):
+                    self.assertEqual(tokens(), expected)
+                if case == "exact":
+                    cache.clear()
+                    self.assertEqual(tokens(), 165)
+                    main, _ = USAGE._codex_accounted_day_pools(cache)
+                    self.assertEqual(sum(main[day]["hours"]), 165)
+                    self.assertEqual((current["cached"], current["reason"]), (120, 3))
+
+    def test_flattened_zstd_forks_keep_verified_independent_usage_once(self):
+        from test_codex_zstd_rollout import _zstd_compress
+
+        a, b, c = (100, 80, 10, 2), (50, 40, 5, 1), (20, 10, 2, 1)
+        ab, abc = (150, 120, 15, 3), (170, 130, 17, 4)
+        now = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+        now -= timedelta(days=USAGE._LEDGER_SOURCES_RETAIN_DAYS + 6)
+        day = now.date().isoformat()
+        t0, t1, t2, t3, t9 = ((now + timedelta(seconds=i)).isoformat() for i in (0, 1, 2, 3, 9))
+        # The archive overwrote timestamps on inherited records AND new requests.
+        # Child increments branch at ab, while the parent independently adds c.
+        for case in ("middle", "no-overlap", "late-parent", "broken", "no-anchor",
+                     "other-second", "page", "uncompressed", "retained", "missing"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan.json")), \
+                    mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
+                USAGE._LEDGER_CACHE["data"] = None
+                parent = Path(tmp) / "rollout-parent.jsonl"
+                child = Path(tmp) / "rollout-child.jsonl"
+                parent.write_text("\n".join([self.session_meta("parent"), self.token_count(t0, a, a),
+                    self.token_count(t1, ab, b), self.token_count(t9 if case == "late-parent" else t3, abc, c)]) + "\n")
+                base = {"ordinal": 88} if case == "page" else None
+                records = [self.session_meta("child", "gone" if case == "missing" else "parent", base)]
+                if case != "no-overlap":
+                    records.append(self.token_count(t2, ab, b))
+                total = ab
+                for i in range(5):
+                    total = tuple(x + y for x, y in zip(total, b))
+                    if case == "no-anchor" and i == 0:
+                        total = (201, 160, 20, 4)
+                    last = c if case == "broken" and i == 2 else b
+                    stamp = (now + timedelta(seconds=2.1)).isoformat() if case == "other-second" and i == 3 else t2
+                    records.append(self.token_count(stamp, total, last))
+                payload = ("\n".join(records) + "\n").encode()
+                if case != "uncompressed":
+                    payload = _zstd_compress(payload)
+                    if payload is None:
+                        self.skipTest("no zstd encoder available")
+                    child = child.with_suffix(".jsonl.zst")
+                child.write_bytes(payload)
+                cache = {}
+
+                def scan():
+                    return USAGE.scan_codex(USAGE.range_bounds(), cache, local_only=True)["ranges"]["all"]
+
+                extra = Path(tmp) / "rollout-older.jsonl"
+                if case == "retained":
+                    extra.write_text("\n".join([self.session_meta("earlier")] +
+                        [self.token_count((now - timedelta(hours=1, minutes=i)).isoformat(),
+                                          tuple(v * i for v in a), a) for i in range(1, 5)]) + "\n")
+                with mock.patch.object(USAGE, "_codex_archive_forks", return_value=False):
+                    original = scan()
+                    self.assertEqual(original["in"] + original["out"], 627 if case == "retained" else 187)
+                USAGE.ledger_flush()
+                USAGE._LEDGER_CACHE["data"] = None
+                if case == "retained":
+                    extra.unlink()
+                recovered = case in ("middle", "no-overlap", "retained")
+                expected = 627 if case == "retained" else (462 if recovered else 187)
+                result = scan()
+                self.assertEqual(result["in"] + result["out"], expected)
+                USAGE.ledger_flush()
+                USAGE._LEDGER_CACHE["data"] = None
+                with mock.patch.object(USAGE, "_iter_codex_cached_events", side_effect=AssertionError):
+                    self.assertEqual(scan(), result)
+                self.assertEqual(sum(v[2] for v in USAGE._quota_codex_events([(0, 2**32)], cache)),
+                                 462 if recovered else 187)
+                main, _ = USAGE._codex_accounted_day_pools(cache)
+                self.assertEqual(sum(main[day]["hours"]), expected)
+                if case == "retained":
+                    self.assertEqual(main[day]["hours"], [0] * 10 + [440, 0, 187] + [0] * 11)
+                if case == "middle":
+                    self.assertEqual((result["in"], result["cached"], result["out"], result["reason"]),
+                                     (420, 330, 42, 9))
+                cache.clear()
+                self.assertEqual(scan(), result)
+
+    def test_compacted_day_keeps_original_hours_after_a_partial_rescan(self):
+        day = (datetime.now().date() - timedelta(days=USAGE._LEDGER_SOURCES_RETAIN_DAYS + 6)).isoformat()
+        old = {"in": 150, "out": 15, "cached": 120, "reason": 3, "_ledger_version": 7,
+               "hours": [110, 55] + [0] * 22}
+        live = {"in": 100, "out": 10, "cached": 80, "reason": 2, "_ledger_version": 7,
+                "hours": [0, 110] + [0] * 22}
+        ledger = {"tools": {"codex": {day: old}}}
+        with mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+            result = USAGE.ledger_reconcile("codex", {}, {"a": {day: live}}, normalized_totals=True)
+            self.assertEqual(result[day], old)
+            self.assertEqual(ledger["tools"]["codex"][day], old)
+        self.assertFalse(USAGE._codex_fuller_day(old, dict(live, _ledger_version=8)))
+        self.assertFalse(USAGE._codex_fuller_day(old, dict(live, out=16)))
+        self.assertFalse(USAGE._codex_fuller_day(old, dict(live, reason=4)))
+        self.assertFalse(USAGE._codex_fuller_day(dict(old, hours=[]), live))
+
+    def test_flattened_archive_does_not_overwrite_or_double_a_retained_source(self):
+        day = "2026-08-31"
+        archive = {}
+        USAGE._codex_add_event(archive, event(day + "T10:00:00Z", day, (150, 120, 15, 3),
+                                            (50, 40, 5, 1), 0.0) + ["gpt-5.5"])
+        files = {"q.jsonl.zst": {"session_id": "q", "archive_fork_day": day, "days": archive}}
+        old = USAGE._codex_split_day(archive[day])[0]
+        old["hours"] = [55] + [0] * 23
+        index = USAGE._codex_gap_key("q")
+        for label, previous in (("same", old), ("larger", USAGE._ledger_values(old, old)),
+                                ("anonymous", old), ("recent", {})):
+            with self.subTest(label=label):
+                sources = {"legacy" if label == "anonymous" else index: previous}
+                row = dict(previous, _sources=sources)
+                ledger = {"tools": {"codex": {day: row}}}
+                with mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+                    main, _, _, _ = USAGE._codex_split_sources(files)
+                if label == "anonymous":
+                    self.assertNotIn(day, main.get("q", {}))
+                elif label == "recent":
+                    self.assertEqual(main["q"][day]["in"], 50)
+                else:
+                    self.assertEqual(main["q"][day], previous)
+
+    def test_short_mid_fork_history_keeps_only_real_increments(self):
+        a, b, c = (100, 80, 10, 2), (50, 40, 5, 1), (20, 10, 2, 1)
+        ab = tuple(x + y for x, y in zip(a, b))
+        abc = tuple(x + y for x, y in zip(ab, c))
+        now = datetime.now().astimezone().replace(hour=10, minute=0, second=0, microsecond=0)
+        now -= timedelta(days=1)
+        t0, t1, t2, t3 = ((now + timedelta(seconds=i)).isoformat() for i in range(4))
+        cases = {"replay": 187, "independent": 242, "different": 242, "later": 242,
+                 "own-id": 242, "no-id-response": 242, "page": 242, "no-parent": 77,
+                 "reset-total": 242, "only": 165, "prefix": 187,
+                 "late-id": 165, "next-id": 165}
+        for case, expected in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan.json")), \
+                    mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
+                USAGE._LEDGER_CACHE["data"] = None
+                p = Path(tmp) / "rollout-parent.jsonl"
+                q = Path(tmp) / "rollout-child.jsonl"
+                if case != "no-parent":
+                    p.write_text("\n".join([self.session_meta("parent"), self.token_count(t0, a, a),
+                                            self.token_count(t3 if case == "later" else t1, ab, b)]) + "\n")
+                family = None if case == "independent" else "parent"
+                base = {"ordinal": 12} if case == "page" else None
+                records = [self.session_meta("child", family, base)]
+                if case == "prefix":
+                    records.append(self.token_count(t2, a, a))
+                if case in ("own-id", "no-id-response"):
+                    rid = "real" if case == "own-id" else None
+                    records.append(self.review_record(t2, "child", rid, ab, b))
+                else:
+                    total = (150, 119, 15, 3) if case == "different" else ab
+                    records.append(self.token_count(t2, total, b))
+                if case not in ("only", "late-id", "next-id"):
+                    records.append(self.token_count(t3, c if case == "reset-total" else abc, c))
+                q.write_text("\n".join(records) + "\n")
+                cache = {}
+                def scan():
+                    r = USAGE.scan_codex(USAGE.range_bounds(), cache, local_only=True)["ranges"]["all"]
+                    return r["in"] + r["out"]
+                if case == "only":
+                    p.rename(p.with_suffix(".tmp"))
+                    self.assertEqual(scan(), 55)
+                    USAGE.ledger_flush()
+                    p.with_suffix(".tmp").rename(p)
+                self.assertEqual(scan(), expected)
+                USAGE.ledger_flush()
+                USAGE._LEDGER_CACHE["data"] = None
+                with mock.patch.object(USAGE, "_iter_codex_cached_events", side_effect=AssertionError):
+                    self.assertEqual(scan(), expected)
+                self.assertEqual(sum(r[2] for r in USAGE._quota_codex_events([(0, 2**32)], cache)), expected)
+                if case in ("late-id", "next-id"):
+                    # A late ID can either identify the presumed replay itself
+                    # or belong to the following, independent response.
+                    total, last = (ab, b) if case == "late-id" else (abc, c)
+                    with q.open("a") as f:
+                        f.write(self.review_record(t3, "child", "confirmed", total, last) + "\n")
+                    self.assertEqual(scan(), 220 if case == "late-id" else 187)
+                    cache.clear()
+                    self.assertEqual(scan(), 220 if case == "late-id" else 187)
+                if case == "only":
+                    p.unlink()
+                    with q.open("a") as f:
+                        f.write(self.token_count(t3, abc, c) + "\n")
+                    self.assertEqual(scan(), 187)
+                    USAGE.ledger_flush()
+                    self.assertEqual(scan(), 187)
+                if case == "replay":
+                    p.unlink()
+                    with q.open("a") as f:
+                        f.write(self.token_count(t3, (190, 140, 19, 5), c) + "\n")
+                    self.assertEqual(scan(), expected + 22)
+                    USAGE.ledger_flush()
+                    self.assertEqual(scan(), expected + 22)
+
+    def test_compacted_fork_requires_every_counter_and_preserves_old_remainder(self):
+        a, b, c = (100, 80, 10, 2), (50, 40, 5, 1), (20, 10, 2, 1)
+        ab, abc, abcc = (150, 120, 15, 3), (170, 130, 17, 4), (190, 140, 19, 5)
+        now = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+        now -= timedelta(days=USAGE._LEDGER_SOURCES_RETAIN_DAYS + 7)
+        day = now.date().isoformat()
+        t0, t1, t2, t3, t4 = ((now + timedelta(seconds=i)).isoformat() for i in range(5))
+        for case in ("all-present", "retained-extra", "no-longer-present"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan.json")), \
+                    mock.patch.object(USAGE, "_LEDGER_FILE", str(Path(tmp) / "ledger.json")):
+                USAGE._LEDGER_CACHE["data"] = None
+                p = Path(tmp) / "rollout-a.jsonl"
+                q = Path(tmp) / "rollout-b.jsonl"
+                p.write_text("\n".join([self.session_meta("a"), self.token_count(t0, a, a),
+                                        self.token_count(t1, ab, b), self.token_count(t2, abc, c)]) + "\n")
+                q.write_text("\n".join([self.session_meta("b", "a"), self.token_count(t3, ab, b),
+                                        self.token_count(t3, abc, c), self.token_count(t4, abcc, c)]) + "\n")
+                extra = Path(tmp) / "rollout-extra.jsonl"
+                if case == "retained-extra":
+                    extra.write_text(self.session_meta("elsewhere") + "\n" + self.token_count(t1, c, c) + "\n")
+                cache = {}
+
+                def scan():
+                    r = USAGE.scan_codex(USAGE.range_bounds(), cache, local_only=True)["ranges"]["all"]
+                    return r["in"] + r["out"]
+
+                before = 308 if case == "retained-extra" else 286
+                with mock.patch.object(USAGE, "_codex_fork_replays", return_value=False):
+                    self.assertEqual(scan(), before)
+                USAGE.ledger_flush()
+                USAGE._LEDGER_CACHE["data"] = None
+                if case == "retained-extra":
+                    extra.unlink()
+                if case == "no-longer-present":
+                    p.unlink()
+                expected = 209 if case == "all-present" else before
+                self.assertEqual(scan(), expected)
+                USAGE.ledger_flush()
+                USAGE._LEDGER_CACHE["data"] = None
+                with mock.patch.object(USAGE, "_iter_codex_cached_events", side_effect=AssertionError):
+                    self.assertEqual(scan(), expected)
+                self.assertEqual(sum(USAGE._load_ledger()["tools"]["codex"][day]["hours"]), expected)
+
     def test_review_replay_only_ledger_is_corrected_when_sibling_arrives(self):
         prior, a, b = (300, 170, 28, 3), (100, 80, 10, 2), (50, 40, 5, 1)
         ab = tuple(x + y for x, y in zip(prior, b))

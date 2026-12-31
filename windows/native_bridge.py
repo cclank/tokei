@@ -313,6 +313,8 @@ def matching_grant(active, profile, now=None):
 def grok_status():
     if not WINDOWS:
         return {"status": "unsupported_platform"}
+    if not config_enabled("grok_bot_quota_enabled"):
+        return {"status": "disabled"}
     try:
         _, _, active, profile = grok_metadata()
         matching_grant(active, profile)

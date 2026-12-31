@@ -45,6 +45,7 @@ class ClaudeMagpieTests(unittest.TestCase):
         self.now = self.bounds["today"].replace(hour=12)
         for attribute, value in (
             ("CLAUDE_DIR", str(self.projects)),
+            ("CLAUDE_DESKTOP_DIRS", []),
             ("_SCAN_CACHE_FILE", str(self.root / "scan-cache.json")),
             ("_LEDGER_FILE", str(self.root / "ledger.json")),
             ("_MAGPIE_USAGE_FILE", str(self.gateway)),

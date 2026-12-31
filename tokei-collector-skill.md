@@ -10,18 +10,16 @@
 安装 tokei-collector skill,同步仓库: <your-repo-url>,设备名: <server-name>
 ```
 
-Agent 执行以下命令即可:
+使用 Mac 应用中已校验的「远程 Linux」命令，或从核验过的 Tokei 发布源码根目录安装。请先核对私有仓库、权限和同步范围，详见[配置指南](skills/tokei-setup.md)。
 
 ```bash
-curl -sL https://raw.githubusercontent.com/<user>/tokei-sync/main/install.sh | bash -s -- \
-  --repo git@github.com:<user>/tokei-sync.git \
-  --name <server-name>
+bash install.sh --repo git@github.com:OWNER/PRIVATE-REPO.git --name my-server
 ```
 
 ## 工作原理
 
 1. 克隆同步 Git 仓库到 `~/.tokei/sync/`
-2. 每 30 分钟执行 `usage.30s.py --json` 采集本机所有 AI 工具用量
+2. 每 30 分钟校验采集器摘要和收发地址，按本机缓存生成已脱敏的用量快照
 3. 写入 `~/.tokei/sync/<device-name>.json`
 4. 仅提交本机 JSON，再通过 `git fetch + rebase + push` 重试同步，避免多设备并发分叉
 5. 本地 Tokei 从同一仓库读取,自动聚合所有设备数据
@@ -55,9 +53,6 @@ curl -sL https://raw.githubusercontent.com/<user>/tokei-sync/main/install.sh | b
 - Command Code (`${TOKEI_CMDCODE_DIR:-~/.commandcode}/projects/`)
 - GitHub Copilot (`${TOKEI_COPILOT_DIR:-~/.copilot}/session-state/`)
 
-## 卸载
+## 停用同步
 
-```bash
-crontab -l | grep -v "tokei-sync.sh" | crontab -
-rm -rf ~/.tokei/
-```
+执行 `crontab -e`，只移除 Tokei 对应的同步行。请保留 `~/.tokei/` 下的历史账本和配置。停用同步不会删除私有仓库中已有的历史提交。

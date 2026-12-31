@@ -423,6 +423,26 @@ struct MenuBarQuotaSourceCheck {
         let dark = NSAppearance(named: .vibrantDark)!
         let fresh = MenuBarMetric(kind: .quota(.claude5h), value: "80", remaining: 80)
         let stale = MenuBarMetric(kind: .quota(.codexWeek), value: "65", remaining: 65, stale: true)
+        for source in MenuBarQuotaSource.allCases {
+            try expect(ProductArtwork.image(source.productID)?.isValid == true, "quota mark \(source)")
+        }
+        for source in MenuBarTokenSource.allCases {
+            let token = MenuBarMetric(kind: .tokens(source, .today), value: "2M", remaining: nil)
+            let icon = MenuBarTitleRenderer.render(
+                style: .products, density: .icon, keepAwake: false, metrics: [token]
+            )
+            try expect(icon.image?.isTemplate == true && icon.title.length == 0, "template \(source)")
+        }
+        let products = MenuBarTitleRenderer.render(
+            style: .products, density: .full, keepAwake: false, metrics: [fresh, stale]
+        ).title
+        let readings = products.string.components(separatedBy: "\u{fffc}")
+        try expect(readings == ["", " 80  ", " 65"], "two inline marks and two unchanged readings")
+        let weeks = MenuBarMetric(kind: .quota(.claudeWeek), value: "30", remaining: 30)
+        let same = MenuBarTitleRenderer.render(
+            style: .products, density: .full, keepAwake: false, metrics: [fresh, weeks]
+        ).title.string
+        try expect(same.contains("5h 80") && same.contains("7d 30"), "distinguish the same product's windows")
         let color = MenuBarTitleRenderer.render(
             style: .color, density: .full, keepAwake: false, metrics: [fresh, stale]
         ).title
@@ -441,7 +461,7 @@ struct MenuBarQuotaSourceCheck {
 
         // Keep the exact attributed title across the appearance change, as the
         // system does when the same status item moves onto a lighter material.
-        for (title, index) in [(color, 3), (palm, 0)] {
+        for (title, index) in [(color, 3), (palm, 0), (products, products.length - 1)] {
             let day = resolve(title, at: index, in: light)
             let night = resolve(title, at: index, in: dark)
             try expect((day?.redComponent ?? 1) < 0.25 && (night?.redComponent ?? 0) > 0.75,

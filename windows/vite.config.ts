@@ -10,6 +10,19 @@ import { compactStrings, withEnglishFallback } from "./scripts/compact-strings.m
 const host = process.env.TAURI_DEV_HOST;
 const repoRoot = path.resolve(__dirname, "..");
 
+function previewArgsAllowed(args: string[]): boolean {
+  const [command, flag, period, extra] = args;
+  if (command === "--json" && flag === "--no-sync-snapshot") {
+    return args.length === 2 || (args.length === 3 && period === "--local-only");
+  }
+  if (command === "--dashboard" && flag === "--period") {
+    return (args.length === 3 && /^(1d|7d|30d|365d|all|\d{4})$/.test(period)) ||
+      (args.length === 4 && /^\d{4}$/.test(period) && extra === "--separate-cursor");
+  }
+  if (command === "--projects") return args.length === 1 || (args.length === 2 && flag === "--prefer-cache");
+  return args.length === 1 && ["--quota-detail", "--update-prices", "--update-unknown"].includes(command);
+}
+
 /**
  * 单独用浏览器开 vite 调界面时（不经过 Tauri），让 /__tokei/collect 跑一遍仓库里的
  * usage.30s.py，/__tokei/file 只读地取 `~/.tokei/<name>`（额度曲线的历史等），前端照常拿到真实数据。
@@ -20,15 +33,38 @@ function devCollector(): Plugin {
     name: "tokei-dev-collector",
     apply: "serve",
     configureServer(server) {
+      // The development server may also serve a Tauri device on a LAN.
+      // Only its same-origin local UI may see host data or launch a collector.
+      server.middlewares.use("/__tokei", (req, res, next) => {
+        const { host, origin } = req.headers;
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        if (req.method !== "GET" || req.headers["x-tokei-dev"] !== "1" ||
+            !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") ||
+            !host || !["localhost:1420", "127.0.0.1:1420", "[::1]:1420"].includes(host) ||
+            (origin && origin !== "http://" + host) ||
+            (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")) {
+          res.statusCode = 403;
+          res.end();
+          return;
+        }
+        next();
+      });
       server.middlewares.use("/__tokei/file", (req, res) => {
         const name = new URL(req.url ?? "", "http://localhost").searchParams.get("name") ?? "";
-        // 与 Rust 侧 store::checked_name 同一规则：只认 ~/.tokei 下的单层文件名。
-        if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/.test(name)) {
+        // 浏览器预览只读这三个缓存文件，不读配置、脚本或账本。
+        if (!["quota_history.json", "quota_detail.json", "windows-usage-preview.json"].includes(name)) {
           res.statusCode = 400;
           res.end();
           return;
         }
-        fs.readFile(path.join(os.homedir(), ".tokei", name), (err, data) => {
+        const file = path.join(os.homedir(), ".tokei", name);
+        if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        fs.readFile(file, (err, data) => {
           res.statusCode = err ? 404 : 200;
           res.setHeader("Content-Type", "text/plain; charset=utf-8");
           res.end(err ? "" : data);
@@ -37,18 +73,31 @@ function devCollector(): Plugin {
       server.middlewares.use("/__tokei/collect", (req, res) => {
         const url = new URL(req.url ?? "", "http://localhost");
         const args = url.searchParams.getAll("arg");
+        if (!previewArgsAllowed(args)) {
+          res.statusCode = 400;
+          res.end();
+          return;
+        }
         const python = process.env.TOKEI_PYTHON || (process.platform === "win32" ? "python" : "python3");
-        const child = spawn(python, [path.join(repoRoot, "usage.30s.py"), ...args], {
-          env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-        });
+        if (args[0] === "--json" && !args.includes("--local-only")) args.push("--local-only");
+        const env: NodeJS.ProcessEnv = { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", TOKEI_AUTO_PRICING: "0" };
+        for (const key of ["HOME", "USERPROFILE", "PATH", "SYSTEMROOT", "WINDIR", "LANG", "TEMP", "TMP",
+                           "TMPDIR", "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]) {
+          if (process.env[key]) env[key] = process.env[key];
+        }
+        const child = spawn(python, [path.join(repoRoot, "usage.30s.py"), ...args], { env });
         const out: Buffer[] = [];
-        const err: Buffer[] = [];
         child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
-        child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+        child.stderr.resume();
+        child.on("error", () => {
+          res.statusCode = 500;
+          res.end("Collector unavailable");
+        });
         child.on("close", (code) => {
+          if (res.writableEnded) return;
           res.statusCode = code === 0 ? 200 : 500;
           res.setHeader("Content-Type", "text/plain; charset=utf-8");
-          res.end(Buffer.concat(code === 0 ? out : err));
+          res.end(code === 0 ? Buffer.concat(out) : "Collector failed");
         });
       });
     },
@@ -82,10 +131,12 @@ function compactDictionaries(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
+  publicDir: path.join(repoRoot, "Tokei/Sources/Tokei/Resources/ToolArt"),
   plugins: [react(), compactDictionaries(), devCollector()],
   clearScreen: false,
   build: { manifest: true },
   server: {
+    cors: false,
     port: 1420,
     strictPort: true,
     host: host || false,

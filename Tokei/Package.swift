@@ -31,7 +31,7 @@ let package = Package(
             name: "Tokei",
             dependencies: ["CZstd", "TokeiUpdateSecurity", "GrokBotBridge"],
             path: "Sources/Tokei",
-            resources: [.copy("Resources/AnnualPosters"), .copy("Resources/SantaHat.svg")]
+            resources: [.copy("Resources/AnnualPosters"), .copy("Resources/SantaHat.svg"), .copy("Resources/ToolArt")]
         ),
         .testTarget(
             name: "AnnualReviewTests",

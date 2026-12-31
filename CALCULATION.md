@@ -92,7 +92,26 @@ Windows 使用 Roaming 或 Local 下的 Claude 目录，Linux 使用 XDG 配置�
 
 当日用量变化时，Tokei 通常间隔 10 分钟写一次完整账本。如果 Codex 会话在两次写入之间
 被清理，采集器会用上次已扫描、已去重的会话统计补记遗漏，主额度和 Reserve 分开保留。
-同一会话移到归档后仍以现存记录为准。未扫描过的调用无法从已删除的日志中恢复。
+同一会话的部分分页被清理或截断时，按响应 ID 补回已扫描的缺失用量。旧日志整页消失时，
+只有已观察到分页、能确认同一会话的页位置且累计和增量计数完整，才会按页保留无 ID 记录。
+缺少可靠证据的分叉回放不补记。原页恢复或移入归档后，以现存数据为准。
+若同一响应改归主额度或 Reserve，会核对原来源再消除重复。
+补录明细随来源保留 45 天，过期后保留每日合计。
+会话和响应标识仅存哈希，补录明细不进入跨设备同步快照。未扫描过的调用无法从已删除的日志中恢复。
+
+旧版 Codex 的分叉有时从父会话中途开始，开头只回放一到四条记录。采集器只在父子关系明确、
+父会话里能逐条找到更早且连续的相同累计和增量计数、子会话后续用量能够衔接时去掉这段回放。
+有独立响应 ID 的请求和其他会话中碰巧用量相同的请求照常统计。
+
+部分旧的 `.jsonl.zst` 归档把子会话的所有请求写成同一时间。遇到原本整段被视为回放的记录，
+采集器会核对父会话中唯一的分叉点、父子后续计数的分歧、各次增量是否连续，以及最终累计值。
+仅恢复能核实的子会话新增部分。已有更完整的来源或每日记录时保留原值，不把新旧记录相加。
+如果归档没有保留每次请求的具体时间，则无法据此还原逐小时分布。
+对于已收拢的历史账本，若原有小时合计完整且四项计数都能覆盖现存日志，部分重扫会保留原有的 Token、模型归属、小时分布和速度样本。费用按下文的证据重新核对。
+
+来源明细过期后，自动审查或分叉回放可能留在旧的每日合计中。只有原始请求仍在统计中，
+并且回放恰好解释了输入、缓存、输出、推理、24 小时分布和各模型的全部差额，才会更正该日。
+如还包含已清理的会话，或对账期间有其他进程改写该日，则保留原有记录。刷新不会重复扣减。
 
 #### Codex 账号对账
 
@@ -109,6 +128,7 @@ Windows 使用 Roaming 或 Local 下的 Claude 目录，Linux 使用 XDG 配置�
 python3 scripts/codex_usage_audit.py
 python3 scripts/codex_usage_audit.py --account
 python3 scripts/codex_usage_audit.py --account-json usage.json --json
+python3 scripts/codex_usage_audit.py --previous earlier-report.json
 ```
 
 只有手动指定 `--account` 才会校验并启动 ChatGPT 内置的签名 CLI，通过标准输入输出
@@ -120,6 +140,11 @@ python3 scripts/codex_usage_audit.py --account-json usage.json --json
 采用较新的当日用量。加 `--json` 可查看每日差额（账号减本机），单边缺失为 `null`。
 账号日统计的边界可能与本机时区不同。首个有差异的共同日期仅供查找线索，
 无法据此确定首次漏计时间。缺失的历史不会自动分摊或补写到某一天。
+
+要检查本机读数有没有下降，`--previous` 接受同一设备早先的 `--json` 对账报告、
+本机账本备份或含账本的同步快照。只比较两份记录中都有读数的日期，缺失日期单列。
+输出的是用量所属日期。若要判断何时发生变化，需要比对变化前后的多份快照。
+脚本不主动访问同步仓库。请在本机比较，避免分享含个人数据的快照。
 
 Codex 的子代理和分叉 rollout 可能重放父任务历史。Tokei 使用 `session_meta.id`
 识别当前会话,再从 `forked_from_id` 或
@@ -237,6 +262,7 @@ TTFT 取这些样本中有效的 `llmFirstTokenLatencyMs` 中位数。首字等�
 - 两者按事件的带时区时间归到本地日期。输入拆为未命中、缓存读和缓存写，输出拆为普通输出和推理，每个 Token 只加一次。仅统计有相符计数的记录，不按文本长度估算。未提供耗时的记录不显示速率。
 - Reasonix 依次使用 `REASONIX_STATE_HOME`、`REASONIX_HOME` 或平台默认目录下的 `stats/`。[字段定义](https://github.com/esengine/DeepSeek-Reasonix/blob/cd20bb50be3b1eac5fad0648373a158c35767ae4/internal/state/stats/record.go)中，缓存写入属于未命中输入，计费倍率不会增加 Token。排除回合标记、仅记失败次数的行、标明估算的行和分项无法核对的行。调用次数仅涵盖有用量的行，旧格式每行按一次调用。统计文件没有会话 ID，因此不显示会话数。
 - TRAE Code CLI 2.0 只计 [rollout 示例](https://github.com/Javis603/token-monitor/issues/347) 中的 `last_token_usage`。累计数仅用于识别同一会话的重复更新。缺少单次计数时不把会话累计量算到当天。归档和活动目录的同一会话只保留一份。不读取桌面端数据库或登录凭据。
+- 如果启动 Tokei 的进程设置了 [`TRAECLI_HOME`](https://docs.trae.cn/cli_troubleshooting?lang=zh)，改从该本机目录的 `sessions` 和 `archived_sessions` 读取。拒绝相对路径、UNC 共享及已知的 Codex 会话根目录。
 - 费用按 Tokei 的公开 API 价格估算，无法据此推算订阅账单或 TRAE 点数。仅保留日汇总、小时分布、模型和去重所需的标识，原文件清理后由本地账本保留历史用量。
 
 **Command Code** — 各 token 字段是独立桶:
@@ -344,7 +370,10 @@ Dashboard、Wrapped 或项目 token 总量。
 再按首尾 entry 边界去重。当前快照没有 Token、模型或成本字段，这三项保持未知，文本长度
 不会参与 Token 估算。
 
-**Qoder** — `inputTokens` / `outputTokens` 目前全为 0,仅 `durationMs` 和 `contextUsageRatio` 有值。
+**Qoder Desktop（IDE）** 从本机 `chat_message.token_info` 汇总输入、输出和缓存，缓存计入输入一次。
+单独授权后，成员积分取 Qoder 组织账单中来源为 `IDE` 的折后 `credits`，同一事件只计一次。
+该成员跨设备的实扣积分只在本机卡片显示，和 CLI、QoderWork 及美元估算分开。
+未配置时不查询组织账单。详见[口径和配置](docs/qoder-ide-credits.md)。
 
 **OpenClaw** — 新版从 `state/openclaw.sqlite` 的 `agent_databases` 动态发现每个 agent 的
 `openclaw-agent.sqlite`，只读取 `transcript_events.event_json` 中 role 为 assistant 且带
@@ -455,12 +484,17 @@ Claude Code 的部分辅助调用没有单独的 `type=assistant` 用量行，�
 Tokei 将每行 `cost-state` 换算成一段用量。
 
 ```
-本段增量 = 这一行 − 上一行            （任一数值回落 → 视为重新计数，整行即本段）
-本段已记 = 本段内 assistant 消息用量  （主会话文件按行号；同会话 subagents/*.jsonl 按时间）
+本段增量 = 本次累计值 − 该模型上次报告的累计值
+本段已记 = 该模型两次报告之间的 assistant 消息用量（主会话按行号，子代理按时间）
 侧调用   = max(0, 本段增量 − 本段已记)，逐个模型、逐个字段
 成本     = 按价格表计 Token + 搜索次数 × $0.01（消息和侧调用分别计入）
 ```
 
+- 同一会话的 `subagents/` 目录包含任意深度的子代理日志，包括 `subagents/workflows/<id>/agent-*.jsonl`。子代理消息按请求时间归日，主会话结算时只补差额。
+- 子代理日志晚到时，已核实的子代理用量可以抵扣此前推算的主会话用量。清理子代理日志后，本机账本仍按原请求日期保留用量，同一笔结算不会再次补记。结算核对信息只随本地来源明细保留，不进入同步快照。
+- 同一消息先按请求 ID 合并流式记录，再处理子代理重放和桌面镜像。不同请求 ID 的主会话回复各计一次。同一消息已有多个明确请求时，缺少请求 ID 的桌面镜像不再另计。
+- 某次结算缺少整个模型时，保留它上次的累计值和此后已记的消息用量，等该模型再次出现时一起扣除。已报告的模型计数回落时，仍按新一轮计数处理，清空上一轮的待扣用量。
+- 仅出现在结算记录中的模型也沿用现有名称归并规则，Token 数相同不足以认定是同一模型。
 - 每段按模型生成事件，以本段最后一条带时间戳的记录归日。缓存写先扣除消息已记录的 5 分钟和 1 小时用量，再对剩余部分计价。
 - 长提示费率取决于单次请求。对有长提示费率的模型，侧调用优先用 Claude Code 的有效 `costUSD` 增量扣除消息费用，缺少有效差值时按基础费率估算。
 - 账本沿用主会话文件的来源标识，重复结算行的增量为 0。
@@ -496,8 +530,9 @@ macOS 和 Windows 版展开「按模型」后，单一档位显示速度和请�
 Windows 版在当前窗口内显示价格浮层，左右空间不足时改在上方或下方显示。
 极小窗口中，如果完整价目表会遮挡当前行，浮层只显示当前档位。按 Esc 先关闭浮层，再按一次收起快捷面板。
 采集器 revision 38 会在长上下文档位附上计价阈值，旧快照缺少阈值时不显示该提示。
-Codex parser 10 会重读可用日志。只剩旧账本的用量保留原始费用，
-不补造速度或请求数。
+Codex 重读可用日志时按请求核算速度档和长上下文。历史账本保留了更多 Token 时，复核同一计量版本的每日计数、各模型明细和已知请求覆盖量。能核实的请求只计一次，剩余部分按模型的普通短上下文单价估算，缓存读取单独计价，推理不再重复加入输出。不会用全天输入判断单次请求是否超出长上下文阈值，也不会给缺失明细补造速度或请求数。
+
+少数旧账本把部分已知模型的 Token 记在 `unknown`。仅在该余额足以解释全部差额时，通过这部分估价对齐费用，保留原始归属。日志全部消失、已知请求覆盖量变少、单位或明细无法核对时沿用原账本。重算落盘前会再次核对旧记录，避免覆盖同时写入的新用量。卡片、数据面板和年度回顾共用每日记录，金额是 API 估价。
 
 Codex、Claude Code 和 ZCode 经 Magpie 请求 `group/…` 时，Tokei 只在本机按路由组核对
 `~/.config/magpie/usage.jsonl`。Codex 按会话和响应 ID 摘要匹配；Claude Code 优先采用
@@ -596,6 +631,7 @@ CodeBuddy 的 `Credit` 是产品原生消耗单位，不等同于美元。Tokei 
 - `p5` — 5 小时窗口已用百分比(`window_minutes=300`)
 - `pw` — 周窗口已用百分比(`window_minutes=10080`)
 - `r5` / `rw` — 重置时间
+- 5 小时、周和 Reserve 窗口到期后，保留上次读数和重置时间，标记为已重置，等新读数到达后再显示比例。本机没有新增 Token 也无法证明账号额度已回满。额度字段异常不影响有效 Token 记录。
 - `plan_type` — 套餐类型
 - `monthly_quota` — Codex 工作区月额度。读取[官方客户端使用的成员限额](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs)字段 `spend_control.individual_limit.remaining_percent`，或本地日志中的 `individual_limit.remaining_percent`。该数值直接代表剩余比例。明确标注 28 至 31 整天的窗口按已用比例换算。无限额、未知单位或缺少有效读数时不估算。月额度只在本机显示，不参与周预测和跨设备同步。
 

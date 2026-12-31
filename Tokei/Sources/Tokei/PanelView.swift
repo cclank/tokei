@@ -106,9 +106,24 @@ private struct UpdatePill: View {
                         .font(.system(size: Theme.fontSize(10), weight: .bold))
                         .foregroundStyle(.white)
                 }
+                // A plain button otherwise only hits the thin ring and arrow.
+                // Keep the hit area stationary while the ring rotates.
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text(L("升级 %@", tag)))
             .tip(L("升级 %@", tag))
+        case .checking where updater.lastCheckUserInitiated:
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 26, height: 26)
+                .tip(L("正在检查"))
+        case .downloading(let p) where p <= 0:
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 26, height: 26)
+                .tip(L("下载中 %@%%", 0))
         case .downloading(let p):
             ZStack {
                 Circle()
@@ -142,8 +157,10 @@ private struct UpdatePill: View {
                     .font(.system(size: Theme.fontSize(11), weight: .medium))
                     .foregroundStyle(.red)
                     .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text(L("重试")))
             .tip(L("重试"))
         default:
             EmptyView()
@@ -158,7 +175,6 @@ struct PanelView: View {
     private let measuring: Bool
     private let gridMeasurementCeiling: CGFloat?
     private let cardPrefixProbe: CardGridPrefixProbe?
-    private let measuringSettingsColumn: SettingsColumn?
     @State private var sel: RangeKey
     @State private var customDates = false
     @State private var claudeModelsOpen = false
@@ -202,6 +218,8 @@ struct PanelView: View {
     /// 离屏截图（--expand-models）时把按模型列表全部展开，方便检查明细行。
     static var expandModelsForShot = false
     @State private var mode: PanelMode
+    @State private var settingsCategory: SettingsCategory
+    @State private var cardQuery = ""
     @StateObject private var projectTrail = ProjectTrailStore()
     enum PanelMode: String { case cards, quotaHistory, dashboard, projects, settings }
     private let onOpenReview: ((Int) -> Void)?
@@ -211,7 +229,8 @@ struct PanelView: View {
     init(store: Store, layout: PanelLayoutContext = PanelLayoutContext(), scrollable: Bool = true,
          measuring range: RangeKey? = nil, mode: PanelMode? = nil,
          gridMeasurementCeiling: CGFloat? = nil, cardPrefixProbe: CardGridPrefixProbe? = nil,
-         settingsColumn: SettingsColumn? = nil, initialRange: RangeKey = .today,
+         initialRange: RangeKey = .today,
+         initialSettingsCategory: SettingsCategory = .general,
          onOpenReview: ((Int) -> Void)? = nil) {
         self.onOpenReview = onOpenReview
         self.store = store
@@ -220,9 +239,9 @@ struct PanelView: View {
         measuring = range != nil
         self.cardPrefixProbe = range == nil ? nil : cardPrefixProbe
         self.gridMeasurementCeiling = range == nil ? nil : gridMeasurementCeiling
-        measuringSettingsColumn = range == nil ? nil : settingsColumn
         _sel = State(initialValue: range ?? initialRange)
         _mode = State(initialValue: mode ?? Self.initialMode)
+        _settingsCategory = State(initialValue: initialSettingsCategory)
     }
 
     private enum ToolCardPresentation: Equatable {
@@ -359,7 +378,8 @@ struct PanelView: View {
     private var hasMultipleDevices: Bool { store.syncEnabled && !store.peers.isEmpty }
     private var useWide: Bool { visibleCount > 2 }
     private var panelWidth: CGFloat { useWide ? 640 : Theme.panelWidth }
-    private var settingsPanelWidth: CGFloat { 640 }
+    static let settingsWidth: CGFloat = 640
+    private var settingsPanelWidth: CGFloat { Self.settingsWidth }
     private var settingsColumnWidth: CGFloat {
         (settingsPanelWidth - Theme.outerPad * 2 - 11) / 2
     }
@@ -440,7 +460,12 @@ struct PanelView: View {
     var body: some View {
         let w = pageWidth(for: mode)
         Group {
-            if scrollable {
+            if mode == .settings {
+                settingsContent
+                    .id(appLanguage)
+                    .frame(width: w, height: scrollable ? maxPanelHeight : nil, alignment: .top)
+                    .environment(\.colorScheme, .dark)
+            } else if scrollable {
                 if mode == .projects {
                     projectPanelContent
                         .frame(width: w, height: projectPanelHeight)
@@ -500,6 +525,7 @@ struct PanelView: View {
         // 换到宽度不同的页面时，由 App 按新页面重新摆放弹窗（issue #105）。
         .onChange(of: mode) { next in
             customDates = false
+            if next != .settings { cardQuery = "" }
             layout.pageDidChange(next.rawValue, width: pageWidth(for: next))
         }
     }
@@ -535,8 +561,6 @@ struct PanelView: View {
                 DashboardView(store: store, measuring: measuring, onOpenStory: openWrappedStory)
             } else if mode == .projects {
                 ProjectTrailView(store: projectTrail, measuring: measuring)
-            } else if mode == .settings {
-                settingsContent
             } else {
                 if let year = storyReminder {
                     WrappedStoryBanner(year: year, estimate: reminderEstimate(year), onDismiss: {
@@ -831,17 +855,17 @@ struct PanelView: View {
             ToolCardItem(id: "zed", name: "Zed", visible: showZed, active: showZed,
                          tint: Theme.zed, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
-                            "Zed", quota: u.zed, tint: Theme.zed,
+                            "Zed", quota: u.zed, tint: Theme.zed, toolID: "zed",
                             setupHint: L("请先在 Zed 中登录 GitHub，再到设置的「Provider 额度」中授权读取登录态。")))),
             ToolCardItem(id: "kiro", name: "Kiro", visible: showKiro, active: showKiro,
                          tint: Theme.kiro, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
-                            "Kiro", quota: u.kiro, tint: Theme.kiro,
+                            "Kiro", quota: u.kiro, tint: Theme.kiro, toolID: "kiro",
                             setupHint: kiroQuotaHint(u.kiro.status)))),
             ToolCardItem(id: "sub2api", name: "Sub2API", visible: showSub2API, active: showSub2API,
                          tint: Theme.sub2api, presentation: .compactStatus,
                          content: AnyView(providerQuotaBlock(
-                            "Sub2API", quota: u.sub2api, tint: Theme.sub2api,
+                            "Sub2API", quota: u.sub2api, tint: Theme.sub2api, toolID: "sub2api",
                             setupHint: L("请在设置的「Provider 额度」中保存 Base URL 与 Group API Key。")))),
             ToolCardItem(id: "zai", name: "z.ai / GLM", visible: showZai,
                          active: u.zai.available || zaiUsage.totalTokens > 0,
@@ -877,7 +901,7 @@ struct PanelView: View {
                          active: u.doubaoWork.hasActivity, tint: Theme.doubaoWork,
                          content: AnyView(doubaoWorkBlock(u.doubaoWork.ranges.get(sel)))),
             ToolCardItem(id: "qoder", name: "Qoder Desktop", visible: showQoder,
-                         active: qr.calls > 0 || qr.in + qr.cached + qr.out > 0,
+                         active: qr.calls > 0 || qr.in + qr.cached + qr.out > 0 || u.qoder.billing?.ranges[sel.rawValue] != nil,
                          tint: Theme.qoder, content: AnyView(qoderIdeBlock(u.qoder, qr))),
             ToolCardItem(id: "qoderwork", name: "QoderWork", visible: showQoderWork,
                          active: qwr.calls > 0 || qwr.totalTokens > 0,
@@ -1582,7 +1606,7 @@ struct PanelView: View {
         let hasUsage = rangeData.totalTokens > 0 || rangeData.requests > 0
         let isBuild = toolID == "cursor"
         VStack(alignment: .leading, spacing: 11) {
-            cardHeadPlain(title, tint: tint, toolID: hasUsage ? toolID : nil, range: range)
+            cardHead(title, tint: tint, toolID: toolID, range: range, canCopy: hasUsage)
             if hasUsage {
                 providerTokenUsageContent(rangeData, modelsOpen: modelsOpen, tint: tint,
                     note: isBuild ? L("原 Cursor · 账号用量可能包含 CLI，单列统计") : nil)
@@ -2261,8 +2285,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHead("Grok Bot", tint: Theme.grokBot,
                      sessions: r.sessions > 0 ? r.sessions : usage.sessions,
-                     toolID: (hasActivity || hasSelectedUsage) ? "grok-bot" : nil,
-                     range: displayedRange)
+                     toolID: "grok-bot", range: displayedRange, canCopy: hasActivity || hasSelectedUsage)
             if hasUsage {
                 if displayedRange != sel {
                     Text(L("%@暂无活动，显示%@最近记录", sel.label, displayedRange.label))
@@ -2613,7 +2636,7 @@ struct PanelView: View {
     @ViewBuilder
     func qwenWorkBlock(_ quota: QwenWorkQuota) -> some View {
         VStack(alignment: .leading, spacing: 11) {
-            cardHeadPlain(L("千问办公"), tint: Theme.qwenwork)
+            cardHead(L("千问办公"), tint: Theme.qwenwork, toolID: "qwenwork", canCopy: false)
 
             if quota.available || quota.remaining != nil || !quota.segments.isEmpty || quota.shared != nil {
                 if quota.exceeded {
@@ -2815,15 +2838,25 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 11) {
             cardHeadPlain("Qoder Desktop", tint: Theme.qoder, toolID: "qoder")
             let total = r.in + r.cached + r.out
-            if r.calls > 0 || total > 0 {
+            let bill = q.billing?.ranges[sel.rawValue]
+            if r.calls > 0 || total > 0 || bill != nil {
                 if total > 0 {
                     CostHeadline(value: Fmt.human(total), caption: L("%@ 总量", sel.label), tint: Theme.qoder)
                 }
                 metricGrid({
-                    var items: [Metric] = [
-                        .init("terminal", L("模型调用"), "\(r.calls)"),
-                        .init("person.2", L("会话"), "\(r.sessions)"),
-                    ]
+                    var items: [Metric] = []
+                    if let billing = q.billing {
+                        let title = bill?.partial == true ? L("成员积分 · 部分") : L("成员积分")
+                        let value = bill.map { $0.credits > 0 && $0.credits < 0.01
+                            ? "<0.01" : Fmt.credits($0.credits) } ?? "—"
+                        let updated = billing.as_of.map { L("上次更新 %@", Fmt.reset($0)) } ?? L("更新时间未知")
+                        items.append(.init("circle.hexagongrid.fill", title, value,
+                            help: L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。") + "\n" + updated))
+                    }
+                    if r.calls > 0 || total > 0 {
+                        items.append(.init("terminal", L("模型调用"), "\(r.calls)"))
+                        items.append(.init("person.2", L("会话"), "\(r.sessions)"))
+                    }
                     if r.sub_agents > 0 {
                         items.append(.init("point.3.connected.trianglepath.dotted", L("子agent"), "\(r.sub_agents)"))
                     }
@@ -2847,6 +2880,9 @@ struct PanelView: View {
                     }
                     return items
                 }(), tint: Theme.qoder)
+                if let billing = q.billing, billing.stale, bill != nil {
+                    staleQuotaFootnote(updated: billing.as_of, help: L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。"))
+                }
                 if let model = q.model, !model.isEmpty {
                     modelBadge(model, tint: Theme.qoder)
                 }
@@ -3307,34 +3343,17 @@ struct PanelView: View {
 
     func cardHead(_ title: String, tint: Color, sessions: Int = 0, toolID: String? = nil,
                   range: RangeKey? = nil, canCopy: Bool = true) -> some View {
-        HStack(spacing: 7) {
-            ToolCardMarker(toolID: toolID, tint: tint)
-            Text(title).font(.system(size: Theme.fontSize(14), weight: .bold))
-            if sessions > 0 {
-                Text("\(sessions)")
-                    .font(.system(size: Theme.fontSize(10), weight: .bold, design: .rounded))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 5).padding(.vertical, 1.5)
-                    .background(Capsule().fill(tint.opacity(0.12)))
-            }
-            Spacer()
+        HStack(spacing: 0) {
+            UsageCardHeading(title: title, tint: tint, sessions: sessions, toolID: toolID)
+            Spacer(minLength: 6)
             if canCopy, let toolID {
                 cardCopyButton(toolID: toolID, tint: tint, range: range)
             }
         }
     }
 
-    // 无命中环的卡头(Grok 无缓存命中数据)。
     func cardHeadPlain(_ title: String, tint: Color, toolID: String? = nil, range: RangeKey? = nil) -> some View {
-        HStack(spacing: 7) {
-            Circle().fill(tint.gradient).frame(width: 8, height: 8)
-                .shadow(color: tint.opacity(0.6), radius: 3)
-            Text(title).font(.system(size: Theme.fontSize(14), weight: .bold))
-            Spacer()
-            if let toolID {
-                cardCopyButton(toolID: toolID, tint: tint, range: range)
-            }
-        }
+        cardHead(title, tint: tint, toolID: toolID, range: range)
     }
 
     @ViewBuilder
@@ -3344,13 +3363,16 @@ struct PanelView: View {
             copySingleToolImage(id: toolID, range: range)
         } label: {
             Image(systemName: done ? "checkmark" : "photo.on.rectangle")
-                .font(.system(size: Theme.fontSize(10), weight: .semibold))
-                .foregroundStyle(done ? tint : Theme.tTertiary)
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(Color.primary.opacity(done ? 0.10 : 0.06)))
-                .contentShape(Circle())
+                .font(.system(size: Theme.fontSize(11), weight: .medium))
+                .foregroundStyle(done ? tint : Theme.tSecondary)
+                .frame(width: 24, height: 24)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(done ? tint.opacity(0.14) : Color.primary.opacity(0.055)))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel(Text(done ? L("已复制图片") : L("复制此工具用量图")))
         .tip(done ? L("已复制图片") : L("复制此工具用量图"))
     }
 
@@ -3385,8 +3407,7 @@ struct PanelView: View {
                 .font(.system(size: Theme.fontSize(9))).foregroundStyle(Theme.tTertiary)
             Text(L("本会话 %@", name)).font(.system(size: Theme.fontSize(10))).foregroundStyle(Theme.tTertiary)
             Spacer()
-            Text(Fmt.human(total))
-                .font(.system(size: Theme.fontSize(10), weight: .medium, design: .monospaced))
+            CardNumber.text(Fmt.human(total), size: Theme.fontSize(10), weight: .medium)
                 .foregroundStyle(Theme.tSecondary)
         }
     }
@@ -3457,8 +3478,7 @@ struct PanelView: View {
                                 Spacer(minLength: 6)
                                 HStack(spacing: 6) {
                                     if total > 0 {
-                                        Text(Fmt.human(total))
-                                            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                                        CardNumber.text(Fmt.human(total), size: Theme.fontSize(9.5))
                                             .foregroundStyle(Theme.tSecondary)
                                     }
                                     if hit > 0 {
@@ -3577,8 +3597,7 @@ struct PanelView: View {
                                 }
                                 HStack(spacing: 6) {
                                     if m.total > 0 {
-                                        Text(Fmt.human(m.total))
-                                            .font(.system(size: Theme.fontSize(9.5), design: .monospaced))
+                                        CardNumber.text(Fmt.human(m.total), size: Theme.fontSize(9.5))
                                             .foregroundStyle(Theme.tSecondary)
                                     }
                                     if m.hit > 0 {
@@ -3953,28 +3972,21 @@ struct PanelView: View {
     var settingsContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             settingsHeader
-
-            SettingsColumns(width: settingsColumnWidth, measuring: measuringSettingsColumn) {
-                VStack(alignment: .leading, spacing: 11) {
-                    settingsAgentsSection
-                    settingsProviderQuotaSection
-                    settingsDiagnosticsSection
-                    settingsPricingSection
+            SettingsNavigation(selection: $settingsCategory)
+            if scrollable {
+                ScrollView(.vertical, showsIndicators: false) {
+                    settingsPane
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(.bottom, 2)
                 }
-            } trailing: {
-                VStack(alignment: .leading, spacing: 11) {
-                    settingsAppearanceSection
-                    settingsMenuBarSection
-                    settingsUpdateSection
-                    settingsPrivacySection
-                    settingsSystemSection
-                    settingsAntigravityNotificationSection
-                    settingsReminderSection
-                    settingsSyncSection
-                    if !store.syncEnabled { settingsRemoteHintSection }
-                }
+                .id(settingsCategory)
+            } else {
+                settingsPane
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            footer
         }
+        .padding(Theme.outerPad)
         .onAppear {
             guard !measuring, !Shot.isOffline else { return }
             Task { await loginItem.refreshInBackground() }
@@ -3992,6 +4004,52 @@ struct PanelView: View {
             let url = await Task.detached(priority: .utility) { Self.gitRemoteUrl(dir) }.value
             if !Task.isCancelled, syncDir == dir, store.syncEnabled { cachedRemoteUrl = url }
         }
+    }
+
+    @ViewBuilder private var settingsPane: some View {
+        switch settingsCategory {
+        case .general:
+            VStack(alignment: .leading, spacing: 11) {
+                settingsPair {
+                    settingsAppearanceSection
+                    settingsSystemSection
+                } trailing: {
+                    settingsReminderSection
+                    settingsAntigravityNotificationSection
+                }
+                settingsUpdateSection
+            }
+        case .cards:
+            settingsAgentsSection
+        case .menu:
+            settingsPair {
+                settingsMenuBarSection
+            } trailing: {
+                settingsMenuSourcesSection
+            }
+        case .privacy:
+            settingsPair {
+                settingsPrivacySection
+            } trailing: {
+                settingsProviderQuotaSection
+            }
+        case .data:
+            settingsPair {
+                settingsSyncSection
+                if !store.syncEnabled { settingsRemoteHintSection }
+            } trailing: {
+                settingsPricingSection
+                settingsDiagnosticsSection
+            }
+        }
+    }
+
+    private func settingsPair<A: View, B: View>(
+        @ViewBuilder _ leading: () -> A, @ViewBuilder trailing: () -> B
+    ) -> some View {
+        let left = VStack(alignment: .leading, spacing: 11, content: leading)
+        let right = VStack(alignment: .leading, spacing: 11, content: trailing)
+        return SettingsColumns(width: settingsColumnWidth, measuring: nil) { left } trailing: { right }
     }
 
     @MainActor
@@ -4062,7 +4120,12 @@ struct PanelView: View {
 
     private var menuBarQuotaHint: String {
         let selected = menuBarQuotaSelectedSources
-        if selected.isEmpty { return L("全部关闭，状态栏只留图标。") }
+        if selected.isEmpty {
+            return MenuBarQuotaSource.allCases.contains { menuBarQuotaBinding($0).wrappedValue }
+                ? L("已选择额度来源，暂时没有可显示的读数。")
+                : L("全部关闭，状态栏只留图标。")
+        }
+        guard menuBarDensity == MenuBarDensity.full.rawValue else { return "" }
         let shown = selected.prefix(2).map(\.label).joined(separator: " · ")
         if selected.count > 2 {
             let hidden = selected.dropFirst(2).map(\.label).joined(separator: "、")
@@ -4158,14 +4221,17 @@ struct PanelView: View {
                 }
             }
 
-            if menuBarContent == MenuBarContent.tokens.rawValue {
-                settingsStackedValue(L("用量来源")) {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
-                                        GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                        ForEach(MenuBarTokenSource.allCases) { source in
-                            settingsRow(source.label, tint: source.themeColor,
-                                        isOn: menuBarTokenBinding(source))
-                        }
+        }
+    }
+
+    private var settingsMenuSourcesSection: some View {
+        let tokens = menuBarContent == MenuBarContent.tokens.rawValue
+        return settingsSection("line.3.horizontal.decrease.circle", tokens ? L("用量来源") : L("额度来源")) {
+            if tokens {
+                VStack(spacing: 6) {
+                    ForEach(MenuBarTokenSource.allCases) { source in
+                        settingsRow(source.label, tint: source.themeColor,
+                                    isOn: menuBarTokenBinding(source), toolID: source.rawValue)
                     }
                 }
                 Text(L("双用量按顺序显示前两项，单用量显示用量最大的工具。鼠标悬停可看工具、范围和精确 Token 数；全部关闭时只留图标。"))
@@ -4184,34 +4250,36 @@ struct PanelView: View {
                 }
             } else {
                 let sources = MenuBarQuotaSource.settingsSources(in: store.usage)
-                settingsStackedValue(L("额度来源")) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
-                                            GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                            ForEach(sources.filter { $0.antigravityWindowID == nil }) { source in
-                                settingsRow(source.label, tint: source.themeColor,
-                                            isOn: menuBarQuotaBinding(source))
-                            }
+                VStack(alignment: .leading, spacing: 10) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
+                                        GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                        ForEach(sources.filter { $0.antigravityWindowID == nil }) { source in
+                            settingsRow(source.label, tint: source.themeColor,
+                                        isOn: menuBarQuotaBinding(source), toolID: source.productID)
                         }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Antigravity")
-                                .font(.system(size: Theme.fontSize(10), weight: .semibold))
-                                .foregroundStyle(Theme.tSecondary)
-                                .accessibilityAddTraits(.isHeader)
-                            ForEach(sources.filter { $0.antigravityWindowID != nil }) { source in
-                                settingsRow(source.settingsLabel, tint: source.themeColor,
-                                            isOn: menuBarQuotaBinding(source), accessibilityLabel: source.label)
-                            }
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Antigravity")
+                            .font(.system(size: Theme.fontSize(10), weight: .semibold))
+                            .foregroundStyle(Theme.tSecondary)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(sources.filter { $0.antigravityWindowID != nil }) { source in
+                            settingsRow(source.settingsLabel, tint: source.themeColor,
+                                        isOn: menuBarQuotaBinding(source), toolID: source.productID,
+                                        accessibilityLabel: source.label)
                         }
                     }
                 }
 
-                Text(menuBarQuotaHint)
-                    .font(.system(size: Theme.fontSize(9), weight: .medium))
-                    .foregroundStyle(Theme.tSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                let hint = menuBarQuotaHint
+                if !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: Theme.fontSize(9), weight: .medium))
+                        .foregroundStyle(Theme.tSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                Text(L("只影响状态栏剩余额度，与「显示卡片」无关。每项都是一个具体窗口：5h 是滚动的 5 小时窗口，周是本周配额。双额度按上面的顺序取前两项，单额度只显示剩得最少的那项。「符号」「圆点」两种样式会用沙漏标 5h、横块标周；其余样式只有数字，鼠标放到状态栏上能看到窗口全名。勾了但你的账号没有这个窗口，状态栏会跳过它；读数过期时照常显示上次的数字（变淡），窗口已重置、还没读到新数时显示「—」。"))
+                Text(L("双额度按顺序显示前两项，单额度显示剩余最少的一项。悬停可查看完整名称。过期读数变淡，重置后等待读数时显示「—」。"))
                     .font(.system(size: Theme.fontSize(8.5)))
                     .foregroundStyle(Theme.tTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4333,67 +4401,55 @@ struct PanelView: View {
         }
     }
 
-    var settingsAgentsSection: some View {
-        settingsSection("square.grid.2x2", L("显示卡片")) {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 7),
-                                GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                settingsRow("Claude", tint: Theme.claude, isOn: $showClaude)
-                settingsRow("Codex", tint: Theme.codex, isOn: $showCodex)
-                settingsRow("Skydive", tint: Theme.skydive, isOn: $showSkydive)
-                settingsRow("Gemini / Antigravity", tint: Theme.gemini, isOn: $showGemini)
-                settingsRow(L("Grok Build 账号"), tint: Theme.cursor, isOn: $showCursor, lines: 2)
-                settingsRow("Grok Build CLI", tint: Theme.grok, isOn: $showGrok, lines: 2)
-                settingsRow("Zed", tint: Theme.zed, isOn: $showZed)
-                settingsRow("Kiro", tint: Theme.kiro, isOn: Binding(
-                    get: { showKiro },
-                    set: { enabled in
-                        kiroConfigError = !SyncManager.setProviderQuotaEnabled("kiro", enabled: enabled)
-                        guard !kiroConfigError else { return }
-                        showKiro = enabled
-                        store.refresh()
-                    }
-                ))
-                .help(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
-                settingsRow("Sub2API", tint: Theme.sub2api, isOn: $showSub2API)
-                settingsRow("z.ai / GLM", tint: Theme.zai, isOn: $showZai)
-                settingsRow("Grok Bot", tint: Theme.grokBot, isOn: $showGrokBot)
-                settingsRow("Doubao Work", tint: Theme.doubaoWork, isOn: $showDoubaoWork)
-                settingsRow("Qoder Desktop", tint: Theme.qoder, isOn: $showQoder)
-                settingsRow("QoderWork", tint: Theme.qoderwork, isOn: $showQoderWork)
-                settingsRow("Qoder CLI", tint: Theme.qodercli, isOn: $showQoderCli)
-                settingsRow("Qoder CN", tint: Theme.qodercliCN, isOn: $showQoderCliCN)
-                settingsRow("Hermes", tint: Theme.hermes, isOn: $showHermes)
-                settingsRow("ZCode", tint: Theme.zcode, isOn: $showZcode)
-                settingsRow("MiMoCode", tint: Theme.mimocode, isOn: $showMimoCode)
-                settingsRow("DevEco Code", tint: Theme.deveco, isOn: $showDevEcoCode)
-                settingsRow("OpenClaw", tint: Theme.openclaw, isOn: $showOpenClaw)
-                settingsRow("Pi", tint: Theme.pi, isOn: $showPi)
-                settingsRow("Prime Agent", tint: Theme.primeAgent, isOn: $showPrimeAgent)
-                settingsRow("WorkBuddy", tint: Theme.workbuddy, isOn: $showWorkBuddy)
-                settingsRow("WorkBuddy Intl.", tint: Theme.workbuddyAI, isOn: $showWorkBuddyAI)
-                settingsRow("CodeBuddy", tint: Theme.codebuddy, isOn: $showCodeBuddy)
-                settingsRow("DeepSeek Harness", tint: Theme.deepseekHarness, isOn: $showDeepSeekHarness)
-                settingsRow("OpenCode", tint: Theme.opencode, isOn: $showOpenCode)
-                settingsRow("Qwen Code", tint: Theme.qwencode, isOn: $showQwenCode)
-                settingsRow(L("千问办公"), tint: Theme.qwenwork, isOn: $showQwenWork)
-                settingsRow("Kimi Code", tint: Theme.kimicode, isOn: $showKimiCode)
-                settingsRow("Muse Code", tint: Theme.musecode, isOn: $showMuseCode)
-                settingsRow("Command Code", tint: Theme.cmdcode, isOn: $showCmdCode)
-                settingsRow("Reasonix", tint: Theme.reasonix, isOn: $showReasonix)
-                settingsRow("TRAE Code CLI", tint: Theme.traeCLI, isOn: $showTraeCLI)
-                settingsRow("GitHub Copilot", tint: Theme.copilot, isOn: $showCopilot)
-                settingsRow("Devin", tint: Theme.devin, isOn: $showDevin)
-                settingsRow("MiniMax Code", tint: Theme.minimax, isOn: $showMiniMax)
-            }
-            if kiroConfigError {
-                Text(L("无法保存 Kiro 设置，请检查本机配置文件。")).foregroundStyle(.red)
-            } else if showKiro {
-                Text(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
-                    .font(.system(size: Theme.fontSize(9)))
-                    .foregroundStyle(Theme.tTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            settingsRow("Muse", tint: Theme.muse, isOn: Binding(
+    private var cardPreferences: [CardPreference] {
+        [
+            CardPreference("claude", "Claude", Theme.claude, $showClaude),
+            CardPreference("codex", "Codex", Theme.codex, $showCodex),
+            CardPreference("skydive", "Skydive", Theme.skydive, $showSkydive),
+            CardPreference("gemini", "Gemini / Antigravity", Theme.gemini, $showGemini),
+            CardPreference("cursor", L("Grok Build 账号"), Theme.cursor, $showCursor),
+            CardPreference("grok", "Grok Build CLI", Theme.grok, $showGrok),
+            CardPreference("zed", "Zed", Theme.zed, $showZed),
+            CardPreference("kiro", "Kiro", Theme.kiro, Binding(
+                get: { showKiro },
+                set: { enabled in
+                    kiroConfigError = !SyncManager.setProviderQuotaEnabled("kiro", enabled: enabled)
+                    guard !kiroConfigError else { return }
+                    showKiro = enabled
+                    store.refresh()
+                }
+            )),
+            CardPreference("sub2api", "Sub2API", Theme.sub2api, $showSub2API),
+            CardPreference("zai", "z.ai / GLM", Theme.zai, $showZai),
+            CardPreference("grok-bot", "Grok Bot", Theme.grokBot, $showGrokBot),
+            CardPreference("doubaowork", "Doubao Work", Theme.doubaoWork, $showDoubaoWork),
+            CardPreference("qoder", "Qoder Desktop", Theme.qoder, $showQoder),
+            CardPreference("qoderwork", "QoderWork", Theme.qoderwork, $showQoderWork),
+            CardPreference("qodercli", "Qoder CLI", Theme.qodercli, $showQoderCli),
+            CardPreference("qodercli_cn", "Qoder CN", Theme.qodercliCN, $showQoderCliCN),
+            CardPreference("hermes", "Hermes", Theme.hermes, $showHermes),
+            CardPreference("zcode", "ZCode", Theme.zcode, $showZcode),
+            CardPreference("mimocode", "MiMoCode", Theme.mimocode, $showMimoCode),
+            CardPreference("deveco", "DevEco Code", Theme.deveco, $showDevEcoCode),
+            CardPreference("openclaw", "OpenClaw", Theme.openclaw, $showOpenClaw),
+            CardPreference("pi", "Pi", Theme.pi, $showPi),
+            CardPreference("prime_agent", "Prime Agent", Theme.primeAgent, $showPrimeAgent),
+            CardPreference("workbuddy", "WorkBuddy", Theme.workbuddy, $showWorkBuddy),
+            CardPreference("workbuddy-ai", "WorkBuddy Intl.", Theme.workbuddyAI, $showWorkBuddyAI),
+            CardPreference("codebuddy", "CodeBuddy", Theme.codebuddy, $showCodeBuddy),
+            CardPreference("deepseek_harness", "DeepSeek Harness", Theme.deepseekHarness, $showDeepSeekHarness),
+            CardPreference("opencode", "OpenCode", Theme.opencode, $showOpenCode),
+            CardPreference("qwencode", "Qwen Code", Theme.qwencode, $showQwenCode),
+            CardPreference("qwenwork", L("千问办公"), Theme.qwenwork, $showQwenWork),
+            CardPreference("kimicode", "Kimi Code", Theme.kimicode, $showKimiCode),
+            CardPreference("musecode", "Muse Code", Theme.musecode, $showMuseCode),
+            CardPreference("cmdcode", "Command Code", Theme.cmdcode, $showCmdCode),
+            CardPreference("reasonix", "Reasonix", Theme.reasonix, $showReasonix),
+            CardPreference("trae_cli", "TRAE Code CLI", Theme.traeCLI, $showTraeCLI),
+            CardPreference("copilot", "GitHub Copilot", Theme.copilot, $showCopilot),
+            CardPreference("devin", "Devin", Theme.devin, $showDevin),
+            CardPreference("minimax", "MiniMax Code", Theme.minimax, $showMiniMax),
+            CardPreference("muse", "Muse", Theme.muse, Binding(
                 get: { showMuse },
                 set: { enabled in
                     museConfigError = !SyncManager.setMuseEnabled(enabled)
@@ -4401,14 +4457,44 @@ struct PanelView: View {
                     showMuse = enabled
                     store.refresh()
                 }
-            ))
-            if showMuse {
+            )),
+        ]
+    }
+
+    var settingsAgentsSection: some View {
+        let query = cardQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = cardPreferences.filter { $0.matches(query) }
+        return settingsSection("square.grid.2x2", L("显示卡片")) {
+            CardPreferenceSearch(text: $cardQuery)
+            if matches.isEmpty {
+                Text(L("未找到匹配的工具"))
+                    .font(.system(size: Theme.fontSize(12)))
+                    .foregroundStyle(Theme.tSecondary)
+                    .padding(.vertical, 24)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 3), spacing: 7) {
+                    ForEach(matches) { tool in
+                        settingsRow(tool.name, tint: tool.tint, isOn: tool.isOn, toolID: tool.id)
+                    }
+                }
+            }
+            if kiroConfigError {
+                Text(L("无法保存 Kiro 设置，请检查本机配置文件。")).foregroundStyle(.red)
+            } else if showKiro && matches.contains(where: { $0.id == "kiro" }) {
+                Text(L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。"))
+                    .font(.system(size: Theme.fontSize(9)))
+                    .foregroundStyle(Theme.tTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if showMuse && matches.contains(where: { $0.id == "muse" }) {
                 MuseUsageHint(enabled: store.localUsage?.muse.usage_off == false)
             }
             if museConfigError {
                 Text(L("无法保存 Muse 设置，请检查本机配置文件。")).foregroundStyle(.red)
             }
-            SessionDirectorySettings { store.refresh() }
+            if query.isEmpty {
+                SessionDirectorySettings { store.refresh() }
+            }
         }
         .onChange(of: showQoder) { enabled in
             Self.setQoderIdeEnabled(enabled)
@@ -5332,21 +5418,15 @@ struct PanelView: View {
                     .foregroundStyle(Theme.claude)
             }
             .frame(width: 30, height: 30)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(L("设置"))
-                        .font(.system(size: Theme.fontSize(15), weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.tPrimary)
-                    Text("\(Updater.releaseTag) · \(Self.buildVersion)")
-                        .font(.system(size: Theme.fontSize(9), design: .monospaced))
-                        .foregroundStyle(Theme.tTertiary)
-                    headerUpdateControl
-                }
-                Text(L("显示、同步和诊断"))
-                    .font(.system(size: Theme.fontSize(9.5)))
-                    .foregroundStyle(Theme.tTertiary)
-            }
-            Spacer()
+            Text(L("设置"))
+                .font(.system(size: Theme.fontSize(16), weight: .bold, design: .rounded))
+                .foregroundStyle(Theme.tPrimary)
+            Text(Updater.releaseTag)
+                .font(.system(size: Theme.fontSize(10), weight: .medium, design: .monospaced))
+                .foregroundStyle(Theme.tSecondary)
+                .help(Self.buildVersion)
+            Spacer(minLength: 0)
+            if settingsCategory != .general { headerUpdateControl }
             Button {
                 NSWorkspace.shared.open(URL(string: "https://github.com/cclank/tokei")!)
             } label: {
@@ -5439,27 +5519,27 @@ struct PanelView: View {
     }
 
     func settingsSection<C: View>(_ icon: String, _ title: String, @ViewBuilder content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: Theme.fontSize(10), weight: .bold))
                     .foregroundStyle(Theme.claude.opacity(0.95))
                     .frame(width: 20, height: 20)
-                    .background(Circle().fill(Theme.claude.opacity(0.10)))
+                    .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: Theme.fontSize(12), weight: .semibold))
-                    .foregroundStyle(Theme.tSecondary)
+                    .font(.system(size: Theme.fontSize(12.5), weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.tPrimary)
             }
-            VStack(spacing: 6) { content() }
+            VStack(spacing: 8) { content() }
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
+        .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.black.opacity(0.16))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.black.opacity(0.12))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.7)
                 )
         )
@@ -5540,11 +5620,11 @@ struct PanelView: View {
             .padding(5)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
+                    .fill(selected ? Theme.claude.opacity(0.12) : Color.primary.opacity(0.04))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.2)
+                    .strokeBorder(selected ? Theme.claude.opacity(0.72) : Color.clear, lineWidth: 1)
             )
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
@@ -5707,7 +5787,7 @@ struct PanelView: View {
         debugOutput = "running..."
         debugExpanded = false
         DispatchQueue.global(qos: .utility).async {
-            let result = DataLoader.runScriptRaw(args: ["--json"], timeout: 8)
+            let result = DataLoader.runScriptRaw(args: ["--json", "--no-sync-snapshot", "--local-only"], timeout: 8)
             let report = Self.formatDiagnostics(result)
             DispatchQueue.main.async {
                 debugRunning = false
@@ -5722,7 +5802,7 @@ struct PanelView: View {
         let exists = fm.fileExists(atPath: script)
         let size = ((try? fm.attributesOfItem(atPath: script)[.size] as? NSNumber)?.intValue) ?? 0
         var lines = [
-            "script: \(script)",
+            "script: usage.30s.py",
             "exists: \(exists) size: \(size)B",
             String(format: "exit: %d timeout: %@ elapsed: %.2fs",
                    result.exitCode, result.timedOut ? "yes" : "no", result.elapsed),
@@ -5730,7 +5810,7 @@ struct PanelView: View {
         ]
 
         if let json = try? JSONSerialization.jsonObject(with: result.stdoutData) as? [String: Any] {
-            let tools = ["claude", "codex", "gemini", "antigravity", "cursor", "zed", "kiro",
+            let known = ["claude", "codex", "gemini", "antigravity", "cursor", "zed", "kiro",
                          "sub2api", "zai", "grok", "grok_bot", "doubaowork", "qoder", "qoderwork", "qodercli",
                          "qodercli_cn", "hermes",
                          "zcode", "mimocode", "deveco", "openclaw", "pi", "workbuddy", "workbuddy_ai",
@@ -5738,29 +5818,19 @@ struct PanelView: View {
                          "deepseek_harness",
                          "opencode", "qwencode", "qwenwork", "kimicode", "muse", "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "prime_agent",
                          "devin", "minimax"]
-                .filter { json[$0] != nil }
-                .joined(separator: ",")
+            let tools = known.filter { json[$0] != nil }.joined(separator: ",")
             lines.append("json: ok tools: \(tools)")
-            if let pricing = json["_pricing"] as? [String: Any] {
-                lines.append("pricing: \(pricing["count"] ?? "?") \(pricing["updated_at"] ?? "")")
+            if let pricing = json["_pricing"] as? [String: Any], let count = pricing["count"] as? Int {
+                lines.append("pricing: \(count)")
             }
             if let errors = json["_errors"] as? [String: Any], !errors.isEmpty {
-                lines.append("errors:")
-                for key in errors.keys.sorted() {
-                    lines.append("- \(key): \(errors[key] ?? "")")
-                }
+                let affected = known.filter { errors[$0] != nil || errors[$0 + "_quota"] != nil }
+                lines.append("errors: \(errors.count) \(affected.joined(separator: ","))")
             } else {
                 lines.append("errors: none")
             }
-        } else if let output = String(data: result.stdoutData, encoding: .utf8),
-                  !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        } else if !result.stdoutData.isEmpty {
             lines.append("json: invalid")
-            lines.append(String(output.prefix(600)))
-        }
-
-        if !result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append("stderr:")
-            lines.append(result.stderr.prefix(600).description)
         }
         return lines.joined(separator: "\n")
     }
@@ -5775,540 +5845,15 @@ struct PanelView: View {
 
     nonisolated static func gitRemoteUrl(_ dir: String) -> String {
         let expanded = (dir as NSString).expandingTildeInPath
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = ["-C", expanded, "remote", "get-url", "origin"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do { try proc.run() } catch { return L("<未配置 git remote>") }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        let url = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return url.isEmpty ? L("<未配置 git remote>") : url
+        guard let url = SyncManager.configuredRemote(in: expanded),
+              LinuxSyncSetup.shareableRemote(url) else { return L("<未配置 git remote>") }
+        return url
     }
 
+    private static let linuxInstaller = LinuxSyncSetup(resources: Bundle.main.resourceURL)
+
     func linuxSetupCommand(remote: String) -> String {
-        let quotedRemote = ShellEscaping.singleQuoted(remote)
-        return """
-        unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
-          GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE \
-          GIT_PREFIX GIT_EXEC_PATH GIT_SHALLOW_FILE GIT_GRAFT_FILE \
-          GIT_QUARANTINE_PATH GIT_CEILING_DIRECTORIES \
-          GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_COUNT \
-          GIT_CONFIG_PARAMETERS GIT_CONFIG_SYSTEM GIT_CONFIG_GLOBAL \
-          GIT_CONFIG_NOSYSTEM GIT_ASKPASS SSH_ASKPASS
-        export GIT_NO_REPLACE_OBJECTS=1
-        mkdir -p ~/.tokei
-        if [ ! -d ~/.tokei/sync/.git ]; then
-          /usr/bin/git -c core.hooksPath=/dev/null -c commit.gpgSign=false \
-            -c core.fsmonitor=false \
-            clone \(quotedRemote) ~/.tokei/sync
-        fi
-        curl -fsSL https://dl.lanshuagent.com/tokei/usage.30s.py -o ~/.tokei/usage.30s.py
-        cat > ~/.tokei/config.json <<JSON
-        {"sync_dir":"~/.tokei/sync","device_id":"$(hostname -s)","auto_sync":true,"sync_interval":30}
-        JSON
-        cat > ~/.tokei/tokei-sync.sh <<'SH'
-        #!/bin/sh
-        set -u
-
-        unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
-          GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE \
-          GIT_PREFIX GIT_EXEC_PATH GIT_SHALLOW_FILE GIT_GRAFT_FILE \
-          GIT_QUARANTINE_PATH GIT_CEILING_DIRECTORIES \
-          GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_COUNT \
-          GIT_CONFIG_PARAMETERS GIT_CONFIG_SYSTEM GIT_CONFIG_GLOBAL \
-          GIT_CONFIG_NOSYSTEM GIT_ASKPASS SSH_ASKPASS
-        export GIT_NO_REPLACE_OBJECTS=1
-
-        fail() {
-          code="$1"
-          shift
-          printf 'Tokei sync error: %s\n' "$*" >&2
-          exit "$code"
-        }
-
-        sync_git() {
-          /usr/bin/git -c core.hooksPath=/dev/null -c commit.gpgSign=false \
-            -c core.fsmonitor=false -c rebase.updateRefs=false \
-            -c rebase.autoStash=false -c push.gpgSign=false \
-            -c push.followTags=false -c remote.origin.mirror=false "$@"
-        }
-
-        # fcntl 锁由父 Python 进程持有，覆盖预检、快照、提交、rebase 和 push。
-        if [ "${1:-}" != "__tokei_locked__" ]; then
-          exec python3 - "$0" <<'PY'
-        import errno
-        import fcntl
-        import json
-        import os
-        import signal
-        import subprocess
-        import sys
-        import time
-
-        script = os.path.realpath(sys.argv[1])
-        config_path = os.path.expanduser("~/.tokei/config.json")
-        try:
-            blocked_environment = {
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "GIT_COMMON_DIR",
-                "GIT_INDEX_FILE",
-                "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                "GIT_NAMESPACE",
-                "GIT_PREFIX",
-                "GIT_EXEC_PATH",
-                "GIT_SHALLOW_FILE",
-                "GIT_GRAFT_FILE",
-                "GIT_QUARANTINE_PATH",
-                "GIT_CEILING_DIRECTORIES",
-                "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-                "GIT_ASKPASS",
-                "SSH_ASKPASS",
-                "ENV",
-                "BASH_ENV",
-            }
-            child_env = {
-                key: value
-                for key, value in os.environ.items()
-                if key not in blocked_environment and not key.startswith("GIT_CONFIG")
-            }
-            child_env["GIT_NO_REPLACE_OBJECTS"] = "1"
-            child_env["GIT_SSH_VARIANT"] = "ssh"
-            child_env["GIT_ASKPASS"] = "/usr/bin/false"
-            child_env["SSH_ASKPASS"] = "/usr/bin/false"
-            child_env["GCM_INTERACTIVE"] = "Never"
-            child_env["GIT_TERMINAL_PROMPT"] = "0"
-            child_env["SSH_ASKPASS_REQUIRE"] = "never"
-            with open(config_path, encoding="utf-8") as handle:
-                config = json.load(handle)
-            device_id = config.get("device_id", "")
-            if not isinstance(device_id, str):
-                raise ValueError("device_id must be a string")
-            device_id = device_id.strip()
-            if (not device_id or device_id in (".", "..") or len(device_id) > 128
-                    or any(ord(ch) < 32 or ord(ch) in (47, 92) for ch in device_id)):
-                raise ValueError("invalid device_id")
-            sync_dir = config.get("sync_dir", "") or "~/.tokei/sync"
-            if not isinstance(sync_dir, str):
-                raise ValueError("sync_dir must be a string")
-            repo = os.path.realpath(os.path.expanduser(sync_dir))
-            git_dir = subprocess.check_output(
-                ["/usr/bin/git", "-c", "core.hooksPath=/dev/null",
-                 "-c", "commit.gpgSign=false", "-c", "core.fsmonitor=false",
-                 "-C", repo, "rev-parse", "--absolute-git-dir"],
-                universal_newlines=True,
-                stderr=subprocess.DEVNULL,
-                env=child_env,
-            ).strip()
-            lock_path = os.path.join(git_dir, "tokei-sync.lock")
-            lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            lock_fd = os.open(lock_path, lock_flags, 0o600)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as error:
-                if error.errno in (errno.EACCES, errno.EAGAIN):
-                    print("Tokei sync error: 另一同步任务正在运行", file=sys.stderr)
-                    sys.exit(75)
-                raise
-            os.set_inheritable(lock_fd, True)
-            process = None
-
-            def process_group_exists():
-                if process is None:
-                    return False
-                try:
-                    os.killpg(process.pid, 0)
-                except ProcessLookupError:
-                    return False
-                except PermissionError:
-                    return True
-                return True
-
-            def stop_process_group():
-                if process is None:
-                    return
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    process.poll()
-                    if not process_group_exists():
-                        break
-                    time.sleep(0.05)
-                if process_group_exists():
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    process.poll()
-                    if not process_group_exists():
-                        break
-                    time.sleep(0.05)
-                if process.poll() is None:
-                    try:
-                        process.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        pass
-
-            def handle_signal(signum, _frame):
-                print("Tokei sync error: supervisor received signal {}".format(signum),
-                      file=sys.stderr)
-                stop_process_group()
-                sys.exit(124)
-
-            signal.signal(signal.SIGTERM, handle_signal)
-            signal.signal(signal.SIGINT, handle_signal)
-            process = subprocess.Popen(
-                ["/bin/sh", script, "__tokei_locked__", str(lock_fd),
-                 repo, lock_path, device_id],
-                pass_fds=(lock_fd,),
-                start_new_session=True,
-                env=child_env,
-            )
-            try:
-                return_code = process.wait(timeout=240)
-            except subprocess.TimeoutExpired:
-                print("Tokei sync error: 同步事务超过 240 秒，已终止进程组",
-                      file=sys.stderr)
-                stop_process_group()
-                sys.exit(124)
-            sys.exit(return_code)
-        except (OSError, ValueError, json.JSONDecodeError,
-                subprocess.CalledProcessError) as error:
-            print("Tokei sync error: 同步配置或仓库不可用: {}".format(error),
-                  file=sys.stderr)
-            sys.exit(20)
-        PY
-        fi
-
-        [ "$#" -eq 5 ] || fail 75 "同步锁参数不完整"
-        lock_fd="$2"
-        repo="$3"
-        lock_path="$4"
-        device_id="$5"
-
-        # 拒绝绕过锁直接进入事务，并确认继承的描述符指向当前仓库锁文件。
-        python3 - "$lock_fd" "$lock_path" <<'PY' \
-          || fail 75 "无法确认同步锁"
-        import fcntl
-        import os
-        import sys
-
-        try:
-            descriptor = int(sys.argv[1])
-            expected = os.stat(sys.argv[2])
-            actual = os.fstat(descriptor)
-            if (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino):
-                raise OSError("lock descriptor mismatch")
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (OSError, ValueError):
-            sys.exit(1)
-        PY
-
-        export GIT_TERMINAL_PROMPT=0
-        export GIT_EDITOR=true
-        export GIT_SEQUENCE_EDITOR=true
-        export GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=2 -o ServerAliveInterval=15 -o ServerAliveCountMax=2'
-        export GIT_SSH_VARIANT=ssh
-        export GIT_ASKPASS=/usr/bin/false
-        export SSH_ASKPASS=/usr/bin/false
-        export GCM_INTERACTIVE=Never
-        export SSH_ASKPASS_REQUIRE=never
-        cd "$repo" || fail 20 "无法进入同步目录"
-
-        git_dir=$(sync_git rev-parse --absolute-git-dir 2>/dev/null) \
-          || fail 20 "同步目录不是有效的 Git 仓库"
-        declared_root=$(sync_git rev-parse --show-toplevel 2>/dev/null) \
-          || fail 20 "无法读取同步仓库工作树"
-        declared_root=$(cd -- "$declared_root" 2>/dev/null && /bin/pwd -P) \
-          || fail 20 "无法解析同步仓库工作树"
-        current_root=$(/bin/pwd -P)
-        [ "$declared_root" = "$current_root" ] \
-          || fail 20 "同步仓库 core.worktree 指向其他目录，已停止"
-        [ "$git_dir/tokei-sync.lock" = "$lock_path" ] \
-          || fail 75 "同步仓库与锁文件不匹配"
-        marker="$git_dir/tokei-sync-rebase"
-        rebase_merge="$git_dir/rebase-merge"
-        rebase_apply="$git_dir/rebase-apply"
-        device_pathspec=":(icase,literal)$device_id.json"
-        exclude_pathspec=":(exclude,icase,literal)$device_id.json"
-        peer_json_pathspec=":(top,glob)*.json"
-
-        validate_marker() {
-          [ -f "$marker" ] || return 1
-          [ "$(sed -n '1p' "$marker" 2>/dev/null)" = "tokei-sync-rebase-v2" ] \
-            || return 1
-          [ "$(sed -n '2p' "$marker" 2>/dev/null)" = "refs/heads/main" ] \
-            || return 1
-          [ "$(sed -n '4p' "$marker" 2>/dev/null)" = "origin/main" ] \
-            || return 1
-          marker_onto=$(sed -n '5p' "$marker" 2>/dev/null)
-          [ -n "$marker_onto" ] || return 1
-          resolved_onto=$(sync_git rev-parse --verify "$marker_onto^{commit}" 2>/dev/null) \
-            || return 1
-          [ "$resolved_onto" = "$marker_onto" ] || return 1
-        }
-
-        if [ -d "$rebase_merge" ] || [ -d "$rebase_apply" ]; then
-          if [ -d "$rebase_merge" ] && [ ! -d "$rebase_apply" ] \
-            && validate_marker; then
-            expected_head=$(sed -n '3p' "$marker")
-            expected_onto=$(sed -n '5p' "$marker")
-            actual_head=$(cat "$rebase_merge/orig-head" 2>/dev/null || true)
-            actual_branch=$(cat "$rebase_merge/head-name" 2>/dev/null || true)
-            actual_onto=$(cat "$rebase_merge/onto" 2>/dev/null || true)
-            if [ "$actual_head" = "$expected_head" ] \
-              && [ "$actual_branch" = "refs/heads/main" ] \
-              && [ "$actual_onto" = "$expected_onto" ]; then
-              fail 21 "检测到 Tokei 上次遗留的 rebase，现场已保留，请人工确认"
-            fi
-          fi
-          fail 21 "检测到未完成或无法确认归属的 rebase，现场已保留"
-        elif [ -f "$marker" ]; then
-          validate_marker || fail 21 "发现格式异常的 Tokei rebase 标记，现场已保留"
-          fail 21 "发现 Tokei 遗留的 rebase 标记，现场已保留，请人工确认"
-        fi
-
-        for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_START; do
-          operation_path=$(sync_git rev-parse --git-path "$operation")
-          [ ! -e "$operation_path" ] \
-            || fail 21 "检测到未完成的 $operation，已停止且未改动仓库"
-        done
-        sequencer_path=$(sync_git rev-parse --git-path sequencer)
-        [ ! -d "$sequencer_path" ] \
-          || fail 21 "检测到未完成的 Git sequencer 操作，已停止且未改动仓库"
-        unmerged_state=$(sync_git ls-files -u) || fail 21 "无法检查索引冲突状态"
-        [ -z "$unmerged_state" ] \
-          || fail 21 "索引包含未解决冲突，已停止且未改动仓库"
-
-        branch=$(sync_git symbolic-ref --quiet --short HEAD 2>/dev/null) \
-          || fail 22 "同步仓库处于 detached HEAD，已停止"
-        [ "$branch" = "main" ] \
-          || fail 22 "同步仓库必须位于 main 分支，当前为 $branch"
-
-        sync_git remote get-url origin >/dev/null 2>&1 \
-          || fail 20 "同步仓库缺少 origin 远端"
-        sync_git fetch origin main || fail 25 "拉取 origin/main 失败"
-        sync_git show-ref --verify --quiet refs/remotes/origin/main \
-          || fail 25 "origin/main 不存在"
-        tracked_peer_files=$(sync_git ls-files --cached -- \
-          "$peer_json_pathspec" "$exclude_pathspec") \
-          || fail 23 "无法枚举其他设备快照"
-        if [ -n "$tracked_peer_files" ]; then
-          sync_git restore --source=HEAD --staged --worktree -- \
-            "$peer_json_pathspec" "$exclude_pathspec" \
-            || fail 23 "无法恢复其他设备快照"
-        fi
-        other_changes=$(sync_git status --porcelain=v1 --untracked-files=all \
-          -- . "$exclude_pathspec") \
-          || fail 23 "无法检查同步仓库工作区状态"
-        [ -z "$other_changes" ] \
-          || fail 23 "同步仓库包含本机快照以外的未提交改动"
-
-        ensure_local_commits_only_device() {
-          audit_base=$(sync_git rev-parse --verify "$1^{commit}") \
-            || fail 23 "无法固定待审计基线"
-          audit_target=$(sync_git rev-parse --verify "$2^{commit}") \
-            || fail 23 "无法固定待审计提交"
-          audit_commits=$(sync_git rev-list --reverse "$audit_base..$audit_target") \
-            || fail 23 "无法列出本地待推送提交"
-          for audit_commit in $audit_commits; do
-            audit_parent_line=$(sync_git rev-list --parents -n 1 "$audit_commit") \
-              || fail 23 "无法读取待推送提交的父提交"
-            set -- $audit_parent_line
-            [ "$#" -eq 2 ] \
-              || fail 23 "本地待推送历史包含 merge 或 root 提交"
-            audit_parent="$2"
-
-            if sync_git diff-tree --quiet --no-renames "$audit_parent" "$audit_commit" --; then
-              fail 23 "本地待推送历史包含空提交"
-            else
-              audit_status="$?"
-              [ "$audit_status" -eq 1 ] \
-                || fail 23 "无法审计待推送提交内容"
-            fi
-
-            if sync_git diff-tree --quiet --no-renames "$audit_parent" "$audit_commit" \
-              -- "$device_pathspec"; then
-              fail 23 "待推送提交没有修改本机设备快照"
-            else
-              audit_status="$?"
-              [ "$audit_status" -eq 1 ] \
-                || fail 23 "无法审计本机设备快照提交"
-            fi
-
-            if sync_git diff-tree --quiet --no-renames "$audit_parent" "$audit_commit" \
-              -- . "$exclude_pathspec"; then
-              :
-            else
-              audit_status="$?"
-              [ "$audit_status" -ne 1 ] \
-                || fail 23 "待推送提交触碰了其他设备或非快照文件"
-              fail 23 "无法审计待推送提交的其他路径"
-            fi
-          done
-        }
-
-        pre_snapshot_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-          || fail 23 "无法固定快照前本地提交"
-        pre_snapshot_base=$(sync_git rev-parse --verify "origin/main^{commit}") \
-          || fail 23 "无法固定快照前远端提交"
-        ensure_local_commits_only_device "$pre_snapshot_base" "$pre_snapshot_head"
-        verified_pre_snapshot_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-          || fail 23 "无法复核快照前本地提交"
-        [ "$verified_pre_snapshot_head" = "$pre_snapshot_head" ] \
-          || fail 23 "快照前历史审计期间 HEAD 已被其他进程修改"
-        python3 - "$HOME/.tokei/usage.30s.py" "$repo" "$device_id" <<'PY' \
-          || fail 24 "生成本机数据快照失败"
-        import importlib.util
-        import sys
-
-        script_path, sync_dir, device_id = sys.argv[1:]
-        spec = importlib.util.spec_from_file_location("tokei_usage_sync", script_path)
-        if spec is None or spec.loader is None:
-            raise RuntimeError("无法加载 usage 脚本")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        module._load_tokei_config = lambda: {
-            "sync_dir": sync_dir,
-            "device_id": device_id,
-        }
-        writer = getattr(module, "write_sync_snapshot", None)
-        if not callable(writer):
-            raise RuntimeError("usage 脚本缺少 write_sync_snapshot")
-        raise SystemExit(writer())
-        PY
-
-        matches=$(sync_git ls-files --cached --others --exclude-standard \
-          -- "$device_pathspec") \
-          || fail 24 "无法检查本机设备快照"
-        match_count=$(printf '%s\n' "$matches" \
-          | awk 'NF { count++ } END { print count + 0 }')
-        [ "$match_count" -eq 1 ] \
-          || fail 24 "本机设备快照缺失或存在大小写重名文件"
-
-        other_changes=$(sync_git status --porcelain=v1 --untracked-files=all \
-          -- . "$exclude_pathspec") \
-          || fail 23 "无法检查生成快照后的工作区状态"
-        [ -z "$other_changes" ] \
-          || fail 23 "生成快照时检测到其他文件被修改"
-
-        sync_git add -- "$device_pathspec" || fail 26 "暂存本机快照失败"
-        if ! sync_git diff --cached --quiet -- "$device_pathspec"; then
-          sync_git commit --only -m "tokei sync $device_id" -- "$device_pathspec" \
-            || fail 26 "提交本机快照失败"
-        fi
-        post_commit_changes=$(sync_git status --porcelain=v1 --untracked-files=all) \
-          || fail 26 "无法检查提交后的工作区状态"
-        [ -z "$post_commit_changes" ] \
-          || fail 26 "提交后同步仓库仍有未提交改动"
-        post_commit_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-          || fail 23 "无法固定提交后的本地提交"
-        post_commit_base=$(sync_git rev-parse --verify "origin/main^{commit}") \
-          || fail 23 "无法固定提交后的审计基线"
-        ensure_local_commits_only_device "$post_commit_base" "$post_commit_head"
-        verified_post_commit_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-          || fail 23 "无法复核提交后的本地提交"
-        [ "$verified_post_commit_head" = "$post_commit_head" ] \
-          || fail 23 "提交后历史审计期间 HEAD 已被其他进程修改"
-
-        write_marker() {
-          marker_head="$1"
-          marker_onto="$2"
-          marker_tmp="$marker.tmp.$$"
-          umask 077
-          {
-            printf 'tokei-sync-rebase-v2\n'
-            printf 'refs/heads/main\n'
-            printf '%s\n' "$marker_head"
-            printf 'origin/main\n'
-            printf '%s\n' "$marker_onto"
-            printf 'pid=%s\n' "$$"
-            date -u '+started_at=%Y-%m-%dT%H:%M:%SZ'
-          } > "$marker_tmp" || fail 28 "无法写入 rebase 恢复标记"
-          mv -f "$marker_tmp" "$marker" || fail 28 "无法保存 rebase 恢复标记"
-        }
-
-        rebase_onto_origin() {
-          pre_rebase_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-            || fail 27 "无法读取 rebase 前提交"
-          pre_rebase_onto=$(sync_git rev-parse --verify "origin/main^{commit}") \
-            || fail 27 "无法读取 rebase 上游提交"
-          ensure_local_commits_only_device "$pre_rebase_onto" "$pre_rebase_head"
-          checked_rebase_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-            || fail 27 "无法复核 rebase 前提交"
-          [ "$checked_rebase_head" = "$pre_rebase_head" ] \
-            || fail 23 "rebase 前 HEAD 已被其他进程修改"
-          if sync_git merge-base --is-ancestor "$pre_rebase_onto" "$pre_rebase_head"; then
-            return 0
-          fi
-          write_marker "$pre_rebase_head" "$pre_rebase_onto"
-          if sync_git rebase --merge "$pre_rebase_onto"; then
-            rm -f "$marker"
-            return 0
-          fi
-          if [ -d "$rebase_merge" ] || [ -d "$rebase_apply" ]; then
-            fail 27 "rebase 未完成，现场与恢复标记已保留，请人工检查同步仓库"
-          fi
-          rm -f "$marker"
-          fail 27 "本机快照无法安全 rebase 到 origin/main"
-        }
-
-        attempt=1
-        while [ "$attempt" -le 3 ]; do
-          rebase_onto_origin
-          candidate_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-            || fail 23 "无法固定 push 候选提交"
-          audit_base=$(sync_git rev-parse --verify "origin/main^{commit}") \
-            || fail 23 "无法固定 push 审计基线"
-          ensure_local_commits_only_device "$audit_base" "$candidate_head"
-          push_changes=$(sync_git status --porcelain=v1 --untracked-files=all) \
-            || fail 23 "无法检查 push 前的工作区状态"
-          [ -z "$push_changes" ] \
-            || fail 23 "push 前同步仓库出现未提交改动"
-          push_head=$(sync_git rev-parse --verify "HEAD^{commit}") \
-            || fail 23 "无法复核 push 前 HEAD"
-          [ "$push_head" = "$candidate_head" ] \
-            || fail 23 "审计后 HEAD 已被其他进程修改"
-          if sync_git push origin "$candidate_head:refs/heads/main"; then
-            pushed_head=$(sync_git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)
-            [ "$pushed_head" = "$candidate_head" ] \
-              || fail 23 "push 期间 HEAD 已被其他进程修改"
-            printf '多设备同步完成\n'
-            exit 0
-          fi
-
-          sync_git fetch origin main || fail 25 "push 失败后重新拉取 origin/main 失败"
-          retry_head=$(sync_git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)
-          [ "$retry_head" = "$candidate_head" ] \
-            || fail 23 "push 重试前 HEAD 已被其他进程修改"
-          if sync_git merge-base --is-ancestor "$candidate_head" origin/main; then
-            printf '远端已包含本机同步提交\n'
-            exit 0
-          fi
-          if sync_git merge-base --is-ancestor origin/main "$candidate_head"; then
-            fail 29 "远端没有竞争更新，push 仍失败，请检查认证或分支权限"
-          fi
-          [ "$attempt" -lt 3 ] || fail 29 "远端持续更新，三次同步重试均失败"
-          /bin/sleep "$attempt"
-          attempt=$((attempt + 1))
-          printf '检测到其他设备同时更新，正在重试 %s/3\n' "$attempt"
-        done
-
-        fail 29 "push 失败"
-        SH
-        chmod +x ~/.tokei/tokei-sync.sh
-        (crontab -l 2>/dev/null | grep -v 'tokei-sync.sh'; echo '*/30 * * * * ~/.tokei/tokei-sync.sh') | crontab -
-        """
+        Self.linuxInstaller?.command(remote: remote) ?? L("<未配置 git remote>")
     }
 
     func copyBlock(_ text: String) -> some View {
@@ -6345,20 +5890,19 @@ struct PanelView: View {
         }
     }
 
-    func settingsRow(_ name: String, tint: Color, isOn: Binding<Bool>,
-                     accessibilityLabel: String? = nil, lines: Int = 1) -> some View {
+    func settingsRow(_ name: String, tint: Color, isOn: Binding<Bool>, toolID: String,
+                     accessibilityLabel: String? = nil) -> some View {
         HStack(spacing: 6) {
-            Circle().fill(tint.gradient).frame(width: 6, height: 6)
-                .shadow(color: tint.opacity(0.4), radius: 2)
+            ToolCardMarker(toolID: toolID, tint: tint, size: 14)
             Text(name)
                 .font(.system(size: Theme.fontSize(11), weight: .medium))
                 .foregroundStyle(Theme.tPrimary)
-                .lineLimit(lines)
-                .minimumScaleFactor(0.72)
+                .lineLimit(2)
+                .minimumScaleFactor(0.88)
                 .allowsTightening(true)
-                .layoutPriority(1)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityHidden(true)
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
             Toggle(accessibilityLabel ?? name, isOn: isOn)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
@@ -6366,10 +5910,10 @@ struct PanelView: View {
                 .fixedSize()
         }
         .padding(.horizontal, 8)
-        .frame(height: 34)
+        .frame(minHeight: 38)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
         )
     }
 }

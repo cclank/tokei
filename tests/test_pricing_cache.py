@@ -60,7 +60,7 @@ class PricingCacheTests(unittest.TestCase):
                 "sentinel": True,
             }), encoding="utf-8")
 
-            with mock.patch("urllib.request.urlopen", return_value=self.response()), \
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=self.response()), \
                  mock.patch.object(USAGE, "PRICING_FILE", str(pricing)), \
                  mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(scan_cache)), \
                  contextlib.redirect_stdout(io.StringIO()):
@@ -82,7 +82,7 @@ class PricingCacheTests(unittest.TestCase):
             }}), encoding="utf-8")
             scan_cache.write_text(json.dumps({"v": USAGE._SCAN_CACHE_VERSION}), encoding="utf-8")
 
-            with mock.patch("urllib.request.urlopen", return_value=self.response("0.000003")), \
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=self.response("0.000003")), \
                  mock.patch.object(USAGE, "PRICING_FILE", str(pricing)), \
                  mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(scan_cache)), \
                  contextlib.redirect_stdout(io.StringIO()):
@@ -111,7 +111,7 @@ class PricingCacheTests(unittest.TestCase):
                 "v": USAGE._SCAN_CACHE_VERSION,
             }), encoding="utf-8")
 
-            with mock.patch("urllib.request.urlopen", return_value=self.response()), \
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=self.response()), \
                  mock.patch.object(USAGE, "PRICING_FILE", str(pricing)), \
                  mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(scan_cache)), \
                  contextlib.redirect_stdout(io.StringIO()):

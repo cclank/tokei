@@ -140,10 +140,16 @@ def _card_total(row):
     return _count(row["in"]) + _count(row["cached"]) + _count(row["out"])
 
 
-def local_counts(folder):
-    ledger = _load(folder / "ledger.json", 64 * 1024 * 1024)
+def _ledger_counts(ledger, tool):
     if ledger.get("v") != 1 or not isinstance(ledger.get("tools"), dict):
         raise ValueError("unsupported ledger")
+    # Ledger input includes cache reads and output includes reasoning.
+    return {_day(d): _count(row["in"]) + _count(row["out"])
+            for d, row in ledger["tools"].get(tool, {}).items()}
+
+
+def local_counts(folder):
+    ledger = _load(folder / "ledger.json", 64 * 1024 * 1024)
     snap = folder / "last_usage.json"
     today = dt.date.today().isoformat()
     try:
@@ -156,9 +162,7 @@ def local_counts(folder):
         card, fresh = {}, False
     pools = {}
     for tool, key in (("codex", "ranges"), ("codex_reserve", "reserve_ranges")):
-        # Input includes cache reads. Output includes reasoning.
-        days = {_day(d): _count(row["in"]) + _count(row["out"])
-                for d, row in ledger["tools"].get(tool, {}).items()}
+        days = _ledger_counts(ledger, tool)
         state = "ledger"
         ranges = card.get(key) if fresh else None
         if fresh and ranges and "all" in ranges and "today" in ranges:
@@ -216,17 +220,57 @@ def compare(pools, account=(None, None)):
     }
 
 
+def previous_counts(raw):
+    """Extract only date and device counters from a prior report, ledger or sync backup."""
+    if "daily" in raw and "local_total" in raw:
+        days = {}
+        seen = set()
+        for row in raw["daily"]:
+            day = _day(row["date"])
+            if day in seen:
+                raise ValueError("duplicate date")
+            seen.add(day)
+            if row["local"] is not None:
+                days[day] = _count(row["local"])
+        if sum(days.values()) != _count(raw["local_total"]):
+            raise ValueError("incomplete previous report")
+    else:
+        ledger = raw.get("_ledger", raw)
+        main, reserve = (_ledger_counts(ledger, tool) for tool in ("codex", "codex_reserve"))
+        days = {d: main.get(d, 0) + reserve.get(d, 0) for d in main.keys() | reserve.keys()}
+    if not days:
+        raise ValueError("no previous device totals")
+    return days
+
+
+def local_history(result, previous):
+    """An observed decrease between snapshots is distinct from an account/device gap."""
+    current = {r["date"]: r["local"] for r in result["daily"] if r["local"] is not None}
+    shared = previous.keys() & current.keys()
+    decreases = [{"date": d, "previous": previous[d], "current": current[d],
+                  "decrease": previous[d] - current[d]}
+                 for d in sorted(shared) if current[d] < previous[d]]
+    return {"compared_days": len(shared), "decreases": decreases,
+            "decrease_tokens": sum(r["decrease"] for r in decreases),
+            "missing_dates": sorted(previous.keys() - current.keys())}
+
+
 def main():
     parser = argparse.ArgumentParser(description="对照本机 Codex 账本和可选的账号统计，不修改历史。")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--account-json", type=lambda s: "-" if s == "-" else Path(s),
                         help="account/usage/read JSON 文件或 -（标准输入）")
     source.add_argument("--account", action="store_true", help="通过已登录的 Mac 版 ChatGPT 内置 Codex 联网查询一次")
+    parser.add_argument("--previous", type=Path, help="对比同一台设备先前的 --json 报告、账本或含账本的同步快照")
     parser.add_argument("--json", action="store_true", help="输出逐日数字，缺失数据为 null")
     options = parser.parse_args()
     stage = "本机账本不可用，请先在 Tokei 刷新 Codex 用量。"
     try:
         pools = local_counts(Path.home() / ".tokei")
+        previous = None
+        if options.previous:
+            stage = "旧记录不可用，请指定同一设备的历史对账报告或包含本机逐日用量的账本。"
+            previous = previous_counts(_load(options.previous, 64 * 1024 * 1024))
         account = (None, None)
         if options.account:
             stage = "未取得账号数据。请检查 Mac 版 ChatGPT、Codex 登录状态及 Python 3.11+，或使用 --account-json。"
@@ -235,6 +279,8 @@ def main():
             stage = "账号数据格式无效，需要 account/usage/read 的完整响应或 result。"
             account = account_counts(_load(options.account_json))
         result = compare(pools, account)
+        if previous:
+            result["history"] = local_history(result, previous)
     except (OSError, KeyError, TypeError, AttributeError, ValueError, subprocess.SubprocessError,
             OverflowError, RecursionError):
         parser.exit(1, stage + "\n")
@@ -245,6 +291,14 @@ def main():
     print("本机账本", result["local_first"], "—", result["local_last"])
     if "snapshot_mismatch" in (result["main_source"], result["reserve_source"]):
         print("本机卡片与按日账本尚未对齐，以上采用账本。请刷新后复核。")
+    if "history" in result:
+        history = result["history"]
+        print(f"新旧本机记录共有 {history['compared_days']} 天，{len(history['decreases'])} 天读数下降，"
+              f"下降合计 {history['decrease_tokens']:,}，另有 {len(history['missing_dates'])} 天缺少当前读数。")
+        if history["decreases"]:
+            biggest = max(history["decreases"], key=lambda row: row["decrease"])
+            print(f"降幅最大的用量日期 {biggest['date']}  ·  {biggest['previous']:,} → {biggest['current']:,}")
+            print("这是用量所属日期，不能据此推断发生变化的时间。去重修正也可能使读数下降。")
     if options.account or options.account_json:
         if result["account_lifetime"] is None:
             print("账号累计未提供")

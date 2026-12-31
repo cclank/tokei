@@ -89,7 +89,7 @@
 "Grok 网页聊天" = "Grok web chat";
 "Kimi Code 本地登录态" = "Kimi Code local login session";
 "Tokei 只读查询额度。登录过期时，请在 Kimi Code CLI 中恢复登录。" = "Tokei only reads quota. If your login has expired, sign in again in Kimi Code CLI.";
-"Kimi 订阅" = "Kimi subscription";
+"Kimi 订阅" = "Kimi plan";
 "Loop滴神" = "Loop Legend";
 "Provider 额度" = "Provider Quota";
 "Reserve 剩余" = "Reserve remaining";
@@ -204,7 +204,6 @@
 "取订阅期最长的一个" = "Using the longest subscription";
 "另一台 Mac" = "Another Mac";
 "另一同步任务正在运行" = "Another sync task is running";
-"只影响状态栏剩余额度，与「显示卡片」无关。每项都是一个具体窗口：5h 是滚动的 5 小时窗口，周是本周配额。双额度按上面的顺序取前两项，单额度只显示剩得最少的那项。「符号」「圆点」两种样式会用沙漏标 5h、横块标周；其余样式只有数字，鼠标放到状态栏上能看到窗口全名。勾了但你的账号没有这个窗口，状态栏会跳过它；读数过期时照常显示上次的数字（变淡），窗口已重置、还没读到新数时显示「—」。" = "Only affects the remaining-quota readout in the menu bar, not “Show cards”. Each item is a specific window: 5h is a rolling 5-hour window, weekly is this week's quota. Dual quota takes the first two in the order above; single quota shows only the lowest remaining. “Symbol” and “Dot” styles mark 5h with an hourglass and weekly with a bar; other styles show numbers only—hover the menu bar for full window names. Checked items with no such window on your account are skipped; expired readings still show the last number (dimmed), and a window that has reset without a new reading shows “—”.";
 "合成 (%@)" = "Synthetic (%@)";
 "合成" = "Synthetic";
 "合计  %@" = "Total  %@";
@@ -367,7 +366,6 @@
 "星轨" = "Star trails";
 "昨天" = "Yesterday";
 "昨日" = "Yesterday";
-"显示、同步和诊断" = "Display, sync & diagnostics";
 "显示卡片" = "Show cards";
 "暂无数据" = "No data yet";
 "暂时无法读取" = "Temporarily unavailable";
@@ -717,7 +715,9 @@
 "同步仓库含有未解决冲突，已停止且未改动仓库" = "The sync repository has unresolved conflicts; stopped without changing the repository";
 "同步仓库处于 detached HEAD，已停止" = "The sync repository is in detached HEAD state; stopped";
 "同步仓库必须位于 main 分支，当前为 %@" = "The sync repository must be on the main branch; currently on %@";
-"同步仓库缺少 origin 远端" = "The sync repository has no origin remote";
+"无法核对同步地址" = "Unable to verify the sync URL";
+"无法核对推送地址" = "Unable to verify the push URL";
+"远端地址与本地配置不一致，已停止同步" = "Sync stopped because the remote URL differs from the local configuration";
 "拉取 origin/main 失败" = "Failed to fetch origin/main";
 "origin/main 不存在" = "origin/main does not exist";
 "无法枚举其他设备快照" = "Cannot list other devices’ snapshots";
@@ -1164,3 +1164,21 @@
 "暂时无法获取 Kiro 额度，稍后会自动重试。" = "Kiro credits are unavailable. Tokei will retry shortly.";
 "无法保存 Kiro 设置，请检查本机配置文件。" = "Couldn’t save Kiro settings. Check the local configuration file.";
 "通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。" = "Uses /usage in your signed-in Kiro CLI every 10 minutes. Credits stay on this device.";
+"成员积分" = "Member credits";
+"成员积分 · 部分" = "Credits · Partial";
+"该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。" = "Credits billed for IDE use across the member’s devices. Excludes CLI. A dash means billing is pending or unavailable.";
+
+// Settings
+"通用" = "General";
+"卡片" = "Cards";
+"数据与同步" = "Data & Sync";
+"产品图标" = "Product icons";
+"搜索工具" = "Search tools";
+"清除搜索" = "Clear search";
+"未找到匹配的工具" = "No matching tools";
+"双额度按顺序显示前两项，单额度显示剩余最少的一项。悬停可查看完整名称。过期读数变淡，重置后等待读数时显示「—」。" = "Dual quota shows the first two readings. Single quota shows the lowest remaining. Hover for full names. Older readings dim. A dash appears after reset until a fresh reading arrives.";
+"诊断与价格" = "Diagnostics & pricing";
+"托盘" = "Tray";
+"隐私" = "Privacy";
+"维护" = "Tools";
+"已选择额度来源，暂时没有可显示的读数。" = "Sources selected. No quota readings are available yet.";

@@ -1,0 +1,5 @@
+# CPython 3.12, Windows x64. Only reviewed wheel files may enter the installer.
+zstandard==0.26.0 --hash=sha256:9e8bab3f46895deceff6f1476d06023c691ba4915d3b40f593a93af30621212a
+cryptography==50.0.1 --hash=sha256:aed8db4f6d71c51efb89530e12d9464e7bf2923d46c3205dc794a2a93f8c0648
+cffi==2.1.1 --hash=sha256:f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a
+pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e

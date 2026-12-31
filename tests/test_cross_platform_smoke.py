@@ -121,16 +121,17 @@ class CrossPlatformSmokeTests(unittest.TestCase):
             "auto_pricing_enabled": False,
         }, ensure_ascii=False), encoding="utf-8")
 
-        env = {key: value for key, value in os.environ.items()
-               if key != "T3CODE_HOME" and not key.startswith(("TOKEI_", "CODEX_", "CLAUDE_", "GROK_"))}
+        env = {key: os.environ[key] for key in
+               ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "TZ", "LANG", "LC_ALL")
+               if key in os.environ}
         env.update({
             "HOME": str(home), "USERPROFILE": str(home),
+            "TOKEI_AUTO_PRICING": "0", "TOKEI_CODEX_LIVE_QUOTA": "0",
+            "TOKEI_KIMI_LIVE_QUOTA": "0", "TOKEI_ANTIGRAVITY_QUOTA": "0", "TOKEI_DEVIN_QUOTA": "0",
             "APPDATA": str(home / "AppData" / "Roaming"),
             "LOCALAPPDATA": str(home / "AppData" / "Local"),
         })
         # 故意不设 PYTHONIOENCODING / PYTHONUTF8：Windows 上要靠脚本自己把 stdout 切到 UTF-8。
-        env.pop("PYTHONIOENCODING", None)
-        env.pop("PYTHONUTF8", None)
         cls.env = env
 
     @classmethod

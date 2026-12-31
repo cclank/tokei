@@ -25,7 +25,7 @@ class LocalUsageLogTests(unittest.TestCase):
             mock.patch.object(U, "HOME", str(self.home)),
             mock.patch.object(U, "_LEDGER_FILE", str(self.home / "ledger.json")),
             mock.patch.object(U, "_LEDGER_CACHE", {"data": None, "dirty": False, "urgent": False}),
-            mock.patch.dict(os.environ, {"REASONIX_STATE_HOME": str(self.stats.parents[1]),
+            mock.patch.dict(os.environ, {"TRAECLI_HOME": "", "REASONIX_STATE_HOME": str(self.stats.parents[1]),
                                          "REASONIX_HOME": str(self.home / "other")}),
         ):
             patch.start()
@@ -114,6 +114,38 @@ class LocalUsageLogTests(unittest.TestCase):
         self.assertEqual(U.token_total(merged["today"]), 60450)
         self.assertEqual(U.token_total(merged["all"]), 120900)
         self.assertEqual(len(merged["all"]["sessions"]), 1)
+
+    def test_trae_private_runtime_override_is_exclusive_and_keeps_archives(self):
+        root = self.home / "custom CLI"
+        self.write(self.session, self.rollout(90000))
+        self.write(root / "sessions" / "rollout-other.jsonl", self.rollout())
+        self.write(root / "archived_sessions" / "rollout-old.jsonl", self.rollout())
+        self.write(root / "logs" / "rollout-not-a-session.jsonl", self.rollout())
+        with mock.patch.dict(os.environ, {"TRAECLI_HOME": str(root), "TRAECLI_PERSONAL_ACCESS_TOKEN": "private"}):
+            self.assertEqual(U.token_total(self.scan("trae_cli")["today"]), 120900)
+            self.assertNotIn("private", json.dumps(self.cache))
+            self.assertNotIn("custom CLI", json.dumps(self.cache))
+        with mock.patch.dict(os.environ, {"TRAECLI_HOME": "~/custom CLI"}):
+            self.assertEqual(U.token_total(self.scan("trae_cli")["today"]), 120900)
+
+    def test_trae_rejects_remote_relative_and_codex_roots(self):
+        root = self.home / "custom-codex"
+        for invalid in ("../repo", "//server/share", r"\\server\share", "~//remote", "~/C:/other",
+                        str(self.home / ".codex"),
+                        str(root), str(self.home / "other" / ".." / "data"), os.path.abspath(os.sep)):
+            with self.subTest(path=invalid), mock.patch.dict(os.environ, {
+                    "TRAECLI_HOME": invalid, "TOKEI_CODEX_DIR": str(root / "sessions")}), \
+                    mock.patch.object(os, "scandir", side_effect=AssertionError):
+                self.assertEqual(U._usage_log_files("trae_cli"), {})
+
+    @unittest.skipIf(os.name == "nt", "symlink fixture")
+    def test_custom_cli_does_not_follow_indirect_links_to_another_collector(self):
+        target = self.home / "real"
+        self.write(target / "nested" / "cli" / "sessions" / "rollout-cross.jsonl", self.rollout())
+        (self.home / "alias").symlink_to(target, target_is_directory=True)
+        with mock.patch.dict(os.environ, {"TRAECLI_HOME": "~/alias/nested/cli"}), \
+                mock.patch.object(os, "scandir", side_effect=AssertionError):
+            self.assertFalse(U._usage_log_files("trae_cli"))
 
     def test_warm_refresh_skips_unchanged_files_and_updates_dashboard_and_review(self):
         self.write(self.session, self.rollout())

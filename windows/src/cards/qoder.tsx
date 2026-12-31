@@ -11,6 +11,7 @@ import {
   metric,
   MetricGrid,
   perfMetrics,
+  StaleQuotaFootnote,
   VStack,
   type Metric,
 } from "../ui/kit";
@@ -65,6 +66,11 @@ interface QoderIdeRange {
 interface QoderIdeStat {
   ranges?: Ranges<QoderIdeRange>;
   model?: string | null;
+  billing?: {
+    ranges: Partial<Record<RangeKey, { credits: number; partial: boolean }>>;
+    as_of?: number;
+    stale: boolean;
+  };
 }
 
 const EMPTY_QODER_RANGE: QoderRange = {};
@@ -125,7 +131,18 @@ function QoderIdeCard({ ctx }: { ctx: CardContext }) {
   const r = qoderIdeRange(q, ctx.range);
   const tint = Theme.qoder;
   const total = r.in + r.cached + r.out;
-  const items: Metric[] = [metric("terminal", L("模型调用"), String(r.calls)), metric("person.2", L("会话"), String(r.sessions))];
+  const bill = q.billing?.ranges?.[ctx.range];
+  const help = L("该成员所有设备的 IDE 实扣 Credits，不含 CLI。未结算或缺少账单时显示 —。");
+  const items: Metric[] = [];
+  if (q.billing) {
+    const title = bill?.partial ? L("成员积分 · 部分") : L("成员积分");
+    const value = bill ? (bill.credits > 0 && bill.credits < 0.01 ? "<0.01" : Fmt.credits(bill.credits)) : "—";
+    const updated = q.billing.as_of ? L("上次更新 %@", Fmt.reset(q.billing.as_of)) : L("更新时间未知");
+    items.push(metric("circle.hexagongrid.fill", title, value, help + "\n" + updated));
+  }
+  if (r.calls > 0 || total > 0) {
+    items.push(metric("terminal", L("模型调用"), String(r.calls)), metric("person.2", L("会话"), String(r.sessions)));
+  }
   if (r.sub_agents > 0) items.push(metric("point.3.connected.trianglepath.dotted", L("子agent"), String(r.sub_agents)));
   if (r.messages > 0) items.push(metric("bubble.left.and.bubble.right", L("消息数"), Fmt.human(r.messages)));
   if (r.ctx > 0) items.push(metric("chart.bar.fill", L("缓存命中"), `${r.ctx.toFixed(0)}%`));
@@ -136,10 +153,11 @@ function QoderIdeCard({ ctx }: { ctx: CardContext }) {
   return (
     <VStack>
       <CardHead title="Qoder Desktop" tint={tint} />
-      {r.calls > 0 || total > 0 ? (
+      {r.calls > 0 || total > 0 || bill ? (
         <>
           {total > 0 && <CostHeadline value={Fmt.human(total)} caption={L("%@ 总量", ctx.rangeLabel)} />}
           <MetricGrid top={items} tint={tint} />
+          {bill && q.billing?.stale && <StaleQuotaFootnote updated={q.billing.as_of} help={help} />}
           <ModelBadge model={q.model} tint={tint} />
         </>
       ) : (
@@ -260,7 +278,7 @@ export const qoderIdeCard: CardSpec = {
   tint: Theme.qoder,
   active: ({ usage, range }) => {
     const r = qoderIdeRange(qoderIdeStat(usage), range);
-    return r.calls > 0 || r.in + r.cached + r.out > 0;
+    return r.calls > 0 || r.in + r.cached + r.out > 0 || qoderIdeStat(usage).billing?.ranges?.[range] != null;
   },
   render: (ctx) => <QoderIdeCard ctx={ctx} />,
 };

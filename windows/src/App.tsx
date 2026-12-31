@@ -143,19 +143,20 @@ function CardCopyButton({ spec, range, copy }: { spec: CardSpec; range: RangeKey
     <button
       className="plain"
       title={done ? L("已复制图片") : L("复制此工具用量图")}
+      aria-label={done ? L("已复制图片") : L("复制此工具用量图")}
       onClick={onClick}
       style={{
-        width: 22,
-        height: 22,
-        borderRadius: 11,
+        width: 24,
+        height: 24,
+        borderRadius: 7,
         flex: "none",
         display: "grid",
         placeItems: "center",
-        background: fill(done ? 0.1 : 0.06),
-        color: done ? rgba(spec.tint) : T.tertiary,
+        background: done ? rgba(spec.tint, 0.14) : fill(0.055),
+        color: done ? rgba(spec.tint) : T.secondary,
       }}
     >
-      <Icon name={done ? "checkmark" : "photo.on.rectangle"} size={fs(10)} strokeWidth={2.6} />
+      <Icon name={done ? "checkmark" : "photo.on.rectangle"} size={fs(13)} strokeWidth={2.1} />
     </button>
   );
 }
@@ -195,7 +196,7 @@ function CardsPage({ range, setRange, copy }: { range: RangeKey; setRange: (k: R
   const ordered = sortedUsageCards(shown, usage, range);
   const inactive = visible.filter((spec) => !shown.includes(spec)).map(cardName);
   const render = (spec: CardSpec) => (
-    <Card key={spec.id} tint={spec.tint}>
+    <Card key={spec.id} tint={spec.tint} toolID={spec.id}>
       <CardHeadTrailing.Provider
         value={safe(() => spec.copyable?.(ctx) ?? true, false) ? <CardCopyButton spec={spec} range={range} copy={copy} /> : null}
       >
@@ -345,7 +346,7 @@ function Panel({ ready }: { ready: boolean }) {
   }, [mode, ready, closeSettings, openYear, receipt]);
   return (
     <div className={`panel${isQuickSurface ? " quick-window" : mode === "year" ? " year-window" : ""}`}>
-      {isQuickSurface ? <QuickHeader range={range} /> : mode !== "year" && <Header mode={mode} setMode={setMode} />}
+      {isQuickSurface ? <QuickHeader range={range} /> : mode !== "year" && mode !== "settings" && <Header mode={mode} setMode={setMode} />}
       <main className="panel-scroll" ref={scroll}>
         <div className="panel-content">
           {!isQuickSurface && mode === "cards" && <YearEntry home open={openYear} />}

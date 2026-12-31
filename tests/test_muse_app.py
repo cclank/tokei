@@ -201,7 +201,7 @@ class MuseTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / "Tokei" / "Sources" / "Tokei"
         panel = (root / "PanelView.swift").read_text()
         card = panel.split("private func museBlock(", 1)[1].split("private func museMetrics(", 1)[0]
-        settings = panel.split('settingsRow("Muse",', 1)[1].split("if museConfigError", 1)[0]
+        settings = panel.split('CardPreference("muse", "Muse",', 1)[1].split("if museConfigError", 1)[0]
         source = card + settings + "".join(p.read_text() for p in root.glob("Muse*.swift"))
         for banned in ("WKWebView", "URLSession", "SecItemCopyMatching", "NSPasteboard",
                        "AXIsProcessTrusted", "AXUIElement", "CGEvent", "NSWorkspace",

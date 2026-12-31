@@ -6,7 +6,8 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 
 export async function runCollector(args: string[]): Promise<string> {
   if (inTauri) return invoke<string>("run_collector", { args });
-  const response = await fetch(`/__tokei/collect?${new URLSearchParams(args.map((a) => ["arg", a]))}`);
+  const response = await fetch(`/__tokei/collect?${new URLSearchParams(args.map((a) => ["arg", a]))}`,
+    { headers: { "X-Tokei-Dev": "1" } });
   if (!response.ok) throw new Error(await response.text());
   return response.text();
 }

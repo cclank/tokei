@@ -1,3 +1,4 @@
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ class MenuBarQuotaSourceTests(unittest.TestCase):
     def test_codex_5h_source_is_opt_in_and_does_not_disturb_weekly(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "menu-bar-quota-check"
+            shutil.copytree(TOKEI_SRC / "Resources/ToolArt", Path(tmp) / "ToolArt")
             subprocess.run(
                 [
                     "swiftc",

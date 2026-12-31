@@ -84,12 +84,15 @@ chmod 755 "$APP/Contents/MacOS/Tokei" "$APP/Contents/Helpers/TokeiGrokBotHelper"
 
 # 打包 Python 脚本和配置到 Resources
 cp "$PROJ_DIR/usage.30s.py" "$APP/Contents/Resources/"
+cp "$PROJ_DIR/install.sh" "$APP/Contents/Resources/linux-install.sh"
+cp "$PROJ_DIR/scripts/tokei-sync.sh" "$APP/Contents/Resources/tokei-sync.sh"
 cp "$PROJ_DIR/doubaowork-quota.js" "$APP/Contents/Resources/"
 [ -f "$PROJ_DIR/pricing.json" ] && cp "$PROJ_DIR/pricing.json" "$APP/Contents/Resources/"
 [ -f "$PROJ_DIR/pricing_overrides.json" ] && cp "$PROJ_DIR/pricing_overrides.json" "$APP/Contents/Resources/"
 [ -f "AppIcon.icns" ] && cp "AppIcon.icns" "$APP/Contents/Resources/"
 [ -d "Sources/Tokei/Resources/sit" ] && cp -R "Sources/Tokei/Resources/sit" "$APP/Contents/Resources/"
 cp "Sources/Tokei/Resources/SantaHat.svg" "$APP/Contents/Resources/"
+cp -R "Sources/Tokei/Resources/ToolArt" "$APP/Contents/Resources/"
 [ -f "Sources/Tokei/Resources/github-mark.png" ] && cp "Sources/Tokei/Resources/github-mark.png" "$APP/Contents/Resources/"
 cp -R "Sources/Tokei/Resources/AnnualPosters" "$APP/Contents/Resources/"
 # 界面词表：中文是源语言（代码里的原文就是 key），其他语言各一份 <lang>.lproj

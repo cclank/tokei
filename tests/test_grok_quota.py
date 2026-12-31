@@ -245,7 +245,7 @@ class GrokQuotaTests(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"TOKEI_ZED_API_TOKEN": "synthetic"}), \
                     mock.patch("subprocess.run", side_effect=cli_output) as run, \
-                    mock.patch("urllib.request.urlopen") as http:
+                    mock.patch("urllib.request.OpenerDirector.open") as http:
                 self.assertIsNone(USAGE.fetch_grok_live_quota())
                 self.enable_live(root)
                 quota = USAGE.scan_grok_quota()
@@ -264,7 +264,7 @@ class GrokQuotaTests(unittest.TestCase):
             self._write_auth(expires_at="2026-07-19T10:00:00Z")
             self._install_cli_fixture()
             with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("grok", 15)) as run, \
-                    mock.patch("urllib.request.urlopen") as http:
+                    mock.patch("urllib.request.OpenerDirector.open") as http:
                 self.assertEqual(USAGE.scan_grok_quota(), {})
                 self.assertEqual(USAGE.scan_grok_quota(), {})
                 run.assert_called_once()
@@ -284,7 +284,7 @@ class GrokQuotaTests(unittest.TestCase):
             ])
             error = urllib.error.HTTPError(USAGE._GROK_LIVE_BILLING_URL, 401, "Unauthorized", {}, io.BytesIO())
             with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("grok", 15)), \
-                    mock.patch("urllib.request.urlopen", side_effect=error) as http:
+                    mock.patch("urllib.request.OpenerDirector.open", side_effect=error) as http:
                 quota = USAGE.scan_grok_quota()
                 http.assert_called_once()
                 self.assertEqual((quota["source"], quota["pct"]), ("log", 41.0))
@@ -352,7 +352,7 @@ class GrokQuotaTests(unittest.TestCase):
                     ],
                 }
             }
-            with mock.patch("urllib.request.urlopen",
+            with mock.patch("urllib.request.OpenerDirector.open",
                             return_value=self._fake_billing_response(body)) as opener:
                 quota = USAGE.fetch_grok_live_quota()
 
@@ -386,7 +386,7 @@ class GrokQuotaTests(unittest.TestCase):
             body = {"config": {"creditUsagePercent": 20.0}}
             response = self._fake_billing_response(
                 body, final_url="https://example.invalid/billing")
-            with mock.patch("urllib.request.urlopen", return_value=response):
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=response):
                 quota = USAGE.fetch_grok_live_quota()
 
         self.assertIsNone(quota)
@@ -432,7 +432,7 @@ class GrokQuotaTests(unittest.TestCase):
                     "billingPeriodEnd": "2026-07-21T08:24:06.864825+00:00",
                 }
             }
-            with mock.patch("urllib.request.urlopen",
+            with mock.patch("urllib.request.OpenerDirector.open",
                             return_value=self._fake_billing_response(body)):
                 quota = USAGE.fetch_grok_live_quota()
 
@@ -461,7 +461,7 @@ class GrokQuotaTests(unittest.TestCase):
                     ts="2026-07-19T03:00:00+00:00",
                 ),
             ])
-            with mock.patch("urllib.request.urlopen", side_effect=OSError("network down")):
+            with mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("network down")):
                 quota = USAGE.scan_grok_quota()
 
         self.assertEqual(quota["pct"], 41.0)
@@ -483,7 +483,7 @@ class GrokQuotaTests(unittest.TestCase):
                     ts="2026-07-19T03:00:00+00:00",
                 ),
             ])
-            with mock.patch("urllib.request.urlopen") as opener:
+            with mock.patch("urllib.request.OpenerDirector.open") as opener:
                 quota = USAGE.scan_grok_quota()
                 opener.assert_not_called()
 
@@ -507,7 +507,7 @@ class GrokQuotaTests(unittest.TestCase):
                 self.billing_line(41.0, "2026-07-14T08:24:06+00:00",
                                   "2026-07-21T08:24:06+00:00", ts="2026-07-19T03:00:00+00:00"),
             ])
-            with mock.patch("urllib.request.urlopen") as opener:
+            with mock.patch("urllib.request.OpenerDirector.open") as opener:
                 quota = USAGE.scan_grok_quota()
             opener.assert_not_called()
 
@@ -521,7 +521,7 @@ class GrokQuotaTests(unittest.TestCase):
             self.configure(root)
             self.enable_live(root)
             self._write_auth(expires_at="2026-07-19T10:00:00Z")
-            with mock.patch("urllib.request.urlopen") as opener:
+            with mock.patch("urllib.request.OpenerDirector.open") as opener:
                 quota = USAGE.scan_grok_quota()
             opener.assert_not_called()
         self.assertEqual(quota, {"auth_expired": True})
@@ -545,7 +545,7 @@ class GrokQuotaTests(unittest.TestCase):
                 self.configure(root)
                 self.enable_live(root)
                 self._write_auth(expires_at=expires_at)
-                with mock.patch("urllib.request.urlopen",
+                with mock.patch("urllib.request.OpenerDirector.open",
                                 return_value=self._fake_billing_response(body)) as opener:
                     quota = USAGE.scan_grok_quota()
                 opener.assert_called_once()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TOKEI_COLLECTOR_REVISION=63
+# TOKEI_COLLECTOR_REVISION=67
 # <bitbar.title>AI Usage Bar</bitbar.title>
 # <bitbar.version>v0.1</bitbar.version>
 # <bitbar.author>local</bitbar.author>
@@ -14,6 +14,7 @@
 # Cursor / Zed / Sub2API / z.ai 额度默认关闭；开启卡片后才复用本机登录态或 Keychain
 # API Key 查询对应官方/自托管接口。Antigravity 额度只探测已运行的 127.0.0.1 服务。
 # OpenCode Go 额度默认关闭；开启后复用本机 OpenCode 服务或 Go API Key 查询官方额度。
+# Qoder IDE 的组织账单需单独授权，仅在后台向指定区域的 Qoder 官方接口查询 IDE 扣费。
 # 价格目录与 OpenAI 官方公开价格默认在后台每天核对；不上传本地模型、日志或凭据。
 #   Claude Code: ~/.claude/projects/<proj>/<session>.jsonl  (assistant 行 message.usage,增量)
 #   Codex:       ~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst] (token_count 事件,含额度;
@@ -89,11 +90,13 @@ def _linux_xdg_path(env_name, *parts):
 
 _PIPED_PROVIDER_KEYS = {}
 _PROVIDER_KEY_NAMES = ("SUB2API_API_KEY", "Z_AI_API_KEY", "TOKEI_MINIMAX_API_KEY")
+_MAC_PROVIDER_KEY_NAMES = _PROVIDER_KEY_NAMES + ("TOKEI_ZED_USER_ID", "TOKEI_ZED_ACCESS_TOKEN")
 
 
 def _read_provider_keys_from_stdin():
     host = os.environ.get("TOKEI_HOST")
-    supported_host = _IS_LINUX and host == "tauri"
+    native_mac = sys.platform == "darwin" and host == "macos"
+    supported_host = native_mac or ((_IS_LINUX or _IS_WINDOWS) and host == "tauri")
     if not supported_host or os.environ.pop("TOKEI_PROVIDER_KEYS_STDIN", None) != "1":
         return {}
     try:
@@ -103,7 +106,23 @@ def _read_provider_keys_from_stdin():
         keys = dict(json.loads(data))
     except (AttributeError, OSError, TypeError, ValueError):
         return {}
-    return {name: keys[name] for name in _PROVIDER_KEY_NAMES if isinstance(keys.get(name), str)}
+    names = _MAC_PROVIDER_KEY_NAMES if native_mac else _PROVIDER_KEY_NAMES
+    return {name: keys[name] for name in names if isinstance(keys.get(name), str)}
+
+
+def _child_env(*extra):
+    """Give system tools and workers only the paths/settings they need, never the provider keyring."""
+    names = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+             "TMP", "TEMP", "TMPDIR", "TZ", "LANG", "LC_ALL", *extra)
+    env = {k: os.environ[k] for k in names if k in os.environ}
+    env["PATH"] = (os.path.join(env.get("SYSTEMROOT", r"C:\Windows"), "System32") if _IS_WINDOWS
+                   else "/usr/bin:/bin:/usr/sbin:/sbin")
+    return env
+
+
+def _network_child_env(*extra):
+    return _child_env("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY",
+                      "SSL_CERT_FILE", "SSL_CERT_DIR", *extra)
 
 
 def _is_abs_project_path(path):
@@ -1456,7 +1475,8 @@ def _scan_shard_payloads(key, value, *, summary=False, reusable=None):
 
 
 # The dashboard and project trail share these session fields.
-_DAY_VIEW_FIELDS = {"claude": ("proj", "days", "day_hours", "desktop_source", "route_log_sig"),
+_DAY_VIEW_FIELDS = {"claude": ("proj", "days", "day_hours", "desktop_source", "route_log_sig",
+                              "settlements"),
                     "codex": ("proj", "days")}
 
 
@@ -1899,6 +1919,7 @@ def _load_ledger():
     if _LEDGER_CACHE["data"] is not None:
         return _LEDGER_CACHE["data"]
     _LEDGER_CACHE.pop("ag_replaced", None)
+    _LEDGER_CACHE.pop("codex_replaced", None)
     _LEDGER_CACHE["data"] = _load_ledger_from_disk()
     return _LEDGER_CACHE["data"]
 
@@ -1976,6 +1997,10 @@ def _load_ledger_from_disk():
         if isinstance(ledger, dict) and ledger.get("v") == _LEDGER_VERSION:
             if not _valid_usage_calendar(ledger.get("_usage_calendar")):
                 ledger.pop("_usage_calendar", None)
+            if ledger.get("_codex_page_gaps"):
+                # Compact expired sources before a partial live page can replace them.
+                pools = {t: ledger["tools"].get(t, {}) for t in ("codex", "codex_reserve")}
+                _prune_ledger_sources({"tools": pools})
             return ledger
     except (OSError, json.JSONDecodeError, ValueError):
         pass
@@ -1991,6 +2016,9 @@ def _load_ledger_from_disk():
             if (isinstance(backup, dict) and backup.get("v") == _LEDGER_VERSION
                     and backup.get("tools")):
                 backup.pop("_usage_calendar", None)
+                backup.pop("_codex_page_gaps", None)
+                if backup["tools"].get("claude"):
+                    backup["tools"]["claude"] = _claude_sync_days(backup["tools"]["claude"])
                 _save_ledger(backup)
                 return backup
     except Exception:
@@ -2021,6 +2049,10 @@ def ledger_flush():
     try:
         fresh = _load_ledger_from_disk()
         memo = _LEDGER_CACHE["data"]
+        if memo.get("_codex_page_gaps"):
+            fresh["_codex_page_gaps"] = memo["_codex_page_gaps"]
+        elif "_codex_page_gaps" in memo:
+            fresh.pop("_codex_page_gaps", None)
         calendar = memo.get("_usage_calendar")
         if calendar and calendar["through"] >= fresh.get("_usage_calendar", {}).get("through", 0):
             fresh["_usage_calendar"] = calendar
@@ -2043,7 +2075,11 @@ def ledger_flush():
             stored = fresh["tools"].setdefault(tool, {})
             for dk, day in days.items():
                 kept = stored.get(dk)
-                if (tool == "codex" and kept
+                if tool == "codex" and dk in _LEDGER_CACHE.get("codex_replaced", {}):
+                    # Only retire the exact compacted snapshot checked outside the lock.
+                    if kept == _LEDGER_CACHE["codex_replaced"][dk]:
+                        stored[dk] = day
+                elif (tool == "codex" and kept
                         and _ledger_record_version(day) > _ledger_record_version(kept)):
                     # Reserve attribution upgrades may lower Codex totals. Replace the
                     # old mixed day before source merging can recreate its remainder.
@@ -2067,6 +2103,7 @@ def ledger_flush():
                     stored[dk] = day
         _save_ledger(fresh)
         _LEDGER_CACHE.pop("ag_replaced", None)
+        _LEDGER_CACHE.pop("codex_replaced", None)
         _LEDGER_CACHE["data"] = fresh
         _LEDGER_CACHE["dirty"] = False
         _LEDGER_CACHE["urgent"] = False
@@ -2342,7 +2379,8 @@ def _ledger_merge_sources(kept, current, tool=None):
             tool in ("codex", "codex_reserve")
             and snapshot.get("_accounting_version", 0) >= _CODEX_ACCOUNTING_VERSION
         )
-        if authoritative_codex_source or _ledger_source_preferred(snapshot, sources.get(source)):
+        if (authoritative_codex_source or _ledger_source_preferred(snapshot, sources.get(source))
+                or (tool == "claude" and _claude_reassigned(snapshot, sources[source]))):
             sources[source] = snapshot
     # A fully reconstructed token remainder has no remaining token-priced cost.
     # This also repairs orphan USD from an earlier aggregate-to-CNY migration.
@@ -2365,6 +2403,7 @@ def _ledger_merge_sources(kept, current, tool=None):
     for snapshot in sources.values():
         result = _ledger_values(result, snapshot)
     result.pop("_claude_mirrors", None)
+    result.pop("_claude_settled", None)
     result["_sources"] = sources
     return result
 
@@ -2414,7 +2453,7 @@ def _ledger_same(left, right, skip=()):
     return left == right
 
 
-def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=False):
+def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=False, archive_days=()):
     """对账:live_days={day: day_dict}(现存日志实时聚合,任意字段结构)。
 
     返回 {day: day_data} 的完整视图:
@@ -2454,7 +2493,7 @@ def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=Fal
                 merged[dk] = value
                 continue
             kept_sources = kept.get("_sources") if isinstance(kept, dict) else None
-            if (normalized_totals and kept and dk < source_cutoff and "_sources" not in kept
+            if ((normalized_totals or tool == "codex") and kept and dk < source_cutoff and "_sources" not in kept
                     and (tool != "codex" or ("cached" in kept and "reason" in kept))):
                 # Codex only consumes the counters. If every retained field is exactly accounted
                 # for, reconstructing a zero legacy remainder and its temporary sources adds nothing.
@@ -2462,8 +2501,21 @@ def ledger_reconcile(tool, live_days, source_days=None, *, normalized_totals=Fal
                 live = next(snapshots)
                 for snapshot in snapshots:
                     live = _ledger_values(live, snapshot)
+                # A partial rescan can shift events across hours. Subtracting
+                # its bins independently would erase the retained distribution.
                 if live == kept:
                     merged[dk] = kept
+                    continue
+                if tool == "codex" and ((dk in archive_days and _codex_preserve_archive(kept, live))
+                                        or _codex_fuller_day(kept, live)):
+                    value = _codex_reprice_retained(kept, live)
+                    if value is not kept and "2025-01-01" <= dk <= max_day:
+                        # Retire only the snapshot we checked, never a concurrent append.
+                        _LEDGER_CACHE.setdefault("codex_replaced", {}).setdefault(dk, kept)
+                        stored[dk] = value
+                        dirty = True
+                        changed_days.add(dk)
+                    merged[dk] = value
                     continue
             if isinstance(kept_sources, dict) and all(
                     kept_sources.get(source_id) == snapshot
@@ -3121,7 +3173,7 @@ def _claude_event_total(event):
     return sum(int(event.get(key, 0) or 0) for key in ("in", "out", "cr", "cw"))
 
 
-def _prefer_claude_event(candidate, existing):
+def _prefer_claude_event(candidate, existing, source, existing_source):
     candidate_sidechain = bool(candidate.get("sidechain"))
     existing_sidechain = bool(existing.get("sidechain"))
     if candidate_sidechain != existing_sidechain:
@@ -3134,7 +3186,11 @@ def _prefer_claude_event(candidate, existing):
     existing_cost = float(existing.get("cost", 0) or 0)
     if candidate_cost != existing_cost:
         return candidate_cost > existing_cost
-    return candidate.get("wf", 0) > existing.get("wf", 0)
+    if candidate.get("wf", 0) != existing.get("wf", 0):
+        return candidate.get("wf", 0) > existing.get("wf", 0)
+    # A cache rebuild can enumerate the same two transcripts in either order.
+    return (candidate.get("timestamp") or "", source, candidate.get("line", 0)) < (
+        existing.get("timestamp") or "", existing_source, existing.get("line", 0))
 
 
 def _dedupe_claude_events(file_events, on_mirror=None):
@@ -3142,64 +3198,76 @@ def _dedupe_claude_events(file_events, on_mirror=None):
     exact = {}
     by_message = {}
 
+    def merge(index, source, event):
+        existing_source, existing = selected[index]
+        prefer = _prefer_claude_event(event, existing, source, existing_source)
+        if event.get("mid") and (event.get("desktop") or existing.get("desktop")):
+            # Keep the owning transcript's provenance even when the cache
+            # has a later streamed counter. A removed mirror cannot become
+            # a second retained source after the next refresh.
+            if (on_mirror and source != existing_source and not event.get("sidechain")
+                    and not existing.get("sidechain")):
+                on_mirror(existing_source, source)
+            owner = source if existing.get("desktop") and not event.get("desktop") else existing_source
+            chosen = event if prefer else existing
+            request_id = event.get("request_id") or existing.get("request_id")
+            if not chosen.get("request_id") and request_id:
+                chosen = dict(chosen, request_id=request_id)
+            selected[index] = (owner, chosen)
+        elif prefer:
+            selected[index] = (source, event)
+
+    # Resolve streamed blocks by exact request first. Never overwrite a slot
+    # keyed by (mid, r1) with (mid, r2) just because r1 is a sidechain replay.
     for source, event in file_events:
-        message_id = event.get("mid")
-        request_id = event.get("request_id")
-        index = None
-        exact_key = None
-        if message_id:
-            exact_key = ("message", message_id, request_id)
-            index = exact.get(exact_key)
-            if index is None:
-                for candidate_index in by_message.get(message_id, []):
-                    existing = selected[candidate_index][1]
-                    # The desktop mirror can omit the request ID. Never collapse
-                    # two distinct, known request IDs on the basis of a message ID.
-                    mirror = ((event.get("desktop") or existing.get("desktop"))
-                              and (not request_id or not existing.get("request_id")))
-                    if event.get("sidechain") or existing.get("sidechain") or mirror:
-                        index = candidate_index
-                        break
-        elif event.get("event_id"):
-            exact_key = ("event", event["event_id"])
-            index = exact.get(exact_key)
-
-        if index is not None:
-            existing_source, existing = selected[index]
-            if (event.get("desktop") or existing.get("desktop")) and message_id:
-                # Keep the owning transcript's provenance even when the cache
-                # has a later streamed counter. A removed mirror cannot become
-                # a second retained source after the next refresh.
-                if (on_mirror and source != existing_source and not event.get("sidechain")
-                        and not existing.get("sidechain")):
-                    on_mirror(existing_source, source)
-                owner = source if existing.get("desktop") and not event.get("desktop") else existing_source
-                chosen = event if _prefer_claude_event(event, existing) else existing
-                if not chosen.get("request_id") and (request_id or existing.get("request_id")):
-                    chosen = dict(chosen, request_id=request_id or existing["request_id"])
-                selected[index] = (owner, chosen)
-                if exact_key is not None:
-                    exact[exact_key] = index
+        key = _claude_event_dedup_key(event)
+        if key is not None:
+            index = exact.get(key)
+            if index is not None:
+                merge(index, source, event)
                 continue
-            if _prefer_claude_event(event, selected[index][1]):
-                selected[index] = (source, event)
-                if exact_key is not None:
-                    exact[exact_key] = index
-            continue
-
-        index = len(selected)
+            exact[key] = len(selected)
+            if event.get("mid"):
+                by_message.setdefault(event["mid"], []).append(len(selected))
         selected.append((source, event))
-        if exact_key is not None:
-            exact[exact_key] = index
-        if message_id:
-            by_message.setdefault(message_id, []).append(index)
-    return selected
+
+    # Keep the original order of surviving slots for quota runs. A primary
+    # supersedes sidechain replays, but distinct primary request IDs survive.
+    for indices in by_message.values():
+        if len(indices) == 1:
+            continue
+        primary = [i for i in indices if not selected[i][1].get("sidechain")]
+        if primary:
+            for i in indices:
+                if selected[i][1].get("sidechain"):
+                    selected[i] = None
+            indices = primary
+        # A Desktop mirror can lack the request ID. Only attach it when there
+        # is one possible match, after all the known IDs have been resolved.
+        if len(indices) == 2:
+            a, b = indices
+            first, second = selected[a][1], selected[b][1]
+            if ((first.get("desktop") or second.get("desktop"))
+                    and (not first.get("request_id") or not second.get("request_id"))):
+                merge(a, *selected[b])
+                selected[b] = None
+        elif len(indices) > 2:
+            # An ID-less Desktop copy cannot distinguish multiple known
+            # requests. It must neither join unrelated sources nor add a call.
+            for i in indices:
+                event = selected[i][1]
+                if event.get("desktop") and not event.get("request_id"):
+                    selected[i] = None
+    return [pair for pair in selected if pair is not None]
 
 
 _CLAUDE_SIDE_FIELDS = ("in", "out", "cr", "cw", "cw5", "cw1", "ws")
 # v3 could keep a pre-alias summary in an unchanged shard and mark it as current.
 # v5 attributes gateway routing groups (group/…) to the actual served model.
-_CLAUDE_ACCOUNTING_VERSION = 5
+# v6 was used by builds with a fixed-depth workflow rule. Recompute day and
+# quota totals for those caches as well as for stock v5.
+# v8 remembers settled child usage across cleanup and late discovery.
+_CLAUDE_ACCOUNTING_VERSION = 8
 
 
 def _claude_normalize_cost_usage(usage, spelling=None):
@@ -3211,8 +3279,10 @@ def _claude_normalize_cost_usage(usage, spelling=None):
         if not isinstance(u, dict):
             continue
         model = _claude_base_model(raw_model) or raw_model
-        if spelling:
-            model = spelling.get(_model_merge_key(model), model)
+        if spelling is not None:
+            # A background-only model has no message spelling. Use its first
+            # counter spelling consistently even across missing snapshots.
+            model = spelling.setdefault(_model_merge_key(model), model)
         cur = merged.get(model)
         if cur is None:
             merged[model] = dict(u)
@@ -3253,11 +3323,54 @@ def _claude_event_dedup_key(event):
 
 
 def _claude_subagent_parent(path):
-    """<项目>/<会话ID>/subagents/agent-*.jsonl → <项目>/<会话ID>.jsonl；不是子代理文件返回 None。"""
-    folder = os.path.dirname(path)
-    if os.path.basename(folder) != "subagents":
+    """Find the session above the outermost subagents directory, including workflows."""
+    path = os.path.normpath(path)
+    root = os.path.join(CLAUDE_DIR, "")
+    prefix = root if path.startswith(root) else ""
+    session, marker, _ = path[len(prefix):].partition(os.sep + "subagents" + os.sep)
+    return prefix + session + ".jsonl" if marker else None
+
+
+def _claude_reassigned(snapshot, kept):
+    """A new child can replace a previously inferred charge, never an unrelated message."""
+    new = snapshot.get("_claude_settled")
+    if not new or snapshot.get("_accounting_version") != kept.get("_accounting_version"):
+        return False
+    old = kept.get("_claude_settled", {})
+    if not isinstance(old, dict) or not isinstance(new, dict) or not old.keys() <= new.keys():
+        return False
+    if any(not isinstance(row, dict) or type(row.get("credit")) is not int
+           for group in (old, new) for row in group.values()):
+        return False
+    extra = sum(row["credit"] for row in new.values()) - sum(row["credit"] for row in old.values())
+    return extra > 0 and _claude_event_total(kept) - _claude_event_total(snapshot) <= extra
+
+
+def _claude_settle_side(entry, retained, source_id, line, at, model, spent, side, child):
+    """Limit the inferred charge to what remained after previously observed children.
+
+    Only that exact statement can be matched. An append, a different model or a
+    genuine restart with different counters still produces its own charge.
+    """
+    dk = _usage_local_time(at).date().isoformat()
+    prior = (retained.get(dk, {}).get("_sources") or {}).get(source_id, {}).get("_claude_settled")
+    if not child and not prior:
         return None
-    return os.path.dirname(folder) + ".jsonl"
+    stamp = json.dumps([line, at, model, spent], sort_keys=True)
+    checkpoint = hashlib.sha256(stamp.encode()).hexdigest()
+    previous = prior.get(checkpoint) if isinstance(prior, dict) else None
+    cap = dict(side, credit=child)
+    if isinstance(previous, dict) and all(type(previous.get(k)) in (int, float) and previous[k] >= 0
+                                          for k in cap):
+        cap["credit"] = max(child, previous["credit"])
+        # Repricing an unchanged charge remains possible.
+        if any(side[k] > previous[k] for k in side if k != "cost"):
+            for k in side:
+                cap[k] = min(side[k], previous[k])
+    elif not child:
+        return None
+    entry.setdefault("settlements", {}).setdefault(dk, {})[checkpoint] = cap
+    return cap if any(cap[k] != side[k] for k in side) else None
 
 
 def _claude_inherited_cost_states(file_cache, subs):
@@ -3374,7 +3487,7 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
 
     Claude Code 只把主对话的回复写成 assistant 消息。Haiku 替主模型搜索、读网页，主模型压缩上下文
     这类调用不落成消息，用量只出现在会话结束时写的 cost-state 行里：按模型累计，续聊时从上一行恢复后
-    接着累加。逐段计算：本段增量 = 这一行 − 上一行（有数回落说明没有恢复、重新计数，整行就是本段），
+    接着累加。逐个模型计算本次与上次出现时的差额（已报告的计数回落则视为重新计数），
     减去本段里已经按消息记过的用量（含同会话子代理文件里同一时段的消息），剩下的记成一条侧调用事件，
     时间取本段最后读到的时刻。账本沿用同一份日志的来源标识，重扫不会重复入账。"""
     states = sorted((s for s in entry.get("costs") or [] if isinstance(s, dict)),
@@ -3390,7 +3503,13 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         dt = parse_ts(e.get("timestamp", ""))
         if dt is not None:
             timed_subs.append((dt.timestamp(), e))
+    timed_subs.sort(key=lambda pair: pair[0])
+    sub_times = [t for t, _ in timed_subs]
+    sub_ids = {id(e) for _, e in timed_subs}
+    entry.pop("settlements", None)
     name = os.path.basename(path)
+    source_id = hashlib.sha256(name.encode()).hexdigest()
+    retained = _load_ledger().get("tools", {}).get("claude", {})
     result = []
     # cost-state 的键名和消息里的模型名写法可能不同（带不带 provider 前缀、大小写、「.」与「-」），
     # 按原名扣减会一条也对不上，整段用量再记一遍。对得上归并键的，一律改用消息里的写法。
@@ -3399,7 +3518,10 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         model = _claude_base_model(e.get("model") or "unknown") or "unknown"
         spelling.setdefault(_model_merge_key(model), model)
 
+    # A snapshot can omit a model while its messages keep arriving. Retain
+    # both its baseline and the deductions since its last reported counter.
     prev = _claude_normalize_cost_usage(initial_base, spelling)
+    pending = {}
     prev_line, prev_at = 0, initial_at
     skip_keys = set(inherited_keys) if inherited_keys else set()
     for state in states:
@@ -3408,36 +3530,52 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
         if not usage and prev_line == 0 and prev:
             continue
         restart = any(
-            int((usage.get(model) or {}).get(key, 0)) < int(before.get(key, 0))
-            for model, before in prev.items() for key in _CLAUDE_SIDE_FIELDS)
-        base = {} if restart else prev
+            int(usage[model].get(key, 0)) < int(prev[model].get(key, 0))
+            for model in usage.keys() & prev.keys() for key in _CLAUDE_SIDE_FIELDS)
+        if restart:
+            prev.clear()
+            pending.clear()
         if lines:
             segment = own[bisect_right(lines, prev_line):bisect_left(lines, line)]
         else:
             segment = [e for e in own if prev_line < e.get("line", 0) < line]
-        if at is not None:
-            segment.extend(e for t, e in timed_subs if (prev_at is None or t > prev_at) and t <= at)
+        if at is not None and sub_times:
+            start = bisect_right(sub_times, prev_at) if prev_at is not None else 0
+            segment.extend(e for _, e in timed_subs[start:bisect_right(sub_times, at)])
         if skip_keys and not restart:
             segment = [e for e in segment if _claude_event_dedup_key(e) not in skip_keys]
-        logged = {}
         for _, e in _dedupe_claude_events((path, e) for e in segment):
             model_key = _claude_base_model(e.get("model") or "unknown") or "unknown"
             model_key = spelling.get(_model_merge_key(model_key), model_key)
-            route_group = e.get("route_group")
-            if _is_group_model(route_group) and route_group in usage:
-                model_key = route_group
-            total = logged.setdefault(model_key, dict.fromkeys(_CLAUDE_SIDE_FIELDS, 0))
+            # A later snapshot can report a routed call under the group or
+            # the served model. Defer that choice until one of them appears.
+            bucket = (model_key, e.get("route_group"))
+            total = pending.setdefault(bucket, dict.fromkeys(_CLAUDE_SIDE_FIELDS, 0))
             for key in _CLAUDE_SIDE_FIELDS:
                 total[key] += int(e.get(key) or 0)
             total["cost"] = total.get("cost", 0.0) + e["cost"]
+            if id(e) in sub_ids:
+                total["child"] = total.get("child", 0) + _claude_event_total(e)
+        logged = {}
+        for model, group in list(pending):
+            target = group if group in usage else model
+            if target in usage:
+                done = logged.setdefault(target, {})
+                for key, amount in pending.pop((model, group)).items():
+                    done[key] = done.get(key, 0) + amount
         for model, now in usage.items():
-            before = base.get(model) or {}
+            before = prev.get(model) or {}
             spent = {key: int(now.get(key, 0)) - int(before.get(key, 0))
                      for key in _CLAUDE_SIDE_FIELDS}
             done = logged.get(model) or {}
             side = {key: max(0, spent[key] - int(done.get(key, 0)))
                     for key in ("in", "out", "cr", "cw", "ws")}
-            if at is None or not any(side.values()):
+            if at is None:
+                continue
+            if not any(side.values()):
+                if done.get("child"):
+                    _claude_settle_side(entry, retained, source_id, line, at, model, spent,
+                                        dict(side, cost=0.0), done["child"])
                 continue
             event = {key: side[key] for key in ("in", "out", "cr", "cw")}
             # 先扣掉已知的消息缓存档位。剩余用量缺少档位时，未分类部分按 5m 计价。
@@ -3464,8 +3602,13 @@ def _claude_side_events(path, entry, sub_events=(), initial_base=None,
                     remaining_cost = latest_cost - previous_cost - done.get("cost", 0.0)
                     if remaining_cost >= event["cost"] - 1e-9:
                         event["cost"] = max(event["cost"], remaining_cost)
+            settled = _claude_settle_side(entry, retained, source_id, line, at, model, spent,
+                                          dict(side, cost=event["cost"]), done.get("child", 0))
+            if settled is not None:
+                event["settled"] = settled
             result.append(event)
-        prev, prev_line, prev_at = usage, line, at
+        prev.update(usage)
+        prev_line, prev_at = line, at
         skip_keys = set()
     return result
 
@@ -3834,6 +3977,15 @@ def _accumulate_claude_run(events, aggregate):
         local = _usage_local_time(epoch)
         hour = local.hour
         day_key = local.date().isoformat()
+        # Quota runs contain only live events. The historical views also add the
+        # retained child on its original day, so apply the cap before aggregation.
+        amount = event["in"] + event["out"] + event["cr"] + event["cw"]
+        quota_days.setdefault(day_key, []).append([int(epoch), amount, _quota_cost_value(event["cost"])])
+        if event.get("settled"):
+            event = dict(event, **event["settled"])
+            amount = _claude_event_total(event)
+            if not amount and not event.get("ws") and not event["cost"]:
+                continue
         if not aggregate["proj"] and event.get("cwd"):
             aggregate["proj"] = event["cwd"]
         day = aggregate["days"].get(day_key)
@@ -3853,8 +4005,6 @@ def _accumulate_claude_run(events, aggregate):
         if timing:
             _perf_add(day.setdefault("perf", {}), model, event["out"], timing[0],
                       timing[1] if len(timing) > 1 else None)
-        amount = int(inp) + int(out) + int(cr) + int(cw)
-        quota_days.setdefault(day_key, []).append([int(epoch), amount, _quota_cost_value(cost)])
         aggregate["hours"][hour] += amount
         aggregate["day_hours"][day_key][hour] += amount
         aggregate["dh"].add(f"{day_key}:{hour}")
@@ -4100,6 +4250,7 @@ def _refresh_independent_claude(summary, info, files, changed, parsed_entries):
         # Independent sources each occupy one run. Other runs keep their original order.
         old["runs"][0][1] = local_view[path]["runs"][0][1]
         old["sig"] = entry["sig"]
+        daily.rows[path].pop("settlements", None)
         daily.rows[path].update({k: entry[k] for k in _DAY_VIEW_FIELDS["claude"] if k in entry})
         rows[path] = dict(daily.rows[path], sig=entry["sig"], perf_v=entry["perf_v"])
     source = canonical.stage()
@@ -4431,6 +4582,13 @@ def scan_claude(bounds, cache):
     # 仍在盘上的会话升级到新版口径后，若某天不再产生事件（例如旧版虚增的 [1m]/续接侧调用），
     # 用同来源 ID 的新版空记录替换旧版快照；已删除日志仍保留在账本中。
     stored_claude = _load_ledger()["tools"].get("claude") or {}
+    for path, entry in fc.items():
+        if not entry.get("settlements"):
+            continue
+        owner = claude_sources.setdefault(identity(path, entry), {})
+        for dk, checkpoints in entry["settlements"].items():
+            source = owner.setdefault(dk, {"_accounting_version": _CLAUDE_ACCOUNTING_VERSION})
+            source["_claude_settled"] = checkpoints
     if stored_claude:
         live_identities = {}
         for path, entry in fc.items():
@@ -4636,17 +4794,26 @@ def _atomic_write_json(path, data):
 def _window_from_codex_live(window):
     if not isinstance(window, dict):
         return None
-    used = window.get("used_percent")
-    reset_at = window.get("reset_at")
-    reset_after = window.get("reset_after_seconds")
-    if reset_at is None and reset_after is not None:
-        reset_at = int(datetime.now().timestamp() + float(reset_after))
-    out = {}
-    if used is not None:
-        out["used_percent"] = float(used)
+    used = _provider_number(window.get("used_percent"))
+    if used is None or not 0 <= used <= 100:
+        return None
+    reset_at = _provider_number(window.get("reset_at"))
+    if window.get("reset_at") is None and window.get("reset_after_seconds") is not None:
+        reset_after = _provider_number(window["reset_after_seconds"])
+        if reset_after is None or reset_after < 0:
+            return None
+        reset_at = datetime.now().timestamp() + reset_after
+    if window.get("reset_at") is not None and reset_at is None:
+        return None
+    out = {"used_percent": used}
     if window.get("limit_window_seconds") is not None:
-        out["window_minutes"] = int(round(float(window["limit_window_seconds"]) / 60))
+        seconds = _provider_number(window["limit_window_seconds"])
+        if seconds is None or seconds < 60:
+            return None
+        out["window_minutes"] = round(seconds / 60)
     if reset_at is not None:
+        if not 1 <= reset_at < 253402300800:
+            return None
         out["resets_at"] = int(reset_at)
     return out or None
 
@@ -4773,12 +4940,20 @@ def _codex_limits_exhausted_reset_at(limits, now_epoch=None):
     return min(exhausted_resets) if exhausted_resets else None
 
 
+def _codex_quota_cache_state():
+    cached = _load_json(CODEX_QUOTA_CACHE, {})
+    return cached if isinstance(cached, dict) else {}
+
+
 def _cached_codex_live_limits(max_age, allow_active_window=False, account_key=None,
                               auth_key=None, now_epoch=None):
-    cached = _load_json(CODEX_QUOTA_CACHE, {})
+    cached = _codex_quota_cache_state()
     fetched_at = cached.get("fetched_at")
     limits = cached.get("limits")
     if not fetched_at or not isinstance(limits, dict) or not limits:
+        return None
+    if any(limits.get(k) is not None and not isinstance(limits[k], dict)
+           for k in ("primary", "secondary", "monthly_quota")):
         return None
     cached_account_key = cached.get("account_key")
     if account_key and cached_account_key and cached_account_key != account_key:
@@ -4821,6 +4996,12 @@ def _codex_live_snapshot_is_current(live_updated, local_updated):
         return float(live_updated) >= local_epoch
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _codex_snapshot_has_reading(limits, at):
+    values = _codex_quota_values(limits, now_epoch=at)
+    return (any(values[k] is not None and not values[k + "_stale"] for k in ("p5", "pw"))
+            or (values.get("monthly_quota") or {}).get("stale") is False)
 
 
 def _decode_jwt_claims(token):
@@ -4939,7 +5120,10 @@ def _codex_verified_get(url, auth, maximum):
                 raise ValueError("unexpected Codex quota redirect")
             raw = response.read(maximum + 1)
     except urllib.error.HTTPError as error:
-        error.close()
+        # On Apple's Python 3.9 an HTTPError without a response stream cannot
+        # be closed. Preserve the original 401/429 for the retry policy.
+        if error.fp is not None:
+            error.close()
         raise
     except urllib.error.URLError as error:
         # #189: only OpenSSL X509_V_ERR_CA_CERT_MISSING_KEY_USAGE on macOS.
@@ -4966,7 +5150,8 @@ def _codex_verified_get(url, auth, maximum):
         if result.returncode or not sep or not re.fullmatch(rb"[1-5]\d\d", status):
             raise ValueError("Codex system TLS request failed")
         if status != b"200":
-            error = urllib.error.HTTPError(url, int(status), "Codex quota request failed", {}, None)
+            import io
+            error = urllib.error.HTTPError(url, int(status), "Codex quota request failed", {}, io.BytesIO())
             error.close()
             raise error
     if len(raw) > maximum:
@@ -4999,7 +5184,7 @@ def fetch_codex_live_limits():
         _CODEX_QUOTA_TTL, account_key=account_key, auth_key=auth_key)
     if cached:
         return cached
-    cache_state = _load_json(CODEX_QUOTA_CACHE, {})
+    cache_state = _codex_quota_cache_state()
     # 失败退避:网络不可达(如公司代理拦截)时 5 分钟内不再联网重试,
     # 否则每轮 30s 刷新都会白等约 6s 超时
     last_failure = cache_state.get("last_failure_at", 0)
@@ -5026,18 +5211,21 @@ def fetch_codex_live_limits():
             raise ValueError("invalid Codex usage response")
         plan = data.get("plan_type")
         fetched_at = datetime.now().timestamp()
-        _atomic_write_json(CODEX_QUOTA_CACHE, {
-            "fetched_at": fetched_at,
-            "limits": limits,
-            "plan": plan,
-            "account_key": account_key,
-            "auth_key": auth_key,
-            "source": "live",
-        })
+        try:
+            _atomic_write_json(CODEX_QUOTA_CACHE, {
+                "fetched_at": fetched_at,
+                "limits": limits,
+                "plan": plan,
+                "account_key": account_key,
+                "auth_key": auth_key,
+                "source": "live",
+            })
+        except OSError:
+            pass  # A read-only cache must not discard a successful account reading.
         return limits, plan, fetched_at
     except Exception:
         try:
-            state = _load_json(CODEX_QUOTA_CACHE, {})
+            state = _codex_quota_cache_state()
             if state.get("account_key") not in (None, account_key):
                 state = {}
             state["last_failure_at"] = datetime.now().timestamp()
@@ -5467,7 +5655,7 @@ def _codex_duration_slot(limits, duration, legacy_name):
         if minutes == duration or (minutes is None and name == legacy_name):
             used, reset = slot.get("used_percent"), slot.get("resets_at")
             if (type(used) in (int, float) and 0 <= used <= 100
-                    and type(reset) in (int, float) and math.isfinite(reset) and reset > 0):
+                    and type(reset) in (int, float) and 0 < reset < 253402300800):
                 return name, slot
     return None, None
 
@@ -5733,7 +5921,242 @@ def _codex_review_replays(file_cache, dedupe_paths):
     return changed
 
 
+def _codex_fuller_day(kept, live):
+    """A complete compacted day dominates a strict subset, never a new accounting version."""
+    if (_ledger_record_version(kept) < _ledger_record_version(live)
+            or any(kept.get(k, 0) < live.get(k, 0) for k in ("in", "cached", "out", "reason"))):
+        return False
+    total = _ledger_token_sum(kept, "codex")
+    hours = kept.get("hours") or []
+    return (len(hours) == 24 and sum(hours) == total
+            and total > _ledger_token_sum(live, "codex"))
+
+
+def _codex_preserve_archive(kept, live):
+    """Only replace a retained day with a strictly more complete archive.
+
+    A partial archive must not combine the older input and newer output or
+    replace the original hour distribution with its single write timestamp.
+    """
+    return (kept.get("in", 0) > live.get("in", 0)
+            or kept.get("out", 0) > live.get("out", 0)
+            or _ledger_token_sum(kept, "codex") == _ledger_token_sum(live, "codex"))
+
+
+def _codex_archive_boundary(events, parent, positions):
+    """Find the fork point when a paginated archive flattened all timestamps.
+
+    The parent must contain the exact running totals immediately before the
+    child's independent suffix and then take a different branch at that time.
+    No inference from the count or timestamp of the burst alone.
+    """
+    keys = [_codex_event_key(row) for row in events]
+    if any(not k or not all(type(v) is int and v >= 0 for v in k) for k in keys):
+        return None
+    if any(k[5] > k[4] or k[7] > k[6] or k[4] + k[6] <= 0 for k in keys):
+        return None
+    for previous, current in zip(keys, keys[1:]):
+        if any(current[i] - current[i + 4] != previous[i] for i in range(4)):
+            return None
+    split = next((i for i, k in enumerate(keys) if k[:4] not in positions), len(keys))
+    if split == len(keys) or any(k[:4] in positions for k in keys[split:]):
+        return None
+    first = keys[split]
+    before = tuple(first[i] - first[i + 4] for i in range(4))
+    anchor = positions.get(before)
+    if anchor is None or anchor + 1 >= len(parent) or anchor + 1 < split:
+        return None
+    # The inherited fragment must be contiguous, even if it starts in the
+    # middle of the parent or immediately after a context compaction.
+    if any(k != parent[anchor + 1 - split + i][0] for i, k in enumerate(keys[:split])):
+        return None
+    nxt, after = parent[anchor + 1]
+    if not nxt or any(nxt[i] - nxt[i + 4] != before[i] for i in range(4)):
+        return None
+    stamp = parse_ts(events[0][0])
+    previous = parent[anchor][1]
+    if (not stamp or not previous or not after or previous.timestamp() >= stamp.timestamp()
+            or after.timestamp() < previous.timestamp()
+            or abs(after.timestamp() - stamp.timestamp()) > 3):
+        return None
+    return split
+
+
+def _codex_archive_forks(files, groups):
+    """Recover verified child usage from old zstd rollouts; leave uncertain bursts alone."""
+    pending = {}
+    for path, entry in files.items():
+        parent = entry.get("forked_from_id")
+        n = entry.get("event_count", 0)
+        if (not parent or n < 5 or entry.get("drop_count") != n
+                or entry.get("first_event_ts") != entry.get("last_event_ts")
+                or entry.get("response_ids") or entry.get("unidentified_response")
+                or entry.get("history_base") is not None or not path.endswith(".jsonl.zst")
+                or len(groups.get(entry.get("session_id"), ())) != 1):
+            continue
+        owners = groups.get(parent, ())
+        if len(owners) != 1 or owners[0] == path:
+            continue
+        owner = files[owners[0]]
+        if owner.get("history_base") is not None or not owner.get("event_count"):
+            continue
+        stamp = [owner.get("file_id"), owner.get("first_event_ts"), owner.get("drop_count")]
+        if (owner.get("last_event_ts") or "") <= (entry.get("first_event_ts") or ""):
+            stamp.append(owner.get("sig"))
+        if entry.get("archive_checked") != stamp:
+            pending.setdefault(owners[0], []).append((path, stamp))
+
+    changed = False
+    for owner, children in pending.items():
+        source = files[owner]
+        start = source.get("drop_count", 0)
+        positions, parent = {}, []
+        try:
+            for row in _iter_codex_cached_events(owner, start, source["event_count"] - start):
+                key = _codex_event_key(row)
+                if key and len(row) > 11 and not _codex_is_reserve_model(row[11]):
+                    positions[key[:4]] = None if key[:4] in positions else len(parent)
+                parent.append((key, parse_ts(row[0])))
+        except OSError:
+            continue
+        if len(parent) != source["event_count"] - start:
+            continue
+        for path, stamp in children:
+            entry = files[path]
+            try:
+                events = list(_iter_codex_cached_events(path, limit=entry["event_count"]))
+            except OSError:
+                continue
+            if len(events) != entry["event_count"]:
+                continue
+            entry["archive_checked"] = stamp
+            changed = True
+            if any(len(e) < 13 or e[12] or e[0] != events[0][0] or e[1] != events[0][1]
+                   or _codex_is_reserve_model(e[11]) for e in events):
+                continue
+            end = entry.get("last_total") or {}
+            if tuple(events[-1][2:6]) != tuple(end.get(k) for k in (
+                    "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")):
+                continue
+            cut = _codex_archive_boundary(events, parent, positions)
+            if cut is None:
+                continue
+            days = {}
+            for event in events[cut:]:
+                _codex_add_event(days, event)
+            entry.update(archive_fork_day=events[0][1], drop_count=cut,
+                         deduped_days=days, dedupe_open=False)
+    return changed
+
+
+def _codex_fork_replays(files, groups):
+    """Match short, ID-less fork heads against the *middle* of the actual parent.
+
+    Old archives can start at any compaction boundary. A one-to-four-row
+    fragment left after prefix/burst filtering is ambiguous on its own.
+    Index only these candidates, then stream each relevant parent once.
+    """
+    pending = {}
+    changed = False
+    for path, entry in files.items():
+        parent = entry.get("forked_from_id")
+        if (not parent or entry.get("all_responses_indexed") or entry.get("history_base") is not None
+                or entry.get("unidentified_response") or entry.get("archive_fork_day")
+                or entry.get("review_replay_day") or entry.get("fork_replay")
+                or entry.get("event_count", 0) <= entry.get("drop_count", 0)):
+            continue
+        parents = groups.get(parent, ())
+        if (len(parents) != 1 or parents[0] == path
+                or len(groups.get(entry.get("session_id"), ())) != 1):
+            continue
+        source = files[parents[0]]
+        if not source.get("event_count") or source.get("history_base") is not None:
+            continue
+        # A later append to an already newer parent cannot precede the child's
+        # opening rows. Do not reread a large active parent for every refresh.
+        tail = source.get("last_event_ts") or ""
+        signature = [source.get("file_id"), source.get("first_event_ts"), source.get("drop_count")]
+        if tail[:19] <= (entry.get("first_event_ts") or "")[:19]:
+            signature.append(source.get("sig"))
+        if entry.get("fork_checked") == signature:
+            continue
+        start = entry.get("drop_count", 0)
+        first = parse_ts(entry.get("first_event_ts"))
+        if first is None:
+            continue
+        # Inspect only the first four candidate records and their successor.
+        head = []
+        try:
+            preview = list(_iter_codex_cached_events(path, start, 5))
+        except OSError:
+            continue
+        if len(preview) != min(5, entry["event_count"] - start):
+            continue
+        entry["fork_checked"] = signature
+        changed = True
+        for row in preview:
+            key, ts = _codex_event_key(row), parse_ts(row[0])
+            if (not key or not ts or len(row) < 13 or row[12]
+                    or _codex_is_reserve_model(row[11])
+                    or not all(type(v) is int and v >= 0 for v in key)
+                    or key[0] <= key[4] or not 0 <= ts.timestamp() - first.timestamp() < 1
+                    or (head and row[1] != head[0][1])):
+                break
+            head.append(row)
+        if not head or len(head) > 4:
+            continue
+        pending.setdefault(parents[0], []).append((path, start, head, preview))
+
+    for owner, children in pending.items():
+        wanted = {_codex_event_key(row) for _, _, head, _ in children for row in head}
+        positions = {}
+        source = files[owner]
+        skip = source.get("drop_count", 0)
+        try:
+            for index, row in enumerate(_iter_codex_cached_events(owner, skip, source["event_count"] - skip)):
+                key = _codex_event_key(row)
+                if key in wanted and len(row) > 11 and not _codex_is_reserve_model(row[11]):
+                    # An ambiguous parent position cannot prove a contiguous replay.
+                    positions[key] = (index, parse_ts(row[0])) if key not in positions else None
+        except OSError:
+            for path, *_ in children:
+                files[path].pop("fork_checked", None)
+            continue
+        for path, start, head, preview in children:
+            end, previous = start, None
+            for row in head:
+                match = positions.get(_codex_event_key(row))
+                if (not match or not match[1] or match[1].timestamp() >= parse_ts(row[0]).timestamp()
+                        or (previous is not None and match[0] != previous + 1)):
+                    break
+                end += 1
+                previous = match[0]
+            if end == start:
+                continue
+            count = end - start
+            if count < len(preview):
+                nxt = _codex_event_key(preview[count])
+                if not nxt or any(nxt[k] - nxt[k + 4] != head[count - 1][k + 2] for k in range(4)):
+                    continue
+            entry = files[path]
+            try:
+                days = _codex_days_from_cached_events(path, end, entry["event_count"])
+            except OSError:
+                entry.pop("fork_checked", None)
+                continue
+            entry["fork_replay"] = {
+                "start": start, "end": end, "day": head[0][1],
+                "tokens": sum(row[6] + row[8] for row in head[:count]),
+            }
+            entry["drop_count"] = end
+            entry["dedupe_open"] = end == entry["event_count"]
+            entry["deduped_days"] = days
+    return changed
+
+
 def _codex_cached_drop_count(file_path, entry, file_cache):
+    if entry.get("archive_fork_day"):
+        return entry["drop_count"], False
     by_sid = {
         candidate.get("session_id"): (path, candidate)
         for path, candidate in file_cache.items()
@@ -5768,6 +6191,11 @@ def _codex_cached_drop_count(file_path, entry, file_cache):
     if entry.get("review_replay_day") and not drop_count:
         drop_count = 1
         prefix_open = event_count == 1
+
+    if entry.get("fork_replay"):
+        # Subsequent appends are real requests. Do not reclassify them as a
+        # burst just because they immediately follow the confirmed head.
+        return max(drop_count, entry["fork_replay"]["end"]), prefix_open
 
     burst_count = _codex_cached_burst_count(file_path, drop_count, event_count)
     if burst_count:
@@ -5894,13 +6322,154 @@ def _codex_estimated_cost(model, inp, cached, out, service_tier=None):
     return _codex_token_cost(price, inp, cached, out)
 
 
+def _codex_pricing_counts(day):
+    """Only compare like-for-like counters. Ledger input includes cache, model input excludes it."""
+    models = day.get("models")
+    if not isinstance(models, dict) or not models or day.get("cost_cny") or day.get("credits"):
+        return None
+    counts = {}
+    for model, row in models.items():
+        if (not isinstance(model, str) or not model or not isinstance(row, dict) or row.get("cw")
+                or row.get("cost_cny") or row.get("credits") or _codex_is_reserve_model(model)):
+            return None
+        values = tuple(row.get(k, 0) for k in ("in", "cr", "out", "reason"))
+        if any(type(x) is not int or x < 0 for x in values):
+            return None
+        counts[model] = values
+    inp, cache, out, reason = map(sum, zip(*counts.values()))
+    counters = tuple(day.get(k) for k in ("in", "cached", "out", "reason"))
+    if any(type(x) is not int for x in counters) or (inp + cache, cache, out, reason) != counters:
+        return None
+    return counts
+
+
+def _codex_pricing_covered(kept, live):
+    """A smaller rescan cannot turn known Fast/long requests back into base-rate estimates."""
+    tiers = live.get("tier_usage")
+    previous = kept.get("tier_usage", {})
+    if not isinstance(tiers, dict) or not tiers or not isinstance(previous, dict):
+        return False
+    # Published thresholds can move a request between short and long context.
+    # Compare coverage at a constant model and speed, independent of the rate table.
+    def coverage(table):
+        totals = {}
+        for model, rows in table.items():
+            for key, stats in rows.items():
+                speed, _, suffix = key.partition(":")
+                if speed not in {"standard", "fast", "ultrafast", "unknown"} or suffix not in ("", "long"):
+                    raise ValueError("Unsupported Codex tier")
+                for field in ("requests", "tokens"):
+                    value = stats[field]
+                    if type(value) is not int or value < 0:
+                        raise ValueError("Invalid Codex coverage")
+                    index = model, speed, field
+                    totals[index] = totals.get(index, 0) + value
+        return totals
+
+    current = coverage(tiers)
+    if any(current.get(k, 0) < v for k, v in coverage(previous).items()):
+        return False
+    for model, row in live["models"].items():
+        stats = tiers.get(model, {})
+        if (not stats or any(s["requests"] <= 0 or type(s["cost"]) not in (int, float)
+                             or not math.isfinite(s["cost"]) or s["cost"] < 0 for s in stats.values())
+                or sum(s["tokens"] for s in stats.values()) != sum(row.get(k, 0) for k in ("in", "cr", "out"))
+                or not math.isclose(math.fsum(s["cost"] for s in stats.values()), row["cost"], abs_tol=1e-10)):
+            return False
+    return (tiers.keys() == live["models"].keys()
+            and math.isclose(math.fsum(r["cost"] for r in live["models"].values()),
+                             live["cost"], abs_tol=1e-10))
+
+
+def _codex_reprice_retained(kept, live):
+    """Reprice verified requests once and only estimate their missing aggregate remainder.
+
+    Preserve every retained counter, model, hour and timing sample. The surviving
+    request totals already include service tiers and *per-request* long context.
+    Never use a whole day's input to select a long-context price.
+    """
+    def base(model, values):
+        i, c, o, _ = values
+        rate = _codex_rate(model, "unknown", long_context=False)[0]
+        if model.startswith("group/") or not _valid_codex_rate(rate):
+            raise ValueError("Missing Codex remainder price")
+        return _codex_token_cost(rate, i + c, c, o)
+
+    if (_ledger_record_version(kept) != _ledger_record_version(live)
+            or kept.get("_accounting_version") != live.get("_accounting_version")
+            or not live.get("tier_usage")):
+        return kept
+    try:
+        old, current = _codex_pricing_counts(kept), _codex_pricing_counts(live)
+        if not old or not current or not current.keys() <= old.keys() or not _codex_pricing_covered(kept, live):
+            return kept
+        delta = {m: tuple(a - b for a, b in zip(row, current.get(m, (0, 0, 0, 0))))
+                 for m, row in old.items()}
+        if any(sum(column) < 0 for column in zip(*delta.values())):
+            return kept
+
+        # Some legacy migrations booked part of a named model as "unknown".
+        # Keep the recorded attribution. Reconcile only the monetary difference
+        # through that existing anonymous balance, never subtract/clamp tokens.
+        overlaps = {m for m, diff in delta.items() if min(diff) < 0}
+        prices = {}
+        if overlaps:
+            if "unknown" not in delta or "unknown" in overlaps:
+                return kept
+            pool = tuple(map(sum, zip(delta["unknown"], *(delta[m] for m in overlaps))))
+            if min(pool) < 0 or pool[3] > pool[2]:
+                return kept
+            prices["unknown"] = base("unknown", pool) - math.fsum(base(m, delta[m]) for m in overlaps)
+        for model, diff in delta.items():
+            if model not in prices:
+                prices[model] = base(model, diff) if any(diff[:3]) else 0.0
+            prices[model] += live["models"].get(model, {}).get("cost", 0.0)
+        if any(not math.isfinite(v) or v < 0 for v in prices.values()):
+            return kept
+        cost = math.fsum(prices.values())
+        if (_ledger_same(kept.get("cost"), cost)
+                and all(_ledger_same(kept["models"][m].get("cost"), v) for m, v in prices.items())
+                and _ledger_same(kept.get("tier_usage"), live["tier_usage"])):
+            return kept
+        models = {m: dict(row, cost=prices[m]) for m, row in kept["models"].items()}
+        return dict(kept, models=models, cost=cost, tier_usage=live["tier_usage"])
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        # Missing or malformed evidence never justifies changing a historical bill.
+        return kept
+
+
+def _codex_display_tiers(day):
+    """Don't show more charges against a named model than that model retained."""
+    tiers = day.get("tier_usage", {})
+    if not tiers or "unknown" not in day.get("models", {}):
+        return tiers or {}
+    result = tiers
+    for model, rows in tiers.items():
+        usage = day["models"].get(model, {})
+        tokens = sum(usage.get(k, 0) for k in ("in", "cr", "out"))
+        if (sum(r["tokens"] for r in rows.values()) <= tokens
+                and math.fsum(r["cost"] for r in rows.values()) <= usage.get("cost", 0) + 1e-9):
+            continue
+        # Historical unknown-model overlap. Preserve the original evidence in
+        # the ledger. Only expose tiers that fit, leaving the rest unattributed.
+        if result is tiers:
+            result = dict(tiers)
+        known = {k: v for k, v in rows.items() if k.partition(":")[0] != "unknown"}
+        if (sum(r["tokens"] for r in known.values()) < tokens
+                and math.fsum(r["cost"] for r in known.values()) <= usage.get("cost", 0)):
+            result[model] = known
+        else:
+            result.pop(model, None)
+    return result
+
+
 def _format_codex_models(bucket):
     """One model row, with each distinct speed/context and its own unit prices."""
     models = bucket.get("models", {})
     rows = _format_token_models(models, price_model=_codex_price_model)
     representatives = _model_merge_representatives(models)
     grouped = {}
-    for model, stats in bucket.get("tier_usage", {}).items():
+    for model, stats in _codex_display_tiers(bucket).items():
         mid = _model_identity_id(representatives.get(model, model))
         grouped[mid] = _ledger_values(grouped.get(mid, {}), stats)
     for row in rows:
@@ -5983,6 +6552,8 @@ def _reprice_codex_event_caches(file_cache, changed_models, multipliers=None):
     for file_path, entry in file_cache.items():
         if not _cached_entry_has_pricing_change(entry, changed_models):
             continue
+        # A per-file reprice may have reconstructed overlapping responses.
+        entry.pop("page_group_checked", None)
         scaled = _scale_codex_cached_days(entry, changed_models, multipliers)
         if scaled:
             changed = True
@@ -6115,6 +6686,125 @@ def _codex_merge_split_day(previous, row):
     return _ledger_values(previous or {}, row)
 
 
+def _codex_add_source_day(sources, identity, dk, row):
+    source_days = sources.setdefault(identity, {})
+    snapshot = _codex_merge_split_day(source_days.get(dk), row)
+    snapshot["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
+    snapshot["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
+    source_days[dk] = snapshot
+
+
+def _codex_same_breakdown(a, b):
+    """Require all four counters, the 24 hours and every model, independent of repricing."""
+    def fields(day):
+        return (tuple(day.get(k, 0) for k in ("in", "cached", "out", "reason")),
+                day.get("hours"),
+                {m: tuple(v.get(k, 0) for k in ("in", "cr", "cw", "out", "reason"))
+                 for m, v in (day.get("models") or {}).items()})
+    return len(a.get("hours") or []) == 24 and fields(a) == fields(b)
+
+
+def _codex_replay_evidence(files, path, day):
+    """Recheck that the retained, original request is still counted, not just cached."""
+    entry = files[path]
+    fork = entry.get("fork_replay")
+    parent = entry.get("forked_from_id")
+    if not parent:
+        return []
+    if fork:
+        start, stop = fork["start"], fork["end"]
+        head = list(_iter_codex_cached_events(path, start, stop - start))
+        if len(head) != stop - start or stop > entry["drop_count"]:
+            return []
+    else:
+        first = _codex_review_head(path, entry)
+        head = [first] if first and _codex_initial_notification(path, first) else []
+    if not head or any(len(row) < 13 or row[1] != day or row[12] or not _codex_event_key(row) for row in head):
+        return []
+    for other, source in files.items():
+        if (other == path or not source.get("days")
+                or source.get("session_id") == entry.get("session_id")):
+            continue
+        if fork:
+            if source.get("session_id") != parent:
+                continue
+        elif source.get("forked_from_id") != parent or not source.get("response_ids"):
+            continue
+        skip = source.get("drop_count", 0)
+        index = 0
+        for row in _iter_codex_cached_events(other, skip, source["event_count"] - skip):
+            if len(row) < 13 or (not fork and (not row[12] or row[11] != "codex-auto-review")):
+                continue
+            if (_codex_event_key(row) != _codex_event_key(head[index])
+                    or row[1] not in source["days"] or _codex_is_reserve_model(row[11])
+                    or parse_ts(row[0]).timestamp() >= parse_ts(head[index][0]).timestamp()):
+                index = 0
+                continue
+            index += 1
+            if index == len(head):
+                return head
+    return []
+
+
+def _codex_repair_compacted_replays(files, main):
+    """A compacted day may still include confirmed replays as anonymous history.
+
+    Never replace a high-water day on a partial match. Ordinary deleted logs,
+    unpriced history and any concurrent ledger change must survive the upgrade.
+    """
+    stored = _load_ledger()["tools"].get("codex", {})
+    candidates = {}
+    for path, entry in files.items():
+        fork = entry.get("fork_replay")
+        day = fork["day"] if fork else entry.get("review_replay_day")
+        if (not day or not entry.get("drop_count") or day not in stored
+                or "_sources" in stored[day] or (not fork and not entry.get("first_keys"))):
+            continue
+        candidates.setdefault(day, []).append(path)
+    if not candidates:
+        return
+    live = {}
+    for days in main.values():
+        for day, row in days.items():
+            if day in candidates:
+                live.setdefault(day, []).append(row)
+    for day, rows in live.items():
+        old = stored[day]
+        excess = old.get("in", 0) + old.get("out", 0) - sum(
+            r.get("in", 0) + r.get("out", 0) for r in rows)
+        if excess <= 0:
+            continue
+        # Rule out unrelated retained history without opening any sidecars.
+        predicted = 0
+        for path in candidates[day]:
+            entry = files[path]
+            if entry.get("fork_replay"):
+                predicted += entry["fork_replay"]["tokens"]
+            else:
+                key = entry["first_keys"][0]
+                predicted += key[4] + key[6]
+        if predicted != excess or _ledger_record_version(old) > _CODEX_ACCOUNTING_VERSION:
+            continue
+        replay = {}
+        for path in candidates[day]:
+            try:
+                evidence = _codex_replay_evidence(files, path, day)
+            except (OSError, ValueError, TypeError, AttributeError, IndexError):
+                break  # A missing or invalid sidecar cannot justify reducing a day.
+            if not evidence:
+                break
+            for event in evidence:
+                _codex_add_event(replay, event)
+        else:
+            actual = {}
+            for row in rows:
+                actual = _ledger_values(actual, row)
+            if replay and _codex_same_breakdown(old, _ledger_values(actual, replay[day])):
+                _LEDGER_CACHE.setdefault("codex_replaced", {})[day] = old
+                stored[day] = actual
+                _ledger_mark_dirty([day])
+
+
 def _codex_split_sources(file_cache):
     main_sources, reserve_sources = {}, {}
     main_sessions, reserve_sessions = {}, {}
@@ -6129,13 +6819,33 @@ def _codex_split_sources(file_cache):
                 if not _codex_day_has_usage(row):
                     continue
                 sessions.setdefault(dk, set()).add(identity)
-                source_days = sources.setdefault(identity, {})
-                snapshot = _codex_merge_split_day(source_days.get(dk), row)
-                snapshot["_accounting_version"] = _CODEX_ACCOUNTING_VERSION
-                snapshot["_ledger_version"] = _CODEX_ACCOUNTING_VERSION
-                source_days[dk] = snapshot
+                _codex_add_source_day(sources, identity, dk, row)
+                if sources is main_sources and entry.get("archive_fork_day") == dk:
+                    kept = _load_ledger()["tools"].get("codex", {}).get(dk, {})
+                    indexed = kept.get("_sources") or {}
+                    if indexed:
+                        prior = indexed.get(_codex_gap_key(identity))
+                        if prior and _codex_preserve_archive(prior, row):
+                            sources[identity][dk] = _codex_reprice_retained(prior, row)
+                        elif not prior and _ledger_token_sum(indexed.get("legacy", {}), "codex"):
+                            # Anonymous history might already include this entire child.
+                            del sources[identity][dk]
         # If the only event on this day was inherited, a previously counted
         # source needs an explicit zero. Missing sources are otherwise retained.
+        fork = entry.get("fork_replay")
+        if fork and fork["day"] not in main_sources.get(identity, {}):
+            start, stop, dk = fork["start"], fork["end"], fork["day"]
+            kept = _load_ledger()["tools"].get("codex", {}).get(dk, {})
+            source = (kept.get("_sources") or {}).get(hashlib.sha256(identity.encode()).hexdigest(), {})
+            if source.get("in") and len(entry.get("dedupe_peers") or ()) == 1:
+                inherited = {}
+                for event in _iter_codex_cached_events(path, start, stop - start):
+                    _codex_add_event(inherited, event)
+                if dk in inherited and _codex_same_breakdown(source, inherited[dk]):
+                    main_sources.setdefault(identity, {})[dk] = {
+                        "_accounting_version": _CODEX_ACCOUNTING_VERSION,
+                        "_ledger_version": _CODEX_ACCOUNTING_VERSION,
+                    }
         dk = entry.get("review_replay_day")
         if dk and dk not in main_sources.get(identity, {}):
             kept = _load_ledger()["tools"].get("codex", {}).get(dk, {})
@@ -6151,9 +6861,253 @@ def _codex_split_sources(file_cache):
     return main_sources, reserve_sources, main_sessions, reserve_sessions
 
 
+def _codex_gap_key(sid):
+    return hashlib.sha256(str(sid).encode()).hexdigest()
+
+
+_CODEX_GAP_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _codex_page_ordinal(entry):
+    """Only a known first page or a same-thread continuation establishes a slot."""
+    if "history_base" not in entry or entry.get("forked_from_id"):
+        return None
+    base = entry["history_base"]
+    if base is None:
+        return 0
+    if isinstance(base, dict) and base.get("thread_id") == entry.get("session_id"):
+        ordinal = base.get("end_ordinal_exclusive")
+        if type(ordinal) is int and 0 < ordinal < 2**63:
+            return ordinal
+    return None
+
+
+def _codex_legacy_gap_key(event, ordinal):
+    # No response ID in old token_count pages. Require the complete cumulative
+    # AND incremental counters. Same counts in unrelated sessions never match.
+    key = _codex_event_key(event)
+    if key and any(event[6:9]) and all(type(n) is int and 0 <= n < 2**63 for n in key):
+        if all(total >= inc for total, inc in zip(key[:4], key[4:])):
+            return _codex_gap_key(("legacy-page", ordinal, key))
+    return None
+
+
+def _codex_valid_gap(event, rid, cutoff, latest):
+    """Reject corrupt optional evidence before it can partially mutate a day."""
+    if not (isinstance(event, list) and 13 <= len(event) <= 17
+            and isinstance(rid, str) and _CODEX_GAP_DIGEST.fullmatch(rid) and event[12] == rid
+            and isinstance(event[0], str) and isinstance(event[1], str) and cutoff <= event[1] <= latest
+            and isinstance(event[11], str) and len(event[11]) <= 512
+            and all(v is None or (type(v) is int and 0 <= v < 2**63) for v in event[2:6])
+            and all(type(v) is int and 0 <= v < 2**63 for v in event[6:10])
+            and all(v is None or (type(v) in (int, float) and 0 <= v < 2**63)
+                    for v in event[13:15])
+            and (len(event) < 16 or event[15] is None or isinstance(event[15], str))):
+        return False
+    # Only local gap records have a numeric page ordinal in slot 16. Route
+    # metadata on live events is never copied into a gap.
+    if len(event) == 17 and not (type(event[16]) is int and 0 <= event[16] < 2**63
+                                 and rid == _codex_legacy_gap_key(event, event[16])):
+        return False
+    try:
+        return date.fromisoformat(event[1]).isoformat() == event[1]
+    except ValueError:
+        return False
+
+
+def _codex_pending_page(removed, day, path, entry):
+    # Only the last completed, deduplicated day. Do not revive quota or session state.
+    if (not isinstance(day, str) or not entry.get("canonical") or not entry.get("session_id")
+            or entry.get("accounting_version") != _CODEX_ACCOUNTING_VERSION
+            or entry.get("parser_version") != _CODEX_PARSER_VERSION):
+        return
+    snapshot = (entry.get("days") or {}).get(day)
+    if snapshot and not (entry.get("forked_from_id") and "codex-auto-review" in snapshot.get("models", {})):
+        removed[path] = {"session_id": entry["session_id"], "days": {day: snapshot}}
+
+
+def _codex_displaced_events(displaced, path, entry, remaining=None):
+    """Read the previous sidecar before a page is removed or rewritten."""
+    if (not entry or not entry.get("canonical") or not entry.get("session_id")
+            or entry.get("parser_version") != _CODEX_PARSER_VERSION
+            or entry.get("accounting_version") != _CODEX_ACCOUNTING_VERSION):
+        return
+    lost = set(entry.get("response_ids") or ()).difference(remaining or ())
+    # A rewrite of an existing page may be a correction. Only retain ID-less
+    # events when a previously observed page of a multi-page session vanishes.
+    ordinal = (_codex_page_ordinal(entry) if remaining is None
+               and len(entry.get("dedupe_peers") or ()) > 1
+               and not entry.get("all_responses_indexed") else None)
+    if not lost and ordinal is None:
+        return
+    cutoff = (date.today() - timedelta(days=_LEDGER_SOURCES_RETAIN_DAYS)).isoformat()
+    days = {dk for dk in (entry.get("days") or {}) if dk >= cutoff}
+    if not days:
+        return
+    latest = (date.today() + timedelta(days=1)).isoformat()
+    skip = entry.get("drop_count", 0)
+    try:
+        # The deduper has already removed inherited prefixes and review replays.
+        events = _iter_codex_cached_events(path, skip, entry["event_count"] - skip)
+        rows = []
+        for event in events:
+            if not isinstance(event, list) or len(event) <= 12 or event[1] not in days:
+                continue
+            row = event[:16]
+            if row[12] is None and ordinal is not None and row[11] != "codex-auto-review":
+                row[12] = _codex_legacy_gap_key(row, ordinal)
+                row.extend([None] * (16 - len(row)) + [ordinal])
+            elif row[12] not in lost:
+                continue
+            if _codex_valid_gap(row, row[12], cutoff, latest):
+                rows.append(row)
+    except (OSError, KeyError, TypeError, ValueError):
+        return  # A broken sidecar must not prevent a clean reparse.
+    if rows:
+        displaced[path] = (entry["session_id"], rows)
+
+
+def _codex_missing_page_days(rows, paths, files, restored=None):
+    """Prefer live responses, including mirrors with no ID in the file index."""
+    present = set()
+    mirrors = set()
+    legacy = {rid for rid, event in rows.items() if len(event) == 17}
+    live_slots = {_codex_page_ordinal(files[p]) for p in paths
+                  if files[p].get("event_count")} if legacy else set()
+    # A returning page supersedes the whole legacy observation, even if its
+    # corrected numbers or file path differ. Never infer a gap in an ambiguous fork.
+    for rid in tuple(legacy):
+        if rows[rid][16] in live_slots or None in live_slots:
+            del rows[rid]
+            legacy.remove(rid)
+    if not rows:
+        return {}
+    # A matching ID-less snapshot can explain an identified response. The
+    # converse is only valid for an ID-less gap: distinct response IDs may
+    # legitimately have identical counters.
+    legacy_keys = {_codex_event_key(rows[rid]) for rid in legacy}
+    identified_mirrors = set()
+    only_legacy = len(legacy) == len(rows)
+    proof = _codex_gap_key(sorted(legacy)) if legacy else None
+    for path in paths:
+        entry = files[path]
+        ids = entry.get("response_ids") or ()
+        indexed = entry.get("all_responses_indexed")
+        unchanged = proof is not None and entry.get("legacy_gap_checked") == proof
+        if (indexed and not legacy) or (unchanged and (indexed or only_legacy)):
+            present.update(ids)
+            continue
+        # response_ids may include a filtered parent response, or omit a legacy
+        # mirror linked later. Equal counts alone cannot prove full coverage.
+        try:
+            for event in _iter_codex_cached_events(path, limit=entry.get("event_count")):
+                identified = len(event) > 12 and event[12]
+                if identified:
+                    present.add(event[12])
+                if legacy or not identified:
+                    key = _codex_event_key(event)
+                    if identified and key in legacy_keys:
+                        identified_mirrors.add(key)
+                    elif not identified and key is not None:
+                        mirrors.add(key)
+            if legacy and not identified_mirrors and legacy_keys.isdisjoint(mirrors):
+                # Cache only a negative check. Rebuilt on append/rewrite, so
+                # unchanged pages need no additional sidecar reads.
+                entry["legacy_gap_checked"] = proof
+        except (OSError, TypeError, ValueError):
+            return {}  # Do not add an unverified duplicate or discard the evidence.
+    days = {}
+    for rid, event in list(rows.items()):
+        try:
+            if rid in present:
+                if restored is not None:
+                    _codex_add_event(restored, event)
+                del rows[rid]
+            elif (_codex_event_key(event) in mirrors
+                  or rid in legacy and _codex_event_key(event) in identified_mirrors):
+                del rows[rid]
+            else:
+                _codex_add_event(days, event)
+        except (IndexError, KeyError, OverflowError, TypeError, ValueError):
+            del rows[rid]  # One malformed optional record must not hide a live session.
+    return days
+
+
+def _codex_clear_restored_pool(ledger, sid, key, restored, main, reserve):
+    """A returning response can move from Reserve to main, or to a different day.
+
+    Only retire an empty source whose *entire* previous contribution is explained
+    by the very same response IDs. A legacy mirror alone cannot prove the move.
+    """
+    for dk, day in restored.items():
+        for tool, pool, row in zip(("codex", "codex_reserve"), (main, reserve), _codex_split_day(day)):
+            if dk in pool.get(sid, {}) or not _codex_day_has_usage(row):
+                continue
+            stored = ledger["tools"].get(tool, {}).get(dk, {})
+            source = (stored.get("_sources") or {}).get(key)
+            if not source or _ledger_record_version(source) != _CODEX_ACCOUNTING_VERSION:
+                continue
+            if (source.get("models", {}).keys() == row["models"].keys() and
+                    all(source.get(k, 0) == row.get(k, 0) for k in ("in", "cached", "out", "reason"))):
+                pool.setdefault(sid, {})[dk] = {"_accounting_version": _CODEX_ACCOUNTING_VERSION,
+                                                "_ledger_version": _CODEX_ACCOUNTING_VERSION}
+
+
+def _codex_restore_pages(displaced, groups, files, removed, pending_day, main, reserve):
+    """Only fill gaps within a session. A whole missing session already has a ledger source."""
+    ledger = _load_ledger()
+    prior = ledger.get("_codex_page_gaps", {})
+    if not prior and not displaced:
+        return
+    cutoff = (date.today() - timedelta(days=_LEDGER_SOURCES_RETAIN_DAYS)).isoformat()
+    latest = (date.today() + timedelta(days=1)).isoformat()
+    gaps = {}
+    if isinstance(prior, dict):
+        for key, rows in prior.items():
+            if not isinstance(rows, dict) or not _CODEX_GAP_DIGEST.fullmatch(key):
+                continue
+            recent = {r: e for r, e in rows.items()
+                      if _codex_valid_gap(e, r, cutoff, latest)}
+            if recent:
+                gaps[key] = recent
+
+    # Recover previous gaps separately. Today's newly removed pages already
+    # contribute their deduplicated totals through _codex_recover_pending_day.
+    for sid in {row["session_id"] for row in removed.values()} - groups.keys():
+        rows = gaps.get(_codex_gap_key(sid))
+        if rows:
+            days = _codex_missing_page_days(rows, (), files)
+            if pending_day in days:
+                removed[("gap", sid)] = {"session_id": sid, "days": {pending_day: days[pending_day]}}
+
+    # Match the scanner's sorted path order when several overlapping pages disappear together.
+    for path in sorted(displaced):
+        sid, events = displaced[path]
+        rows = gaps.setdefault(_codex_gap_key(sid), {})
+        for event in events:
+            rows.setdefault(event[12], event)
+    for sid, paths in groups.items():
+        key = _codex_gap_key(sid)
+        if key not in gaps:
+            continue
+        restored = {}
+        days = _codex_missing_page_days(gaps[key], paths, files, restored)
+        if not gaps[key]:
+            del gaps[key]
+        for dk, day in days.items():
+            for pool, row in zip((main, reserve), _codex_split_day(day)):
+                if _codex_day_has_usage(row):
+                    _codex_add_source_day(pool, sid, dk, row)
+        if restored:
+            _codex_clear_restored_pool(ledger, sid, key, restored, main, reserve)
+    if gaps != prior:
+        ledger["_codex_page_gaps"] = gaps
+        _ledger_mark_dirty()  # Persist the last copy even inside the normal write interval.
+
+
 def _codex_recover_pending_day(removed, day, active, main_sources, reserve_sources):
     """Keep already observed totals when a rollout vanishes during the ledger write delay."""
-    # Never resurrect an archived copy or add deleted pages to a live session.
+    # Partial sessions have already been reconciled by response ID.
     missing = {p: row for p, row in removed.items() if row["session_id"] not in active}
     if not missing:
         return
@@ -6295,7 +7249,7 @@ def _codex_set_event_tier(event, speed):
     return True
 
 
-def _codex_link_segment_mirrors(file_cache):
+def _codex_link_segment_mirrors(file_cache, stable_pages=None):
     """Give dual-written events one response ID across resumed thread segments."""
     groups = {}
     for path, entry in file_cache.items():
@@ -6305,6 +7259,16 @@ def _codex_link_segment_mirrors(file_cache):
     changed_paths = set()
     for paths in groups.values():
         if len(paths) < 2:
+            continue
+        # A parsed or appended file gets a fresh entry, without this marker.
+        # Reuse only a complete set of previously checked, unambiguous pages.
+        peers = sorted(paths)
+        slots = {_codex_page_ordinal(file_cache[p]) for p in paths}
+        paged = None not in slots and len(slots) == len(paths)
+        if (paged and stable_pages is not None and all(
+                file_cache[p].get("page_group_checked") and file_cache[p].get("canonical")
+                and file_cache[p].get("dedupe_peers") == peers for p in paths)):
+            stable_pages.update(paths)
             continue
         # A resumed page can start with usage before it records any settings.
         # Only fill that gap from preceding snapshots belonging to the same thread.
@@ -6328,6 +7292,8 @@ def _codex_link_segment_mirrors(file_cache):
                     if key is not None and response_id:
                         identified.setdefault(key, (response_id, event, path))
         except OSError:
+            for path in paths:
+                file_cache[path].pop("page_group_checked", None)
             continue
 
         for path, events in loaded.items():
@@ -6361,6 +7327,10 @@ def _codex_link_segment_mirrors(file_cache):
         for path in changed_paths.intersection(paths):
             entry = file_cache[path]
             entry["event_cache_size"] = _codex_write_event_cache(path, loaded[path], index_entry=entry)
+            entry.pop("legacy_gap_checked", None)
+        if paged:
+            for path in paths:
+                file_cache[path]["page_group_checked"] = True
     return changed_paths
 
 
@@ -6664,6 +7634,7 @@ def _open_zstd_stream(path):
             continue
         try:
             process = subprocess.Popen([exe, "-dc", "--", path],
+                                       stdin=subprocess.DEVNULL, env=_child_env(),
                                        stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, **_NO_WINDOW)
         except OSError:
@@ -7458,6 +8429,9 @@ def scan_codex(bounds, cache, local_only=False):
 
     cur_file, cur_mtime = None, -1.0
     stale = set(fc.keys())
+    displaced = {}
+    pending_day = cache.get("_codex_pending_day")
+    removed = {}
     dedupe_paths = set()
     active_root = os.path.realpath(CODEX_DIR) if os.path.isdir(CODEX_DIR) else None
     next_checkpoint = _time.monotonic() + _CODEX_SCAN_CHECKPOINT_INTERVAL
@@ -7504,7 +8478,8 @@ def scan_codex(bounds, cache, local_only=False):
                     and entry.get("parser_version") == _CODEX_PARSER_VERSION
                     and entry.get("accounting_version") == _CODEX_ACCOUNTING_VERSION):
                 old_offset = int(entry.get("parsed_size", 0) or 0)
-                if (entry.get("file_id") == file_id and old_offset <= complete_offset
+                # A new header after a truncated file must establish the session again.
+                if (entry.get("file_id") == file_id and 0 < old_offset <= complete_offset
                         and entry.get("parsed_guard") == _codex_offset_guard(f, old_offset)
                         and event_cache_ready):
                     append_from = old_offset
@@ -7532,6 +8507,7 @@ def scan_codex(bounds, cache, local_only=False):
                 file_tier = None
                 tier_changes = []
                 response_ids = set()
+                unidentified_response = False
                 pending_responses = []
                 last_legacy_snapshot = None
                 perf_trigger = perf_first = None
@@ -7557,6 +8533,7 @@ def scan_codex(bounds, cache, local_only=False):
                 file_tier = entry.get("active_tier")
                 tier_changes = list(entry.get("tier_changes") or [])
                 response_ids = set(entry.get("response_ids") or [])
+                unidentified_response = entry.get("unidentified_response", False)
                 pending_responses = list(entry.get("pending_responses") or [])
                 last_legacy_snapshot = entry.get("last_legacy_snapshot")
                 perf_trigger, perf_first = (list(entry.get("perf_state") or []) + [None, None])[:2]
@@ -7626,6 +8603,8 @@ def scan_codex(bounds, cache, local_only=False):
                             "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")]
                         raw_id = payload.get("response_id")
                         response_id = hashlib.sha256(str(raw_id).encode()).hexdigest() if raw_id else None
+                        if not response_id:
+                            unidentified_response = True
                         if response_id and response_id in response_ids:
                             continue
                         if response_id:
@@ -7639,6 +8618,10 @@ def scan_codex(bounds, cache, local_only=False):
                             prior_events = events
                             if not prior_events and append_from is not None:
                                 prior_events = list(_iter_codex_cached_events(f))
+                                if (entry.get("fork_replay") or {}).get("end") == len(prior_events):
+                                    # The final notification is now a real child response.
+                                    entry.pop("fork_replay")
+                                    dedupe_paths.add(f)
                             if (response_id and prior_events
                                     and list(prior_events[-1][2:10]) == snapshot_key):
                                 prior_events[-1][12] = response_id
@@ -7683,6 +8666,8 @@ def scan_codex(bounds, cache, local_only=False):
                                 if _codex_backfill_reserve_mirror(f, events, entry, mirror):
                                     dedupe_paths.add(f)
                     rl = (o.get("payload") or {}).get("rate_limits")
+                    if not isinstance(rl, dict):
+                        rl = None  # Optional quota metadata must not drop a real token event.
                     if ts and rl:
                         if rl.get("limit_id") == "codex":
                             _codex_record_week_peak(week_peaks, rl, int(ts.timestamp()))
@@ -7743,6 +8728,12 @@ def scan_codex(bounds, cache, local_only=False):
                 continue
 
             if append_from is None:
+                if entry:
+                    if entry.get("session_id") != session_id:
+                        _codex_pending_page(removed, pending_day, f, entry)
+                        _codex_displaced_events(displaced, f, entry)
+                    else:
+                        _codex_displaced_events(displaced, f, entry, response_ids if events else None)
                 metadata = _codex_event_metadata(events)
                 event_cache_size = _codex_write_event_cache(f, events, index_entry=metadata)
                 deduped_days = {}
@@ -7795,6 +8786,9 @@ def scan_codex(bounds, cache, local_only=False):
                 "accounting_version": _CODEX_ACCOUNTING_VERSION,
                 "routing_v": 2, "has_routes": has_routes,
                 "response_ids": sorted(response_ids), "pending_responses": pending_responses,
+                "all_responses_indexed": (len(response_ids) == metadata["event_count"]
+                                          and (append_from is None or entry.get("all_responses_indexed", False))
+                                          and all(event[12] for event in events)),
                 "last_legacy_snapshot": last_legacy_snapshot,
                 "perf_state": [perf_trigger, perf_first],
                 # 整份解析过的才带全了计时；只续读过新增部分的，旧事件还没有
@@ -7816,6 +8810,10 @@ def scan_codex(bounds, cache, local_only=False):
             # or removed. Recheck the head if the next record adds an identity.
             if append_from is not None and entry.get("review_replay_day"):
                 fc[f]["review_replay_day"] = entry["review_replay_day"]
+            if unidentified_response:
+                fc[f]["unidentified_response"] = True
+            if append_from is not None and entry.get("fork_replay"):
+                fc[f]["fork_replay"] = entry["fork_replay"]
             if has_routes and append_from is not None and entry.get("route_log_sig"):
                 fc[f]["route_log_sig"] = entry["route_log_sig"]
                 if entry.get("route_pending") or len(response_ids) != len(entry.get("response_ids", ())):
@@ -7829,21 +8827,24 @@ def scan_codex(bounds, cache, local_only=False):
                 _save_scan_cache(cache)
                 next_checkpoint = _time.monotonic() + _CODEX_SCAN_CHECKPOINT_INTERVAL
 
-    pending_day = cache.get("_codex_pending_day")
-    removed = {}
-    for p in stale:
-        old = fc.pop(p, None)
-        if (isinstance(pending_day, str) and isinstance(old, dict) and old.get("canonical")
-                and old.get("session_id") and old.get("accounting_version") == _CODEX_ACCOUNTING_VERSION
-                and old.get("parser_version") == _CODEX_PARSER_VERSION):
-            # Only the last completed, deduplicated day. Do not revive quota or session state.
-            day = (old.get("days") or {}).get(pending_day)
-            if day and not (old.get("forked_from_id") and "codex-auto-review" in (day.get("models") or {})):
-                removed[p] = {"session_id": old["session_id"], "days": {pending_day: day}}
-        _codex_remove_event_cache(p)
+    if stale:
+        active = {row.get("session_id") for p, row in fc.items()
+                  if p not in stale and isinstance(row, dict)}
+        gaps = _load_ledger().get("_codex_page_gaps")
+        for p in stale:
+            old = fc.pop(p)
+            if isinstance(old, dict):
+                _codex_pending_page(removed, pending_day, p, old)
+                sid = old.get("session_id")
+                # Avoid opening every sidecar when entire single-file sessions disappear.
+                if (sid in active or len(old.get("dedupe_peers") or ()) > 1
+                        or (isinstance(gaps, dict) and _codex_gap_key(sid) in gaps)):
+                    _codex_displaced_events(displaced, p, old)
+            _codex_remove_event_cache(p)
         cache["_dirty"] = True
 
-    linked_paths = _codex_link_segment_mirrors(fc)
+    stable_pages = set()
+    linked_paths = _codex_link_segment_mirrors(fc, stable_pages)
     if linked_paths:
         dedupe_paths.update(linked_paths)
     routed_paths = _codex_backfill_routed_events(cache)
@@ -7909,7 +8910,7 @@ def scan_codex(bounds, cache, local_only=False):
                 entry["dedupe_peers"] = peers
                 dedupe_paths.add(path)
                 cache["_dirty"] = True
-        if len(paths) > 1:
+        if len(paths) > 1 and (not stable_pages.issuperset(paths) or not dedupe_paths.isdisjoint(paths)):
             seen = set()
             for path in paths:
                 shared_seen[path] = seen
@@ -7936,6 +8937,11 @@ def scan_codex(bounds, cache, local_only=False):
             entry["deduped_days"] = deduped_days
             cache["_dirty"] = True
 
+    if _codex_archive_forks(canonical_fc, session_groups):
+        cache["_dirty"] = True
+    if _codex_fork_replays(canonical_fc, session_groups):
+        cache["_dirty"] = True
+
     for f, entry in fc.items():
         days = entry.get("deduped_days", {}) if f in canonical_fc else {}
         if entry.get("days") != days:
@@ -7954,13 +8960,17 @@ def scan_codex(bounds, cache, local_only=False):
         return ks
 
     main_sources, reserve_sources, main_sessions, reserve_sessions = _codex_split_sources(canonical_fc)
+    _codex_restore_pages(displaced, session_groups, canonical_fc, removed, pending_day,
+                         main_sources, reserve_sources)
     _codex_migrate_mixed_ledger(main_sources, reserve_sources)
     if removed:
         _codex_recover_pending_day(removed, pending_day, session_groups, main_sources, reserve_sources)
 
+    _codex_repair_compacted_replays(canonical_fc, main_sources)
+    archive_days = {e["archive_fork_day"] for e in canonical_fc.values() if e.get("archive_fork_day")}
     # Preserve scanner day order for floating-point sums. All counters are already in the sources.
     merged_days = ledger_reconcile("codex", dict.fromkeys(main_sessions, {}), main_sources,
-                                   normalized_totals=True)
+                                   normalized_totals=True, archive_days=archive_days)
     merged_reserve_days = ledger_reconcile(
         "codex_reserve", dict.fromkeys(reserve_sessions, {}), reserve_sources, normalized_totals=True)
 
@@ -7985,7 +8995,7 @@ def scan_codex(bounds, cache, local_only=False):
                 bucket["cost"] += day.get("cost", 0.0)
                 bucket["sessions"].update(sessions.get(dk, ()))
                 if day.get("tier_usage"):
-                    bucket["tier_usage"] = _ledger_values(bucket.get("tier_usage", {}), day["tier_usage"])
+                    bucket["tier_usage"] = _ledger_values(bucket.get("tier_usage", {}), _codex_display_tiers(day))
                 for model, usage in (day.get("models") or {}).items():
                     _add_model_usage(
                         bucket["models"], model, usage.get("in", 0),
@@ -8035,7 +9045,11 @@ def scan_codex(bounds, cache, local_only=False):
     # live_updated 只在 if live 分支内有定义,先在外面兜底。
     limits_updated = _iso_to_epoch(selected_limits_ts)
     live = None if local_only else fetch_codex_live_limits()
-    if live and _codex_live_snapshot_is_current(live[2], selected_limits_ts):
+    # A resumed log can have a new timestamp but only expired or malformed windows.
+    # Fall back to the account snapshot as a whole, keeping its real observation time.
+    if live and (_codex_live_snapshot_is_current(live[2], selected_limits_ts)
+                 or (not _codex_snapshot_has_reading(latest_limits, limits_updated)
+                     and _codex_snapshot_has_reading(live[0], limits_updated))):
         latest_limits, live_plan, live_updated = live
         # The selected reading may be from a different account. Never
         # attach a previous log's plan to an unlabelled live window.
@@ -8051,7 +9065,7 @@ def scan_codex(bounds, cache, local_only=False):
             latest_limits = {**latest_limits, name: five}
             limits_updated = min(limits_updated, int(observed))
 
-    # 窗口翻篇后本机又消耗了多少 —— 用来区分「确实回满了」和「读数已经失真」。
+    # 本机消耗仅供统计。其他设备可能已经使用额度，不能由本机零用量推算余额。
     # now_epoch=0 让映射函数只做槽位归类,不触发过期处理。
     slots = _codex_quota_values(latest_limits, now_epoch=0)
     limits_consumed = {
@@ -8074,13 +9088,12 @@ def scan_codex(bounds, cache, local_only=False):
 
     reserve_quota = None
     if reserve_limits:
-        r_primary = (reserve_limits.get("primary") or {})
+        r_primary = reserve_limits.get("primary")
+        if not isinstance(r_primary, dict):
+            r_primary = {}
         is_week = r_primary.get("window_minutes") == 7 * 24 * 60
         pct_key, reset_key = ("pw", "rw") if is_week else ("p5", "r5")
-        initial = _codex_quota_values(reserve_limits, now_epoch=0)
-        consumed = _codex_used_since(merged_reserve_days, initial[reset_key])
-        normalized = _codex_quota_values(
-            reserve_limits, consumed={pct_key: consumed})
+        normalized = _codex_quota_values(reserve_limits)
         reserve_quota = {
             "used_percent": normalized[pct_key],
             "resets_at": normalized[reset_key],
@@ -8106,8 +9119,7 @@ def _codex_used_since(days, since_epoch):
     """since_epoch 之后本机消耗的 codex token;拿不到就返回 None。
 
     账本里 in 已含 cached,所以口径是 in+out(与 hours 一致)。起始那天按 hours[24]
-    从重置小时切起;宁可把重置那个整点全算进来,也不要漏报消耗——漏报会让一份
-    已经失真的额度读数被当成"还满着"。
+    从重置小时切起，包含重置所在的完整小时，仅作本机统计。
     """
     if not isinstance(days, dict) or not since_epoch:
         return None
@@ -8133,10 +9145,12 @@ def _codex_used_since(days, since_epoch):
 def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
     """Map Codex rate-limit slots by duration; primary/secondary roles can change.
 
-    consumed = {"p5": n, "pw": n}:该窗口 resets_at 之后本机又消耗了多少 token。
+    The legacy consumed argument cannot establish the balance of an account-wide window.
     """
     values = {"p5": None, "pw": None, "r5": None, "rw": None,
               "p5_stale": False, "pw_stale": False}
+    if not isinstance(limits, dict):
+        return values
     for slot_name in ("primary", "secondary"):
         slot = (limits or {}).get(slot_name) or {}
         if not isinstance(slot, dict) or not slot:
@@ -8144,12 +9158,18 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
         minutes = slot.get("window_minutes")
         if minutes in _CODEX_MONTH_MINUTES and not _codex_is_reserve_limits(limits):
             continue
+        used = _provider_number(slot.get("used_percent"))
+        reset = _provider_number(slot.get("resets_at"))
+        if used is None or not 0 <= used <= 100:
+            continue
+        if slot.get("resets_at") is not None and (reset is None or not 1 <= reset < 253402300800):
+            continue
         # Older logs use primary=5h and secondary=7d. Newer plans may expose
         # the 7d window as primary with no secondary, so duration is canonical.
         is_week = minutes == 7 * 24 * 60 or (minutes is None and slot_name == "secondary")
         pct_key, reset_key = ("pw", "rw") if is_week else ("p5", "r5")
-        values[pct_key] = slot.get("used_percent")
-        values[reset_key] = slot.get("resets_at")
+        values[pct_key] = used
+        values[reset_key] = int(reset) if reset is not None else None
 
     now_epoch = now_epoch if now_epoch is not None else int(datetime.now().timestamp())
     monthly = _codex_monthly_quota(limits, now_epoch, updated)
@@ -8164,13 +9184,8 @@ def _codex_quota_values(limits, now_epoch=None, consumed=None, *, updated=None):
                     and not -300 <= now_epoch - updated <= _QUOTA_EXHAUSTED_RECHECK_TTL):
                 values[f"{pct_key}_stale"] = True
             continue
-        # 窗口已经翻篇。此后一个 token 都没用 = 确实回满了;用过 = 这份读数已经
-        # 失真,标出来让界面说"已过期"。谎报满额比承认不知道危险得多(issue #63)。
-        if (consumed or {}).get(pct_key) == 0:
-            values[pct_key] = 0.0
-            values[reset_key] = None
-        elif values[pct_key] is not None:
-            values[f"{pct_key}_stale"] = True
+        # Retain the deadline so the UI can show “已重置” without inventing a 100% balance.
+        values[f"{pct_key}_stale"] = True
     return values
 
 
@@ -10018,7 +11033,7 @@ def fetch_grok_live_quota():
         # urllib copies regular headers to redirects. Keep the credential in the
         # initial-request-only header set and reject any redirected response.
         req.add_unredirected_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=3) as res:
+        with _no_redirect_opener().open(req, timeout=3) as res:
             final_url = res.geturl() if hasattr(res, "geturl") else _GROK_LIVE_BILLING_URL
             if final_url != _GROK_LIVE_BILLING_URL:
                 return fallback
@@ -11772,11 +12787,13 @@ def _grok_bot_helper_path():
         try:
             # Version 4 adds the resolver. Older apps must never be launched with
             # an unknown argument (which could open their normal UI).
-            version = subprocess.run([app, "--grok-bot-helper-version"],
+            env = _child_env("TOKEI_GROK_BOT_PERSISTENT_HELPER", "TOKEI_GROK_BOT_BUNDLED_HELPER",
+                             "TOKEI_GROK_BOT_AUTH_MARKER")
+            version = subprocess.run([app, "--grok-bot-helper-version"], env=env,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
             if version.returncode != 0 or int(version.stdout.strip()) < 4:
                 return None
-            resolved = subprocess.run([app, "--grok-bot-resolve-helper"],
+            resolved = subprocess.run([app, "--grok-bot-resolve-helper"], env=env,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
             result = json.loads(resolved.stdout) if resolved.returncode == 0 else {}
             if not isinstance(result, dict) or result.get("blocked") is not False:
@@ -12161,9 +13178,11 @@ def _grok_bot_helper_start(marker, *, quota_only=False):
                 args.extend(["--since", str(since)])
             process = subprocess.Popen(args, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=_network_child_env("TOKEI_WINDOWS_STATE_DIR", "TOKEI_GROK_BOT_SECRETS",
+                                       "TOKEI_GROK_BOT_AUTH_MARKER"),
                 creationflags=0x08000000, close_fds=True)
         else:
-            environment = os.environ.copy()
+            environment = _network_child_env("TOKEI_GROK_BOT_SECRETS")
             if sys.platform == "darwin":
                 if _grok_bot_authorization_generation() is None:
                     return False, False
@@ -12591,16 +13610,12 @@ def _zed_connection_settings(settings):
     credentials = credentials.strip() if isinstance(credentials, str) and credentials.strip() else None
     server = server.strip().rstrip("/") if isinstance(server, str) and server.strip() else "https://zed.dev"
     service = credentials or server
-    trusted = server in {"https://zed.dev", "https://staging.zed.dev"}
-    if not trusted and credentials and credentials.rstrip("/") != server:
+    # A token supplied by the desktop keychain is scoped to Zed Cloud. A
+    # settings file must never be able to choose a different recipient.
+    trusted = {"https://zed.dev", "https://staging.zed.dev", "https://cloud.zed.dev"}
+    if server not in trusted or (service != "zed-preview-key" and service.rstrip("/") not in trusted):
         return None
-    from urllib.parse import urlsplit
-    parsed = urlsplit(server)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password \
-            or parsed.query or parsed.fragment:
-        return None
-    api_base = "https://cloud.zed.dev" if trusted else server
-    return {"service": service, "api_url": api_base + "/client/users/me"}
+    return {"service": service, "api_url": "https://cloud.zed.dev/client/users/me"}
 
 
 def _load_zed_connection_settings(path=None):
@@ -13492,8 +14507,9 @@ def _windows_powershell(script, timeout=10):
     command = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script
     try:
         result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-            capture_output=True, timeout=timeout, check=False, **_NO_WINDOW)
+            [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell",
+                          "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, timeout=timeout, check=False, env=_child_env(), **_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout.decode("utf-8", errors="replace")
@@ -13787,7 +14803,7 @@ def _antigravity_running_processes(now_epoch=None):
         try:
             output = subprocess.run(
                 ["/bin/ps", "-ax", "-o", "pid=,command="],
-                capture_output=True, text=True, timeout=2, check=False).stdout
+                capture_output=True, text=True, timeout=2, check=False, env=_child_env()).stdout
         except (OSError, subprocess.SubprocessError):
             return []
     daemons = _antigravity_daemon_credentials()
@@ -13846,7 +14862,7 @@ def _antigravity_listening_ports(pid):
     try:
         result = subprocess.run(
             [lsof, "-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", str(pid)],
-            capture_output=True, text=True, timeout=2, check=False)
+            capture_output=True, text=True, timeout=2, check=False, env=_child_env())
     except (OSError, subprocess.SubprocessError):
         return []
     return sorted({int(value) for value in re.findall(r":(\d+)\s+\(LISTEN\)", result.stdout)})
@@ -15590,6 +16606,275 @@ def _qoder_ide_ranges(bounds, entry):
         B[k]["sub_agents"] = len(sub_agent_sets[k])
 
     return {"ranges": B, "model": entry.get("model")}
+
+
+# Qoder Enterprise: separate, opt-in member billing. This is never inferred
+# from token_info, never added to the device ledger or published to peers.
+_QODER_IDE_PROFILE = os.path.join(LOCALAPPDATA if _IS_WINDOWS else os.path.join(HOME, ".config"),
+                                  "tokei", "qoder-ide-usage.json")
+_QODER_IDE_INTERVAL = 30 * 60
+_QODER_IDE_HOSTS = {"global": "api.qoder.com", "cn": "api.qoder.com.cn"}
+
+
+def _qoder_cache_json(path):
+    # The largest file holds one number per day. Reject pipes, links and
+    # unbounded input on the foreground path even if the cache is damaged.
+    import stat
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 512 * 1024:
+            return {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as f:
+            if not os.path.samestat(info, os.fstat(f.fileno())):
+                return {}
+            data = json.loads(f.read(512 * 1024 + 1))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _qoder_profile_stamp(info):
+    import stat
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 16384
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not _IS_WINDOWS and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in (0o400, 0o600))):
+        return None
+    # No secret in the foreground collector. Changing/removing the profile
+    # immediately invalidates the previous member's cached display.
+    # Windows Python 3.12 can return creation time for lstat().st_ctime_ns
+    # and change time for fstat().st_ctime_ns after an in-place profile edit.
+    # Use the explicit creation field on both paths. Keep the write time,
+    # file identity, size and the POSIX permission-change check intact.
+    created_or_changed = (getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+                          if _IS_WINDOWS else info.st_ctime_ns)
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, created_or_changed, info.st_size]
+
+
+def _qoder_billing_profile():
+    stamp = _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE))
+    if not stamp or _tokei_config().get("qoder_ide_enabled") is not True:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(_QODER_IDE_PROFILE, flags), "rb") as f:
+        if _qoder_profile_stamp(os.fstat(f.fileno())) != stamp:
+            return None
+        data = json.loads(f.read(16385))
+        if (_qoder_profile_stamp(os.fstat(f.fileno())) != stamp
+                or _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE)) != stamp):
+            return None
+    if not isinstance(data, dict) or data.get("enabled") is not True:
+        return None
+    region, org, member, key = (data.get(k) for k in ("region", "organization_id", "member_id", "api_key"))
+    if (set(data) != {"enabled", "region", "organization_id", "member_id", "api_key"}
+            or not isinstance(region, str) or region not in _QODER_IDE_HOSTS
+            or not all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s)
+                       for s in (org, member))
+            or not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,4096}", key)):
+        return None
+    return stamp, region, org, member, key
+
+
+class _QoderPageLimit(ValueError):
+    """The requested interval has more records than the bounded worker can read."""
+
+
+def _qoder_ide_events(profile, start, end, deadline, pages):
+    """Read a complete inclusive interval. Never publish a page prefix."""
+    from decimal import Decimal
+    from urllib.parse import urlencode
+    stamp, region, org, member, key = profile
+    if not 0 <= end - start < 7 * 86400000:
+        raise ValueError("invalid interval")
+    url = f"https://{_QODER_IDE_HOSTS[region]}/v1/organizations/{org}/members/{member}/usage-events"
+    query = {"sources": "IDE", "startDate": start, "endDate": end, "maxResults": 100}
+    seen, events = set(), {}
+    for _ in range(pages):
+        remaining = deadline - _time.monotonic()
+        if (remaining <= 0 or _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE)) != stamp
+                or _tokei_config().get("qoder_ide_enabled") is not True):
+            raise ValueError("expired billing request")
+        page = _provider_json_request(url + "?" + urlencode(query),
+            headers={"Authorization": "Bearer " + key}, timeout=min(4, remaining),
+            max_bytes=512 * 1024)
+        rows = page.get("usages") if isinstance(page, dict) else None
+        if not isinstance(rows, list) or len(rows) > 100 or page.get("error"):
+            raise ValueError("invalid billing response")
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("source"), str):
+                raise ValueError("invalid billing source")
+            if row["source"] != "IDE":
+                continue
+            event, ts, credits = row.get("eventId"), row.get("timestamp"), row.get("credits")
+            if (row.get("memberId", member) != member
+                    or not isinstance(event, str) or not 0 < len(event) <= 256
+                    or type(ts) is not int or not start <= ts <= end
+                    or type(credits) not in (int, float) or not 0 <= credits <= 1e9):
+                raise ValueError("invalid IDE billing event")
+            finished = parse_ts(row.get("finishAt"))
+            revision = finished.timestamp() if finished and finished.tzinfo else 0
+            record = (ts, Decimal(str(credits)), revision)
+            prev = events.get(event)
+            if prev and (prev[0] != ts or prev[2] == revision and prev[1] != record[1]):
+                raise ValueError("ambiguous IDE event")
+            if not prev or prev[2] < revision:
+                events[event] = record
+        cursor = page.get("nextToken", "")
+        if cursor == "":
+            totals = {}
+            for ts, amount, _ in events.values():
+                day = datetime.fromtimestamp(ts / 1000).date().isoformat()
+                totals[day] = totals.get(day, 0) + amount
+            return {dk: float(total) for dk, total in totals.items()}
+        if not isinstance(cursor, str) or len(cursor) > 4096 or cursor in seen or not rows:
+            raise ValueError("invalid billing cursor")
+        seen.add(cursor)
+        query["nextToken"] = cursor
+    raise _QoderPageLimit("too many billing pages")
+
+
+def _qoder_billing_state(path):
+    state = _qoder_cache_json(path)
+    updated, days = state.get("as_of"), state.get("days")
+    if (type(updated) is not int or not 0 < updated < 2**34
+            or not isinstance(days, dict) or len(days) > 36525):
+        return {}
+    for dk, value in days.items():
+        try:
+            if date.fromisoformat(dk).isoformat() != dk:
+                return {}
+        except ValueError:
+            return {}
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= 1e12):
+            return {}
+    return state
+
+
+def _qoder_ide_refresh():
+    """Called only in a separate, restricted worker. Persist daily totals only."""
+    root = os.path.join(_USER_DIR, "cache", "qoder-ide")
+    fd = _try_update_lock(os.path.join(root, "refresh.lock"))
+    if fd is None:
+        return False
+    try:
+        profile = _qoder_billing_profile()
+        if not profile:
+            return False
+        stamp, region, org, member, _ = profile
+        scope = hashlib.sha256((region + ":" + org + ":" + member).encode()).hexdigest()
+        path = os.path.join(root, scope + ".json")
+        # A valid profile with an unavailable bill is different from opt-out.
+        _atomic_write_json(os.path.join(root, "current.json"), {"stamp": stamp, "scope": scope})
+        state = _qoder_billing_state(path)
+        now = int(_time.time() * 1000)
+        today = datetime.fromtimestamp(now / 1000).date()
+        days = state.get("days", {})
+        deadline = _time.monotonic() + 12
+
+        def fetch(first, last, pages):
+            # Local midnights (including DST); adjacent inclusive API windows
+            # must not share the midnight event.
+            start = int(datetime.combine(first, datetime.min.time()).timestamp()) * 1000
+            stop = datetime.combine(last + timedelta(days=1), datetime.min.time())
+            totals = _qoder_ide_events(profile, start, min(now, int(stop.timestamp()) * 1000 - 1),
+                                       deadline, pages)
+            keys = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
+            # An empty bill may mean unsettled usage. Do not erase a real bill.
+            if any(dk not in totals and days.get(dk) is not None for dk in keys):
+                raise ValueError("missing previously billed day")
+            days.update({dk: totals.get(dk) for dk in keys})
+
+        # A busy member's six-day bill may never fit in four pages. Narrow
+        # subsequent backfills without extra requests or storing page cursors.
+        fetch(today - timedelta(days=1), today, 8)
+        span = state.get("backfill_days", 6)
+        if type(span) is not int or span not in (1, 3, 6):
+            span = 6
+        for age in range(2, 38):
+            end = today - timedelta(days=age)
+            if end.isoformat() in days:
+                continue
+            begin = end
+            for n in range(1, min(span, 38 - age)):
+                day = end - timedelta(days=n)
+                if day.isoformat() in days:
+                    break
+                begin = day
+            try:
+                fetch(begin, end, 4)
+            except _QoderPageLimit:
+                span = max(1, span // 2)
+            except (OSError, ValueError, RuntimeError):
+                pass  # historical page gaps remain explicitly partial
+            break
+        if (_qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE)) != stamp
+                or _tokei_config().get("qoder_ide_enabled") is not True):
+            return False
+        _atomic_write_json(path, {"days": days, "as_of": now // 1000, "backfill_days": span})
+        return True
+    finally:
+        os.close(fd)
+
+
+def _qoder_ide_bills(state, bounds, now):
+    from decimal import Decimal
+    sums, count = {}, {}
+    today = bounds["today"].date()
+    for dk, value in state["days"].items():
+        day = date.fromisoformat(dk)
+        if day > today or value is None:
+            continue
+        for k in classify_date(day, bounds):
+            count[k] = count.get(k, 0) + 1
+            sums[k] = sums.get(k, 0) + Decimal(str(value))
+    result = {}
+    for k, total in sums.items():
+        expected = (1 if k in ("today", "yesterday") else 7 if k == "last_week"
+                    else None if k == "all" else (today - bounds[k].date()).days + 1)
+        result[k] = {"credits": float(total), "partial": count[k] != expected}
+    return {"ranges": result, "as_of": state["as_of"],
+            "stale": not 0 <= now - state["as_of"] < _QODER_IDE_INTERVAL + 120}
+
+
+def _qoder_ide_billing(local_only=False):
+    # Do not touch credentials or launch anything on the normal, unconfigured path.
+    try:
+        stamp = _qoder_profile_stamp(os.lstat(_QODER_IDE_PROFILE))
+        if not stamp or _tokei_config().get("qoder_ide_enabled") is not True:
+            return None
+        now = int(_time.time())
+        root = os.path.join(_USER_DIR, "cache", "qoder-ide")
+        attempt = os.path.join(root, "attempt.json")
+
+        def due():
+            last = _qoder_cache_json(attempt)
+            return last.get("stamp") != stamp or not 0 <= now - last.get("time", 0) < _QODER_IDE_INTERVAL
+
+        if not local_only and due():
+            fd = _try_update_lock(os.path.join(root, "schedule.lock"))
+            if fd is not None:
+                try:
+                    if due():
+                        _atomic_write_json(attempt, {"stamp": stamp, "time": now})
+                        env = {k: os.environ[k] for k in ("HOME", "USERPROFILE", "LOCALAPPDATA",
+                            "SYSTEMROOT", "SystemRoot", "TOKEI_WINDOWS_STATE_DIR", "TZ") if k in os.environ}
+                        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--refresh-qoder-ide"],
+                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=not _IS_WINDOWS,
+                            **_NO_WINDOW)
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+        current = _qoder_cache_json(os.path.join(root, "current.json"))
+        if current.get("stamp") == stamp and re.fullmatch("[a-f0-9]{64}", current.get("scope", "")):
+            state = _qoder_billing_state(os.path.join(root, current["scope"] + ".json"))
+            if not state:
+                return {"ranges": {}, "stale": True}
+            return _qoder_ide_bills(state, range_bounds(), now)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return None
 
 
 # ---------- Hermes ----------
@@ -20018,6 +21303,46 @@ def _trae_cli_usage(row):
     return ts, model, values, 0, key
 
 
+def _trae_cli_root():
+    import stat
+
+    root = os.environ.get("TRAECLI_HOME")
+    if not root:
+        return os.path.join(HOME, ".trae", "cli")
+    # Only the CLI runtime location is relevant. Never expand a relative,
+    # UNC or device path, including an absolute path disguised after "~/".
+    if root.startswith("~/") or (_IS_WINDOWS and root.startswith("~\\")):
+        if root[2:].startswith(("/", "\\")) or _WINDOWS_ABS_PATH.match(root[2:]):
+            return None
+        root = os.path.join(HOME, root[2:])
+    if (not os.path.isabs(root) or root.replace("\\", "/").startswith("//")
+            or ".." in Path(root).parts or (_IS_WINDOWS and not _WINDOWS_ABS_PATH.match(root))):
+        return None
+    path = Path(os.path.normpath(root))
+    if not path.name or path.name.casefold() == ".codex":
+        return None
+    # Both tools use event_msg/token_count. Don't bill the same rollout twice.
+    codex_roots = {os.path.dirname(CODEX_DIR), os.path.dirname(CODEX_ARCHIVED_DIR),
+                   os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")}
+    for key in ("TOKEI_CODEX_DIR", "TOKEI_CODEX_ARCHIVED_DIR"):
+        codex_roots.update(os.path.dirname(_expand_path(p))
+                           for p in os.environ.get(key, "").split(os.pathsep) if p.strip())
+    if str(path).casefold() in {os.path.normpath(os.path.expanduser(p)).casefold() for p in codex_roots}:
+        return None
+    # Validate custom parents from the top down. A link several levels up
+    # could otherwise redirect the scan into a different provider's files.
+    try:
+        base = Path(HOME) if Path(HOME) in path.parents else Path(path.anchor)
+        for part in path.relative_to(base).parts:
+            base /= part
+            st = os.lstat(base)
+            if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+    except (OSError, ValueError):
+        return None
+    return str(path)
+
+
 def _usage_log_directories(tool):
     if tool == "reasonix":
         root = os.environ.get("REASONIX_STATE_HOME") or os.environ.get("REASONIX_HOME")
@@ -20026,9 +21351,12 @@ def _usage_log_directories(tool):
             root = os.path.join(roaming, "reasonix") if os.name == "nt" else os.path.join(HOME, ".reasonix")
         if os.path.isabs(root) and not root.startswith(("//", "\\\\")):
             yield os.path.join(root, "stats")
-    else:
+    elif tool == "trae_cli":
+        root = _trae_cli_root()
+        if not root:
+            return
         for name in ("sessions", "archived_sessions"):
-            yield os.path.join(HOME, ".trae", "cli", name)
+            yield os.path.join(root, name)
 
 
 def _usage_log_files(tool):
@@ -21789,27 +23117,14 @@ def _kimi_ratio_slot(detail):
 
 
 def _kimi_usage_target():
-    from urllib.parse import urlparse, urlunparse
+    # Kimi CLI supports custom inference servers. Reusing its OAuth login for
+    # quota checks is limited to the documented mainland and overseas hosts.
     raw = os.environ.get("KIMI_CODE_BASE_URL", _KIMI_CODE_DEFAULT_BASE_URL).strip()
-    parsed = urlparse(raw)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username \
-            or parsed.password or parsed.query or parsed.fragment:
+    match = re.fullmatch(r"https://(api\.kimi\.(?:com|ai))(?::443)?(?:/coding(?:/v1(?:/usages)?)?)?/?",
+                         raw, re.ASCII | re.IGNORECASE)
+    if not match:
         return None
-    path = parsed.path.rstrip("/")
-    if path.endswith("/usages"):
-        usage_path = path
-    elif path.endswith("/coding/v1"):
-        usage_path = path + "/usages"
-    elif path.endswith("/coding"):
-        usage_path = path + "/v1/usages"
-    else:
-        usage_path = path + "/coding/v1/usages"
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    url = urlunparse(("https", parsed.netloc, usage_path, "", "", ""))
-    return url, parsed.hostname.lower(), port
+    return f"https://{match.group(1).lower()}/coding/v1/usages"
 
 
 def _kimi_live_to_limits(data):
@@ -21915,7 +23230,7 @@ def fetch_kimi_live_limits():
     target = _kimi_usage_target()
     if not target:
         return None
-    usage_url, expected_host, expected_port = target
+    usage_url = target
     auth = _kimi_auth_context()
     token = auth.get("access_token")
     if not token:
@@ -21942,16 +23257,12 @@ def fetch_kimi_live_limits():
             _KIMI_QUOTA_FALLBACK_TTL, auth_key, allow_active_window=True)
     try:
         import urllib.request
-        from urllib.parse import urlparse
         req = urllib.request.Request(usage_url)
         req.add_header("Accept", "application/json")
         req.add_header("User-Agent", "Tokei")
         req.add_unredirected_header("Authorization", "Bearer " + token)
-        with urllib.request.urlopen(req, timeout=3) as res:
-            final_url = urlparse(res.geturl())
-            final_port = final_url.port or 443
-            if final_url.scheme != "https" or final_url.hostname != expected_host \
-                    or final_port != (expected_port or 443):
+        with _no_redirect_opener().open(req, timeout=3) as res:
+            if res.geturl() != usage_url:
                 raise ValueError("unexpected Kimi usage redirect")
             raw = res.read(_KIMI_USAGE_MAX_RESPONSE_BYTES + 1)
         if len(raw) > _KIMI_USAGE_MAX_RESPONSE_BYTES:
@@ -23802,7 +25113,17 @@ def _claude_quota_from_environment(now=None):
     allowed = {
         "q5", "q5_reset", "q7", "q7_reset", "qf", "qf_reset", "q_updated",
     }
-    snapshot = {key: payload[key] for key in allowed if key in payload}
+    snapshot = {}
+    for key in allowed:
+        value = payload.get(key)
+        if value is None:
+            continue
+        if key in ("q5", "q7", "qf"):
+            if type(value) not in (float, int) or not 0 <= value <= 100:
+                return None
+        elif type(value) not in (float, int) or not 0 <= value < 1e11:
+            return None
+        snapshot[key] = value
     if not any(snapshot.get(key) is not None for key in ("q5", "q7", "qf")):
         return None
     return _claude_quota_with_freshness(snapshot, now=now)
@@ -24509,6 +25830,71 @@ def _sync_snapshot_filename(device_id):
     return f"{value}.json"
 
 
+def _sync_reference(kind, value):
+    """Stable pseudonyms for set union after a restore, not a copy of a local path or session ID."""
+    if not isinstance(value, str) or not value:
+        return ""
+    if re.fullmatch(kind + r"-[0-9a-f]{32}", value):
+        return value
+    if kind == "session" and re.fullmatch(r"[0-9a-f]{64}", value):
+        return value  # Doubao Work already exports hashes for cross-device deduplication.
+    return kind + "-" + hashlib.sha256((kind + "\0" + value).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _sync_ledger_row(row):
+    if not isinstance(row, dict):
+        return row
+    clean = dict(row)
+    for key in ("path", "cwd", "sid", "session_id", "project", "session_name", "_claude_settled"):
+        clean.pop(key, None)
+    for key, kind in (("sessions", "session"), ("projects", "project")):
+        entries = row.get(key)
+        if isinstance(entries, list):
+            clean[key] = [_sync_reference(kind, entry) for entry in entries]
+        elif isinstance(entries, dict):
+            clean[key] = {_sync_reference(kind, name): _sync_ledger_row(entry)
+                          for name, entry in entries.items()}
+    if isinstance(row.get("_sources"), dict):
+        # Source keys are already SHA-256 fingerprints. Keep them for ledger reconciliation.
+        clean["_sources"] = {
+            (name if name == "legacy" or re.fullmatch(r"[0-9a-f]{64}", name)
+             else hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()): _sync_ledger_row(entry)
+            for name, entry in row["_sources"].items()
+        }
+    return clean
+
+
+def _sync_public_snapshot(payload):
+    """Last check after the optional ledger and all dashboard periods have been attached."""
+    snapshot = dict(payload)
+    for key in ("_errors", "_annual_estimate"):
+        snapshot.pop(key, None)
+    if isinstance(snapshot.get("claude"), dict) and "session_name" in snapshot["claude"]:
+        snapshot["claude"] = dict(snapshot["claude"], session_name="")
+    ledger = snapshot.get("_ledger")
+    if isinstance(ledger, dict) and isinstance(ledger.get("tools"), dict):
+        snapshot["_ledger"] = dict(ledger, tools={
+            tool: {dk: _sync_ledger_row(row) for dk, row in days.items()}
+            for tool, days in ledger["tools"].items() if isinstance(days, dict)
+        })
+    dashboard = snapshot.get("_dashboard")
+    if isinstance(dashboard, dict) and isinstance(dashboard.get("wrapped"), dict):
+        # Keep tokens, costs and project counts. Names and the activity timeline stay local.
+        periods = {}
+        for key, period in dashboard["wrapped"].items():
+            clean = dict(period)
+            if "projects" in clean:
+                clean["projects"] = [dict(p, name=_sync_reference("project", p.get("name")))
+                                     for p in period["projects"]]
+            if "day_projects" in clean:
+                clean["day_projects"] = {}
+            if "peak_days" in clean:
+                clean["peak_days"] = [dict(day, projects=[]) for day in period["peak_days"]]
+            periods[key] = clean
+        snapshot["_dashboard"] = dict(dashboard, wrapped=periods)
+    return snapshot
+
+
 def _write_sync_snapshot(sync_dir, device_id, payload):
     own_name = _sync_snapshot_filename(device_id)
     if not own_name or not os.path.isdir(sync_dir):
@@ -24534,7 +25920,7 @@ def _write_sync_snapshot(sync_dir, device_id, payload):
     try:
         fd, tmp = _tempfile.mkstemp(prefix=".tokei-sync-", suffix=".json", dir=sync_root)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+            json.dump(_sync_public_snapshot(payload), f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, destination)
@@ -24561,6 +25947,9 @@ def _sync_safe_usage_payload(payload):
     gemini = snapshot.get("gemini")
     if isinstance(gemini, dict) and "profiles" in gemini:
         snapshot["gemini"] = {key: value for key, value in gemini.items() if key != "profiles"}
+    qoder = snapshot.get("qoder")
+    if isinstance(qoder, dict) and "billing" in qoder:
+        snapshot["qoder"] = {key: value for key, value in qoder.items() if key != "billing"}
     errors = snapshot.get("_errors")
     local_quota_errors = {"antigravity_quota", "opencode_go_quota", "kiro_quota", "skydive", "muse"}
     if isinstance(errors, dict) and local_quota_errors.intersection(errors):
@@ -24752,6 +26141,10 @@ def _annual_estimate(ledger, today):
 def main_json():
     local_only = "--local-only" in sys.argv
     d = compute(local_only=local_only, opencode_go_quota=not local_only, kiro_quota=not local_only)
+    if isinstance(d.get("qoder"), dict):
+        billing = _qoder_ide_billing(local_only)
+        if billing:
+            d["qoder"]["billing"] = billing
     d["_pricing"] = _pricing_metadata()
     # Keep the optional local hint out of shared snapshots and pricing requests.
     hint = (_annual_estimate(_LEDGER_CACHE.get("data"), date.today())
@@ -24763,14 +26156,33 @@ def main_json():
         _schedule_pricing_refresh(d)
 
 
-def write_sync_snapshot():
-    d = compute()
+def _claude_sync_days(days):
+    """Export daily sources without device-local settlement evidence."""
+    result = dict(days)
+    for dk, day in days.items():
+        sources = day.get("_sources") or {}
+        if any("_claude_settled" in row for row in sources.values()):
+            clean = {key: {k: v for k, v in row.items() if k != "_claude_settled"}
+                     for key, row in sources.items()}
+            result[dk] = dict(day, _sources=clean)
+    return result
+
+
+def write_sync_snapshot(*, local_only=False):
+    d = compute(local_only=True) if local_only else compute()
+    # A Mac sync may carry the locally decoded Claude Desktop readout. Keep
+    # only validated percentages and timestamps, without another login or HTTP request.
+    if local_only and isinstance(d.get("claude"), dict):
+        d["claude"].update(_claude_quota_from_environment() or {})
     d["_pricing"] = _pricing_metadata()
     # 账本随快照进同步仓:异地备份,本地账本丢失时可自愈恢复
     ledger = _load_ledger()
     if ledger.get("tools"):
-        # Travel history is local to this device.
-        d["_ledger"] = {k: v for k, v in ledger.items() if k != "_usage_calendar"}
+        # Travel history and missing-page evidence are local to this device.
+        d["_ledger"] = {k: v for k, v in ledger.items()
+                        if k not in ("_usage_calendar", "_codex_page_gaps")}
+        if ledger["tools"].get("claude"):
+            d["_ledger"]["tools"] = dict(ledger["tools"], claude=_claude_sync_days(ledger["tools"]["claude"]))
     # 周期边界推不出来,只有观测到的那台机器知道 —— 不发布,别的机器就永远补不齐历史。
     anchors = _load_quota_anchors()
     if anchors:
@@ -25029,7 +26441,7 @@ def _update_catalog_prices():
     """更新公开目录；本地覆盖与已核实的官方价独立保存。"""
     import urllib.request
     try:
-        with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=30) as r:
+        with _no_redirect_opener().open("https://openrouter.ai/api/v1/models", timeout=30) as r:
             raw = r.read(10 * 1024 * 1024 + 1)
             if len(raw) > 10 * 1024 * 1024:
                 raise ValueError("pricing catalog is too large")
@@ -25201,11 +26613,10 @@ def _parse_openai_table(section, threshold):
 
 def _fetch_openai_prices():
     import urllib.request
-    from urllib.parse import urlsplit
     request = urllib.request.Request(_OPENAI_PRICING_URL, headers={
         "User-Agent": "Tokei/1.0 (public pricing check)", "Accept": "text/markdown"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        if urlsplit(response.geturl()).hostname != "developers.openai.com":
+    with _no_redirect_opener().open(request, timeout=20) as response:
+        if response.geturl() != _OPENAI_PRICING_URL:
             raise ValueError("unexpected pricing source redirect")
         raw = response.read(2 * 1024 * 1024 + 1)
     if len(raw) > 2 * 1024 * 1024:
@@ -25263,7 +26674,10 @@ def _pricing_refresh_due(state, unknown=(), now=None):
 
 def _pricing_update_lock():
     """价格下载使用独立的非阻塞锁，避免拖慢用量扫描。"""
-    path = PRICING_UPDATE_STATE + ".lock"
+    return _try_update_lock(PRICING_UPDATE_STATE + ".lock")
+
+
+def _try_update_lock(path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -25367,7 +26781,8 @@ def _start_pricing_refresh(usage):
         if (isinstance(scheduled, (int, float)) and -300 <= now - scheduled < 600
                 or not _pricing_refresh_due(state, unknown, now)):
             return False
-        process = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--auto-update-prices"],
+        process = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--auto-update-prices"],
+            env=_network_child_env("TOKEI_WINDOWS_STATE_DIR", "TOKEI_AUTO_PRICING"),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=True, start_new_session=not _IS_WINDOWS, **_NO_WINDOW)
         _atomic_write_json(PRICING_UPDATE_STATE, dict(state, scheduled_at=now,
@@ -28860,7 +30275,7 @@ def _detect_local_servers(project_paths):
         # 1) pid → ports (LISTEN)
         out1 = subprocess.check_output(
             ["lsof", "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-F", "pn"],
-            stderr=subprocess.DEVNULL, timeout=10, text=True)
+            stderr=subprocess.DEVNULL, timeout=10, text=True, env=_child_env())
         pid_ports = {}
         cur_pid = None
         for line in out1.strip().split("\n"):
@@ -28881,7 +30296,7 @@ def _detect_local_servers(project_paths):
         pid_arg = ",".join(pid_ports.keys())
         out2 = subprocess.check_output(
             ["lsof", "-a", "-d", "cwd", "-p", pid_arg, "-F", "pn"],
-            stderr=subprocess.DEVNULL, timeout=10, text=True)
+            stderr=subprocess.DEVNULL, timeout=10, text=True, env=_child_env())
         pid_cwd = {}
         cur_pid = None
         for line in out2.strip().split("\n"):
@@ -28909,6 +30324,12 @@ def _detect_local_servers(project_paths):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--refresh-qoder-ide"]:
+        try:
+            sys.exit(0 if _qoder_ide_refresh() else 1)
+        except Exception:
+            # Billing errors may contain account data. Never print them.
+            sys.exit(1)
     _PIPED_PROVIDER_KEYS = _read_provider_keys_from_stdin()
     if _IS_WINDOWS:
         # Windows 管道按系统代码页（GBK / cp1252）编码，中文和 ⚡ 这类符号会直接报错；
@@ -28938,7 +30359,7 @@ if __name__ == "__main__":
     elif "--daily-costs" in sys.argv:
         daily_costs()
     elif "--write-sync" in sys.argv:
-        sys.exit(write_sync_snapshot())
+        sys.exit(write_sync_snapshot(local_only="--local-only" in sys.argv))
     elif "--clear-antigravity-history" in sys.argv:
         def clear_history(path):
             if os.path.exists(path):

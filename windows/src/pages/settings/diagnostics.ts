@@ -1,4 +1,4 @@
-// 诊断（Mac 版 runDiagnostics / formatDiagnostics / debugSummary）：跑一遍 `--json`，
+// 本地诊断不查询在线额度，不写同步快照。可复制报告不包含路径或原始输出。
 // 把退出状态、输出大小、各家有没有数据、价格表、采集错误汇总成几行纯文本，方便复制给开发者。
 import { call, inTauri, runCollector } from "../../lib/collector";
 
@@ -67,17 +67,11 @@ async function runScriptRaw(args: string[]): Promise<ScriptResult> {
   }
 }
 
-function describe(value: unknown): string {
-  if (value == null) return "";
-  return typeof value === "string" ? value : JSON.stringify(value);
-}
-
 export function formatDiagnostics(result: ScriptResult): string {
   const lines = result.script
     ? [
-        `script: ${result.script.path}`,
+        "script: usage.30s.py",
         `exists: ${result.script.exists} size: ${result.script.size}B`,
-        `python: ${result.script.python}`,
       ]
     : [];
   lines.push(
@@ -97,31 +91,25 @@ export function formatDiagnostics(result: ScriptResult): string {
     const data = json;
     lines.push(`json: ok tools: ${TOOLS.filter((tool) => data[tool] != null).join(",")}`);
     const pricing = data._pricing as Record<string, unknown> | undefined;
-    if (pricing && typeof pricing === "object") {
-      lines.push(`pricing: ${describe(pricing.count) || "?"} ${describe(pricing.updated_at)}`);
+    if (pricing && Number.isSafeInteger(pricing.count)) {
+      lines.push(`pricing: ${pricing.count}`);
     }
     const errors = data._errors as Record<string, unknown> | undefined;
     const keys = errors && typeof errors === "object" ? Object.keys(errors).sort() : [];
     if (errors && keys.length) {
-      lines.push("errors:");
-      for (const key of keys) lines.push(`- ${key}: ${describe(errors[key])}`);
+      const affected = TOOLS.filter((tool) => keys.includes(tool) || keys.includes(tool + "_quota"));
+      lines.push(`errors: ${keys.length} ${affected.join(",")}`);
     } else {
       lines.push("errors: none");
     }
   } else if (result.stdout.trim()) {
     lines.push("json: invalid");
-    lines.push(result.stdout.slice(0, 600));
-  }
-
-  if (result.stderr.trim()) {
-    lines.push("stderr:");
-    lines.push(result.stderr.slice(0, 600));
   }
   return lines.join("\n");
 }
 
 export async function runDiagnostics(): Promise<string> {
-  return formatDiagnostics(await runScriptRaw(["--json"]));
+  return formatDiagnostics(await runScriptRaw(["--json", "--no-sync-snapshot", "--local-only"]));
 }
 
 /** 折叠时的一行摘要：exit · json · errors。 */

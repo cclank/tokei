@@ -1,7 +1,5 @@
-// 设置页（Mac 版 PanelView.settingsContent）：顶部标题，下面左右两列分块。
-// 左列：显示卡片、Provider 额度、诊断、价格表；右列：界面、托盘显示、隐私与额度、系统。
-// Mac 独有、Windows 上还没有实现的块（版本与更新、久坐提醒、多设备同步、远程采集）不显示。
-import { memo, useEffect, useState } from "react";
+// 同一组导航保留编辑中的字段，未访问的页面不挂载原生权限控件。
+import { memo, useEffect, useRef, useState } from "react";
 import { CARDS } from "../cards/registry";
 import type { CardSpec } from "../cards/spec";
 import { call, inTauri } from "../lib/collector";
@@ -13,7 +11,7 @@ import { Icon } from "../ui/Icon";
 import { FONT_SIZE_KEY, fs, rgba, T, Theme } from "../ui/theme";
 import { CARD_CONFIG_KEYS, minimaxKeyStored, writeCollectorFlag } from "./settings/collectorConfig";
 import { PrivacySection } from "./settings/PrivacySection";
-import { Note, Segmented, SettingsSection, StackedValue, TintToggleRow, ToggleGrid, ToggleRow } from "./settings/controls";
+import { Note, SIcon, Segmented, SettingsSection, StackedValue, TintToggleRow, ToggleGrid, ToggleRow } from "./settings/controls";
 import { DiagnosticsSection, PricingSection } from "./settings/MaintenanceSections";
 import { ProviderQuotaSection } from "./settings/ProviderQuotaSection";
 import { DoubaoWorkQuotaSection } from "./settings/DoubaoWorkQuotaSection";
@@ -105,7 +103,6 @@ function SettingsHeader({ onClose }: { onClose?: () => void }) {
           <span style={{ fontSize: fs(15), fontWeight: 700, color: T.primary }}>{L("设置")}</span>
           {version && <span style={{ fontSize: fs(9), fontFamily: "var(--mono)", color: T.tertiary }}>v{version}</span>}
         </div>
-        <span style={{ fontSize: fs(9.5), color: T.tertiary }}>{L("显示、同步和诊断")}</span>
       </div>
       <div style={{ flex: 1 }} />
       <button className="st-circle" title="GitHub" onClick={() => void openExternal(GITHUB_URL)} style={{ width: 24, height: 24 }}>
@@ -122,12 +119,15 @@ function SettingsHeader({ onClose }: { onClose?: () => void }) {
 
 function CardVisibilityToggle({ spec, toggle }: { spec: CardSpec; toggle: (spec: CardSpec, enabled: boolean) => void }) {
   usePrefsVersion([spec.visibleKey]);
-  return <TintToggleRow name={cardLabel(spec)} tint={spec.tint}
+  return <TintToggleRow toolID={spec.id} name={cardLabel(spec)} tint={spec.tint}
     on={getPref(spec.visibleKey, spec.visibleDefault)} onChange={enabled => toggle(spec, enabled)} />;
 }
 
 /** 显示卡片：开关就是首页卡片的显示偏好，几张卡同时决定采集脚本要不要去查它的额度。 */
 function AgentsSection() {
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLowerCase();
+  const matches = sortedCards.filter(spec => !term || spec.id.includes(term) || cardLabel(spec).toLowerCase().includes(term));
   const refresh = useRefreshUsage();
   usePrefsVersion(["showKiro"]);
   const [kiroError, setKiroError] = useState(false);
@@ -156,13 +156,22 @@ function AgentsSection() {
   };
   return (
     <SettingsSection icon="square.grid.2x2" title={L("显示卡片")}>
+      <div className="st-search" style={{ fontSize: fs(11.5) }}>
+        <SIcon name="magnifyingglass.circle" size={13} />
+        <input type="text" autoComplete="off" value={query} onChange={event => setQuery(event.target.value)}
+          aria-label={L("搜索工具")} placeholder={L("搜索工具")} />
+        {query && <button type="button" className="st-circle" aria-label={L("清除搜索")} onClick={() => setQuery("")}>
+          <Icon name="xmark" size={10} />
+        </button>}
+      </div>
+      {!matches.length && <Note>{L("未找到匹配的工具")}</Note>}
       <ToggleGrid>
-        {sortedCards.map((spec) => (
+        {matches.map((spec) => (
           <CardVisibilityToggle key={spec.id} spec={spec} toggle={toggle} />
         ))}
       </ToggleGrid>
       {kiroError ? <Note>{L("无法保存 Kiro 设置，请检查本机配置文件。")}</Note> :
-        getPref("showKiro", false) && <Note>{L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。")}</Note>}
+        getPref("showKiro", false) && matches.some(spec => spec.id === "kiro") && <Note>{L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。")}</Note>}
     </SettingsSection>
   );
 }
@@ -263,7 +272,7 @@ export function TrayQuotaSection({ usage = null }: { usage?: Usage | null } = {}
           ]} onChange={value => setPref(TOKEN_PERIOD_KEY, value)} />
         </StackedValue>
         <StackedValue title={L("用量来源")}>
-          <ToggleGrid>{TRAY_TOKEN_SOURCES.map(source => <TintToggleRow key={source.id}
+          <ToggleGrid>{TRAY_TOKEN_SOURCES.map(source => <TintToggleRow key={source.id} toolID={source.id}
             name={source.label} tint={source.tint} on={trayTokenEnabled(source)}
             onChange={enabled => setPref(source.key, enabled)} />)}</ToggleGrid>
         </StackedValue>
@@ -272,13 +281,14 @@ export function TrayQuotaSection({ usage = null }: { usage?: Usage | null } = {}
       </> : <>
         <ToggleGrid>
           {TRAY_QUOTA_SOURCES.map((source) => (
-            <TintToggleRow key={source.id} name={source.label()} tint={source.tint}
+            <TintToggleRow key={source.id} toolID={source.id.startsWith("kimi") ? "kimicode" : source.id.replace(/5h|Week|Fable$/, "")}
+              name={source.label()} tint={source.tint}
               on={trayQuotaEnabled(source)} onChange={(enabled) => setPref(source.key, enabled)} />
           ))}
         </ToggleGrid>
         <StackedValue title="Antigravity">
           {antigravityTraySettings(usage).map((source) => (
-            <TintToggleRow key={source.id} name={source.settingsLabel()} tint={source.tint}
+            <TintToggleRow key={source.id} toolID="antigravity" name={source.settingsLabel()} tint={source.tint}
               on={trayQuotaEnabled(source)} onChange={(enabled) => setPref(source.key, enabled)} />
           ))}
         </StackedValue>
@@ -328,29 +338,55 @@ function SystemSection() {
   );
 }
 
-const column = { display: "flex", flexDirection: "column", gap: 11, minWidth: 0 } as const;
+const categories = [
+  { id: "general", icon: "gearshape.2", title: () => L("通用"), compact: () => L("通用") },
+  { id: "cards", icon: "square.grid.2x2", title: () => L("卡片"), compact: () => L("卡片") },
+  { id: "tray", icon: "menubar.rectangle", title: () => L("托盘显示"), compact: () => L("托盘") },
+  { id: "privacy", icon: "lock.shield", title: () => L("隐私与额度"), compact: () => L("隐私") },
+  { id: "data", icon: "stethoscope", title: () => L("诊断与价格"), compact: () => L("维护") },
+] as const;
+type Category = typeof categories[number]["id"];
 
 export default memo(function SettingsPage({ onClose }: { onClose?: () => void } = {}) {
-  // 换语言、字号时整页重算（App 里把这一页缓存成同一个元素，不会顺带重渲染）。
   usePrefsVersion([LANGUAGE_KEY, FONT_SIZE_KEY]);
+  const header = useRef<HTMLDivElement>(null);
+  const [active, setActive] = useState<Category>("general");
+  const [visited, setVisited] = useState<readonly Category[]>(["general"]);
+  const select = (next: Category) => {
+    setVisited(current => current.includes(next) ? current : [...current, next]);
+    setActive(next);
+    header.current?.closest(".panel-scroll")?.scrollTo({ top: 0 });
+  };
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <SettingsHeader onClose={onClose} />
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 11, alignItems: "start" }}>
-        <div style={column}>
-          <AgentsSection />
-          <ProviderQuotaSection />
-          <DiagnosticsSection />
-          <PricingSection />
-        </div>
-        <div style={column}>
-          <AppearanceSection />
-          <LiveTrayQuotaSection />
-          <PrivacySection />
-          <DoubaoWorkQuotaSection />
-          <SystemSection />
-        </div>
+    <div className="st-page">
+      <div className="st-pinned" ref={header}>
+        <SettingsHeader onClose={onClose} />
+        <nav className="st-nav" aria-label={L("设置")}>
+          {categories.map(category => (
+            <button type="button" key={category.id} aria-pressed={category.id === active}
+              aria-label={category.title()} title={category.title()}
+              style={{ fontSize: fs(11.5) }} onClick={() => select(category.id)}>
+              <SIcon name={category.icon} size={fs(12)} />
+              <span className="st-full">{category.title()}</span>
+              <span className="st-short">{category.compact()}</span>
+            </button>
+          ))}
+        </nav>
       </div>
+      <div hidden={active !== "general"}>
+        <div className="st-pair"><AppearanceSection /><SystemSection /></div>
+      </div>
+      {visited.includes("cards") && <div hidden={active !== "cards"}><AgentsSection /></div>}
+      {visited.includes("tray") && <div hidden={active !== "tray"}><LiveTrayQuotaSection /></div>}
+      {visited.includes("privacy") && <div hidden={active !== "privacy"}>
+        <div className="st-pair">
+          <div className="st-stack"><PrivacySection /><DoubaoWorkQuotaSection /></div>
+          <ProviderQuotaSection />
+        </div>
+      </div>}
+      {visited.includes("data") && <div hidden={active !== "data"}>
+        <div className="st-pair"><DiagnosticsSection /><PricingSection /></div>
+      </div>}
     </div>
   );
 });

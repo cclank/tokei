@@ -1,6 +1,6 @@
 [package]
 name = "tokei"
-version = "1.0.68"
+version = "1.0.69"
 description = "Tokei — AI 编码工具用量监控（Windows 版）"
 authors = ["cclank"]
 edition = "2021"
@@ -34,6 +34,8 @@ dbus-secret-service = { version = "4.1", features = ["crypto-rust"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
+# Already locked via auto-launch. First-run setup must preserve Task Manager opt-outs.
+windows-registry = "0.6.1"
 windows-sys = { version = "0.59", features = ["Win32_System_Power"] }
 
 

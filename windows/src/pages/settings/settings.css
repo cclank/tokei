@@ -161,3 +161,114 @@
   content-visibility: auto;
   contain-intrinsic-block-size: auto 240px;
 }
+
+.st-page {
+  width: 100%;
+  max-width: 780px;
+  margin-inline: auto;
+  color: rgba(255, 255, 255, .94);
+  container-type: inline-size;
+}
+
+.st-pinned {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding-block: 12px;
+  margin-top: -12px;
+  background: #32353e;
+}
+
+.st-nav {
+  display: flex;
+  gap: 3px;
+  margin-top: 10px;
+  padding: 4px;
+  background: rgba(0, 0, 0, .16);
+  border-radius: 13px;
+}
+
+.st-nav button {
+  flex: 1 1 auto;
+  padding: 5px 6px;
+  min-width: 0;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 9px;
+  font-weight: 600;
+  background: none;
+  cursor: pointer;
+  color: rgba(255, 255, 255, .82);
+}
+
+.st-short { display: none; }
+.st-nav button:hover { background: rgba(255, 255, 255, .06); }
+.st-nav button[aria-pressed="true"] {
+  background: rgba(244, 140, 104, .14);
+  box-shadow: inset 0 0 0 1px rgba(244, 140, 104, .18);
+  color: #ffac8e;
+}
+
+.st-nav button:focus-visible,
+.st-search:focus-within {
+  outline: 2px solid #ffac8e;
+  outline-offset: 1px;
+}
+
+.st-pair, .st-stack, .st-tool-grid {
+  display: grid;
+  align-items: start;
+  gap: 11px;
+}
+
+.st-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.st-tool-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 7px;
+}
+
+.st-tool-row, .st-search {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  padding: 4px 8px;
+  min-height: 38px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .045);
+}
+
+.st-tool-row span:nth-child(2) { flex: 1; overflow-wrap: anywhere; }
+.st-tool-row:hover { background: rgba(255, 255, 255, .08); }
+.st-search { min-height: 32px; background: rgba(0, 0, 0, .16); }
+.st-search input {
+  flex: 1;
+  color: inherit;
+  padding: 0;
+  border: none;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+}
+.st-search input::placeholder { color: rgba(255, 255, 255, .66); }
+.st-search button { width: 24px; height: 24px; }
+
+@container (max-width: 625px) {
+  .st-full { display: none; }
+  .st-short { display: inline; }
+  .st-nav button { flex: 1 1 0; flex-direction: column; padding-inline: 2px; }
+}
+
+@container (max-width: 555px) {
+  .st-pair { grid-template-columns: minmax(0, 1fr); }
+  .st-tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container (max-width: 360px) {
+  .st-tool-grid { grid-template-columns: minmax(0, 1fr); }
+  .st-nav button { overflow-wrap: anywhere; }
+}

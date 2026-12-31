@@ -157,16 +157,55 @@ class CodexQuotaValuesTests(unittest.TestCase):
              "p5_stale": False, "pw_stale": False},
         )
 
-    def test_expired_window_without_usage_is_reset(self):
+    def test_expired_window_without_local_usage_cannot_prove_a_full_balance(self):
         limits = {
             "primary": {"used_percent": 90.0, "window_minutes": 10080, "resets_at": 99},
         }
 
         self.assertEqual(
             USAGE._codex_quota_values(limits, now_epoch=100, consumed={"pw": 0}),
-            {"p5": None, "pw": 0.0, "r5": None, "rw": None,
-             "p5_stale": False, "pw_stale": False},
+            {"p5": None, "pw": 90.0, "r5": None, "rw": 99,
+             "p5_stale": False, "pw_stale": True},
         )
+
+    def test_each_reset_waits_for_an_observation_in_the_new_window(self):
+        limits = {"primary": {"used_percent": 0, "window_minutes": 300, "resets_at": 100},
+                  "secondary": {"used_percent": 24, "window_minutes": 10080, "resets_at": 200}}
+        for now, expired in [(99, (False, False)), (100, (True, False)), (200, (True, True))]:
+            values = USAGE._codex_quota_values(limits, now, {"p5": 0, "pw": 0}, updated=90)
+            self.assertEqual((values["p5_stale"], values["pw_stale"]), expired)
+            self.assertEqual((values["p5"], values["pw"]), (0, 24))
+            self.assertEqual((values["r5"], values["rw"]), (100, 200))
+
+    def test_malformed_window_cannot_poison_an_independent_reading(self):
+        for bad in ({"used_percent": 0, "resets_at": "broken"}, {"used_percent": False},
+                    {"used_percent": -1}, {"used_percent": 101}, {"used_percent": float("nan")}):
+            limits = {"primary": bad, "secondary": {"used_percent": 24, "resets_at": 200}}
+            values = USAGE._codex_quota_values(limits, 100)
+            self.assertIsNone(values["p5"])
+            self.assertEqual(values["pw"], 24)
+        for bad in ({"used_percent": False}, {"used_percent": "nan"}, {"used_percent": 24, "reset_at": "bad"}):
+            live = USAGE._codex_live_to_limits({"rate_limit": {
+                "primary_window": bad, "secondary_window": {"used_percent": 24, "reset_at": 200}}})
+            self.assertIsNone(live["primary"])
+            self.assertEqual(live["secondary"]["used_percent"], 24)
+
+    def test_cache_damage_or_write_failure_does_not_discard_a_valid_account_reading(self):
+        now = int(datetime.now().timestamp())
+        data = {"rate_limit": {"primary_window": {"used_percent": 24,
+                 "limit_window_seconds": 604800, "reset_at": now + 300}}}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "CODEX_QUOTA_CACHE", str(Path(tmp, "quota.json"))), \
+                mock.patch.object(USAGE, "CODEX_AUTH", str(Path(tmp, "auth.json"))), \
+                mock.patch.object(USAGE, "_codex_verified_get", return_value=json.dumps(data)) as get, \
+                mock.patch.object(USAGE, "_atomic_write_json", side_effect=OSError("read-only cache")):
+            Path(USAGE.CODEX_AUTH).write_text(json.dumps({"tokens": {
+                "access_token": "fixture-token", "account_id": "fixture-account"}}))
+            for state in ([], {"fetched_at": now, "limits": {"primary": ["bad"]}}, {}):
+                Path(USAGE.CODEX_QUOTA_CACHE).write_text(json.dumps(state))
+                limits, _, updated = USAGE.fetch_codex_live_limits()
+                self.assertEqual(USAGE._codex_quota_values(limits, now, updated=updated)["pw"], 24)
+            self.assertEqual(get.call_count, 3)
 
     def test_expired_window_with_usage_is_stale(self):
         limits = {
@@ -769,6 +808,54 @@ class CodexScanFreshnessTests(unittest.TestCase):
         self.assertEqual(result["limits_updated"], _epoch(2024, 1, 8, 0, 30))
         # 重置点在 02:00,只有 05:00 那笔(50 输入 + 5 输出)算在窗口翻篇之后
         self.assertEqual(result["limits_consumed"], {"p5": None, "pw": 55})
+
+    def test_current_official_balance_survives_a_newer_log_with_only_a_retired_window(self):
+        at = _epoch(2024, 1, 8, 1, 30)
+        for bad in ({"used_percent": 0, "resets_at": at - 120},
+                    {"used_percent": 0, "resets_at": "bad"}, {}):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                    mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+                Path(tmp, "rollout-retired.jsonl").write_text(self.token_count(
+                    1, 30, (10, 0, 1, 0), (10, 0, 1, 0),
+                    {"limit_id": "codex", "secondary": bad}) + "\n")
+                live = {"secondary": {"used_percent": 24, "resets_at": at + 86400}}
+                with mock.patch.object(USAGE, "fetch_codex_live_limits", return_value=(live, "pro", at - 30)):
+                    result = USAGE.scan_codex(self.bounds(), {})
+                self.assertEqual((result["limits"], result["limits_updated"]), (live, at - 30))
+                self.assertEqual(result["ranges"]["all"]["in"], 10)
+
+    def test_failed_quota_refresh_does_not_hide_usage_and_recovers_without_rescanning(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+            cache = {"v": USAGE._SCAN_CACHE_VERSION}
+            def limits(used, reset):
+                return {"limit_id": "codex", "primary": {"window_minutes": 10080,
+                        "used_percent": used, "resets_at": reset}}
+            Path(tmp, "rollout-206.jsonl").write_text(
+                self.token_count(0, 10, (100, 80, 10, 4), (100, 80, 10, 4),
+                                 limits(50, self.RESET)) + "\n")
+            now = self.RESET + 60
+            for live, used, stale in [(None, 50, True), ((limits(24, now + 604800), "pro", now), 24, False),
+                                      ((limits(0, now + 604800), "pro", now), 0, False)]:
+                with mock.patch.object(USAGE, "fetch_codex_live_limits", return_value=live):
+                    result = USAGE.scan_codex(self.bounds(), cache)
+                values = USAGE._codex_quota_values(result["limits"], now, result["limits_consumed"],
+                                                   updated=result["limits_updated"])
+                self.assertEqual((values["pw"], values["pw_stale"]), (used, stale))
+                self.assertEqual(result["ranges"]["all"]["in"], 100)
+                self.assertEqual(result["ranges"]["all"]["out"], 10)
+
+    def test_invalid_log_quota_does_not_drop_the_token_count(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "CODEX_DIR", tmp), \
+                mock.patch.object(USAGE, "CODEX_ARCHIVED_DIR", str(Path(tmp, "archive"))):
+            Path(tmp, "rollout-bad-quota.jsonl").write_text(
+                self.token_count(0, 10, (100, 0, 10, 0), (100, 0, 10, 0), ["unusable"]) + "\n")
+            result = USAGE.scan_codex(self.bounds(), {}, local_only=True)
+            self.assertEqual(result["ranges"]["all"]["in"], 100)
+            self.assertIsNone(result["limits"])
 
     def test_expired_reading_with_usage_is_reported_stale(self):
         with tempfile.TemporaryDirectory() as tmp:

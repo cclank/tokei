@@ -60,6 +60,7 @@ esac
             mock.patch.object(u, "GROK_BOT_AUTH_MARKER", str(self.grant)),
             mock.patch.object(u, "_grok_bot_active_account_id", side_effect=lambda: self.account),
             mock.patch.dict(os.environ, {"TOKEI_GROK_BOT_HELPER": str(self.script),
+                                        "TOKEI_ZED_ACCESS_TOKEN": "fixture", "SUB2API_API_KEY": "fixture",
                                         "TOKEI_GROK_BOT_QUOTA": "1", "TOKEI_GROK_BOT_HELPER_BLOCKED": "0"}),
             mock.patch.object(u, "_cursor_session", side_effect=AssertionError("unexpected account lookup")),
         ):
@@ -71,6 +72,8 @@ esac
         popen = subprocess.Popen
 
         def spawn(*args, **kw):
+            self.assertNotIn("TOKEI_ZED_ACCESS_TOKEN", kw["env"])
+            self.assertNotIn("SUB2API_API_KEY", kw["env"])
             child = popen(*args, **kw)
             self.processes.append(child)
             return child

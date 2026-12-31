@@ -11925,6 +11925,169 @@ def _cursor_app_auth_paths():
         os.path.join(APPDATA, "Cursor", "User", "globalStorage", "state.vscdb"))
 
 
+_CURSOR_SAFE_STORAGE_PREFIX = "cursor-safe-storage:v1:"
+_CURSOR_SAFE_STORAGE_RETRY_TTL = 3600
+
+
+def _aes128_cbc_decrypt(key, iv, data):
+    """Decrypt AES-128-CBC with the standard library only.
+
+    The collector is a single dependency-free script, and this is only used
+    for the small Chromium safe-storage payload below, so a compact
+    decrypt-only implementation is enough.
+    """
+    if len(key) != 16 or len(iv) != 16 or not data or len(data) % 16:
+        return None
+
+    def gf_mul(a, b):
+        result = 0
+        while b:
+            if b & 1:
+                result ^= a
+            a = ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+            b >>= 1
+        return result
+
+    def gf_pow(a, exponent):
+        result = 1
+        while exponent:
+            if exponent & 1:
+                result = gf_mul(result, a)
+            a = gf_mul(a, a)
+            exponent >>= 1
+        return result
+
+    inv_sbox = [0] * 256
+    for value in range(256):
+        inverse = 0 if value == 0 else gf_pow(value, 254)
+        sbox = inverse
+        rotated = inverse
+        for _ in range(4):
+            rotated = ((rotated << 1) | (rotated >> 7)) & 0xFF
+            sbox ^= rotated
+        inv_sbox[sbox ^ 0x63] = value
+
+    round_keys = [list(key)]
+    rcon = 1
+    sbox = [0] * 256
+    for value in range(256):
+        sbox[inv_sbox[value]] = value
+    while len(round_keys) < 11:
+        previous = round_keys[-1]
+        word = [sbox[previous[13]] ^ rcon, sbox[previous[14]],
+                sbox[previous[15]], sbox[previous[12]]]
+        rcon = gf_mul(rcon, 2)
+        expanded = []
+        for index in range(16):
+            if index < 4:
+                expanded.append(previous[index] ^ word[index])
+            else:
+                expanded.append(previous[index] ^ expanded[index - 4])
+        round_keys.append(expanded)
+
+    def decrypt_block(block):
+        state = [block[index] ^ round_keys[10][index] for index in range(16)]
+        for round_index in range(9, 0, -1):
+            state = [inv_sbox[value] for value in state]
+            state = [state[row + 4 * ((column - row) % 4)]
+                     for column in range(4) for row in range(4)]
+            state = [state[index] ^ round_keys[round_index][index]
+                     for index in range(16)]
+            mixed = []
+            for column in range(4):
+                a, b, c, d = state[column * 4:column * 4 + 4]
+                mixed.extend((
+                    gf_mul(a, 14) ^ gf_mul(b, 11) ^ gf_mul(c, 13) ^ gf_mul(d, 9),
+                    gf_mul(a, 9) ^ gf_mul(b, 14) ^ gf_mul(c, 11) ^ gf_mul(d, 13),
+                    gf_mul(a, 13) ^ gf_mul(b, 9) ^ gf_mul(c, 14) ^ gf_mul(d, 11),
+                    gf_mul(a, 11) ^ gf_mul(b, 13) ^ gf_mul(c, 9) ^ gf_mul(d, 14),
+                ))
+            state = mixed
+        state = [inv_sbox[value] for value in state]
+        state = [state[row + 4 * ((column - row) % 4)]
+                 for column in range(4) for row in range(4)]
+        return bytes(state[index] ^ round_keys[0][index] for index in range(16))
+
+    plain = bytearray()
+    previous = iv
+    for offset in range(0, len(data), 16):
+        block = data[offset:offset + 16]
+        decrypted = decrypt_block(block)
+        plain.extend(decrypted[index] ^ previous[index] for index in range(16))
+        previous = block
+    padding = plain[-1]
+    if not 1 <= padding <= 16 or plain[-padding:] != bytes([padding]) * padding:
+        return None
+    return bytes(plain[:-padding])
+
+
+def _cursor_safe_storage_password(account):
+    """Read Cursor's safe-storage passphrase from the macOS login keychain.
+
+    Returns None when the item is missing or access is denied; the caller
+    then keeps the protected-login status instead of prompting repeatedly.
+    """
+    executable = "/usr/bin/security"
+    if sys.platform != "darwin" or not os.path.isfile(executable):
+        return None
+    try:
+        result = subprocess.run(
+            [executable, "find-generic-password", "-s", "Cursor Safe Storage",
+             "-a", account, "-w"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    password = result.stdout.strip()
+    return password or None
+
+
+def _decrypt_cursor_safe_storage(value):
+    """Decrypt a cursor-safe-storage:v1 token on macOS, or return None.
+
+    Cursor 3.27+ stores the access token as the prefix plus base64 of a
+    Chromium v10/v11 ciphertext (Electron safeStorage): PBKDF2-HMAC-SHA1
+    with the keychain passphrase, salt "saltysalt", 1003 iterations,
+    AES-128-CBC with an IV of 16 spaces. Other platforms keep the
+    protected-login status for now.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        ciphertext = base64.b64decode(
+            value[len(_CURSOR_SAFE_STORAGE_PREFIX):], validate=True)
+    except (ValueError, TypeError):
+        return None
+    if ciphertext[:3] not in (b"v10", b"v11"):
+        return None
+    payload = ciphertext[3:]
+    if not payload or len(payload) % 16:
+        return None
+    # A denied keychain prompt must not reappear on every refresh.
+    marker = _provider_credential_marker("cursor-safe-storage", value)
+    if _provider_quota_recent_attempt_result(
+            "cursor-safe-storage", marker, _CURSOR_SAFE_STORAGE_RETRY_TTL):
+        return None
+    for account in ("Cursor Key", "Cursor"):
+        password = _cursor_safe_storage_password(account)
+        if not password:
+            continue
+        key = hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1003, 16)
+        plain = _aes128_cbc_decrypt(key, b" " * 16, payload)
+        if plain is None:
+            continue
+        try:
+            token = plain.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            continue
+        if token.count(".") >= 2:
+            return token
+    _save_provider_quota_attempt("cursor-safe-storage", marker)
+    return None
+
+
 def _cursor_app_session(path=None, now_epoch=None, *, unavailable=None):
     db_path = path or _first_existing_file(_cursor_app_auth_paths())
     if not db_path or not os.path.isfile(db_path):
@@ -11932,13 +12095,9 @@ def _cursor_app_session(path=None, now_epoch=None, *, unavailable=None):
     try:
         connection = _sqlite_open_readonly(db_path, timeout=0.25)
         try:
-            # Only return the format marker for a protected desktop login.
-            # No encrypted material is needed to show the compatibility notice.
-            prefix = "cursor-safe-storage:v1:"
             row = connection.execute(
-                "SELECT CASE WHEN instr(trim(CAST(value AS TEXT)), ?) = 1 "
-                "THEN ? ELSE value END FROM ItemTable WHERE key = ? LIMIT 1",
-                (prefix, prefix, "cursorAuth/accessToken")).fetchone()
+                "SELECT value FROM ItemTable WHERE key = ? LIMIT 1",
+                ("cursorAuth/accessToken",)).fetchone()
         finally:
             connection.close()
     except sqlite3.Error:
@@ -11951,10 +12110,13 @@ def _cursor_app_session(path=None, now_epoch=None, *, unavailable=None):
     if not isinstance(token, str) or not token.strip():
         return None
     token = token.strip()
-    if token.startswith(prefix):
-        if unavailable is not None:
-            unavailable.update(available=False, status="protected_login")
-        return None
+    if token.startswith(_CURSOR_SAFE_STORAGE_PREFIX):
+        decrypted = _decrypt_cursor_safe_storage(token)
+        if decrypted is None:
+            if unavailable is not None:
+                unavailable.update(available=False, status="protected_login")
+            return None
+        token = decrypted
     claims = _decode_jwt_claims(token) or {}
     subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
     user_id = subject.rsplit("|", 1)[-1] if subject else None

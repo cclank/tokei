@@ -463,6 +463,44 @@ class ProviderQuotaTests(unittest.TestCase):
             for action in (decode, request, read_cache, marker):
                 action.assert_not_called()
 
+    def test_cursor_safe_storage_token_decrypts_with_keychain_passphrase(self):
+        # Fixture encrypted the Chromium safe-storage way: PBKDF2-HMAC-SHA1
+        # ("fixture-password", "saltysalt", 1003) + AES-128-CBC, IV of
+        # spaces, "v10" prefix, base64 after the cursor-safe-storage marker.
+        sealed = ("cursor-safe-storage:v1:djEwGvO7qXPZE1LCaJgckb2Nt1AwkH7FvqgElhmimyLi2MGg4OyTeEikZFwGz2Bpx+jeG0oIQ6aka16wPqP11IWcRmq2uO/aWQ/1O7v61zH4dU9MGB8AvvDBT330d/dXLa1thbjYidARi1gua1oUTq1IGsX7uauZu8mGPM+jz9qL1vzV3xz91AjohNyHHqPPnElQ")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp, "state.vscdb")
+            with closing(sqlite3.connect(db)) as connection:
+                connection.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+                connection.execute(
+                    "INSERT INTO ItemTable VALUES (?, ?)",
+                    ("cursorAuth/accessToken", sealed))
+                connection.commit()
+            with mock.patch.object(USAGE, "sys", platform="darwin"), \
+                 mock.patch.object(USAGE, "_cursor_safe_storage_password",
+                                   return_value=b"fixture-password") as password, \
+                 mock.patch.object(USAGE, "_provider_quota_recent_attempt_result",
+                                   return_value=None):
+                session = USAGE._cursor_app_session(str(db), now_epoch=1_800_000_000)
+        self.assertEqual(session["account"], "cursor@example.com")
+        self.assertIn("WorkosCursorSessionToken=cursor-user%3A%3A", session["cookie"])
+        password.assert_called_once_with("Cursor Key")
+
+    def test_cursor_safe_storage_denied_keychain_keeps_protected_status_and_cools_down(self):
+        sealed = ("cursor-safe-storage:v1:djEwGvO7qXPZE1LCaJgckb2Nt1AwkH7FvqgElhmimyLi2MGg4OyTeEikZFwGz2Bpx+jeG0oIQ6aka16wPqP11IWcRmq2uO/aWQ/1O7v61zH4dU9MGB8AvvDBT330d/dXLa1thbjYidARi1gua1oUTq1IGsX7uauZu8mGPM+jz9qL1vzV3xz91AjohNyHHqPPnElQ")
+        unavailable = {}
+        with mock.patch.object(USAGE, "sys", platform="darwin"), \
+             mock.patch.object(USAGE, "_cursor_safe_storage_password",
+                               return_value=None) as password, \
+             mock.patch.object(USAGE, "_provider_quota_recent_attempt_result",
+                               return_value=None), \
+             mock.patch.object(USAGE, "_save_provider_quota_attempt") as save_attempt:
+            self.assertIsNone(USAGE._decrypt_cursor_safe_storage(sealed))
+        self.assertEqual([call.args[0] for call in password.call_args_list],
+                         ["Cursor Key", "Cursor"])
+        save_attempt.assert_called_once()
+        self.assertEqual(save_attempt.call_args.args[0], "cursor-safe-storage")
+
     def test_cursor_quota_disabled_does_not_check_login_format(self):
         with mock.patch.object(USAGE, "_provider_quota_enabled", return_value=False), \
              mock.patch.object(USAGE, "_cursor_app_session") as session:

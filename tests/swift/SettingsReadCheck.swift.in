@@ -20,7 +20,7 @@ enum SyncManager {
     }
 }
 
-enum Secret { case sub2api, zai, minimax }
+enum Secret { case sub2api, orcarouter, zai, minimax }
 enum ProviderCredentialStore {
     static let keysAllowed = DispatchSemaphore(value: 0)
     static func token(for key: Secret) -> String? {
@@ -37,8 +37,10 @@ struct Settings {
     @Field var providerReadPending = false
     @Field var providerConfigPending = false
     @Field var sub2APIBaseURL = ""
+    @Field var orcaBaseURL = ""
     @Field var zaiRegion = "global"
     @Field var sub2APIKeyStored = false
+    @Field var orcaKeyStored = false
     @Field var zaiKeyStored = false
     @Field var miniMaxKeyStored = false
     // LOAD_PROVIDER_SETTINGS
